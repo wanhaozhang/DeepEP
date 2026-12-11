@@ -363,3 +363,9 @@ host、linked、ablate 和 control 使用正式性能 wheel。timer 的二进制
 开启后，在线 planner 先提交物理路由与准入状态。前向主核依赖 planner 的设备流事件，首个 AIC 阶段计算共享 Gate/Up，AIV 同时准备首波物理行。AIV1 推进首波 token dispatch 与副本 W1 拉取。AIV0 完成路由 SwiGLU 并排空副本 W2 搬运后，复用 UB 执行共享 SwiGLU。AIC 在路由 GEMM 后计算共享 Down，按行组发布结果供 Unpermute 消费。反向与共享 dHp、dX 和 dW 计算并行发布及收取 X/p。重传按本次前向保存的物理行序恢复输入，所有 EP 卡完成收取后才复用对称窗口发送 dY。
 
 默认关闭时沿用 `save_dispatched_x` 和框架 dispatch_rebuilder 的调用方式。开启时由算子重传，框架应保持 `dispatch_rebuilder=None`。路由权重的副本梯度继续归到各自参数 Owner，共享权重返回本地梯度。
+
+### 反向 dX 与 dP 的跨 rank 同步
+
+FlexBal 的 AIV0 在通知对端之前，先通过 `Aiv0CrossRankSync` 内的设备写入栅栏与本卡 AIV0 汇合等待所有生产者完成。跨 rank 通知后再进入第二轮本卡汇合。这个顺序覆盖进入 dX Unpermute、进入 TopK 路由系数梯度归约和进入 dP Unpermute 的三个同步点。当前实现来自 `e41b2df`，已覆盖上游在三个调用点增加本卡汇合所修复的问题。 [上游 dX 精度修复](https://github.com/Gff0323/DeepEP_xx/commit/4cfb0c9a020d4ee41f49244884fa29ff6c9823b4)
+
+P1 EP8 在 `c8925ce` 对应 wheel 上验证。核内 X/p redispatch 和保存已 dispatch 输入的路径各通过 552 项门禁，每种路径额外复扫 48 组 dX，均与各自首轮结果逐位一致。两条路径的 24 组同输入 dX 也逐位一致，对固定 Owner 参考的最大相对 RMS 均为 `7.789e-5`。
