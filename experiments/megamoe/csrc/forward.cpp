@@ -262,6 +262,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     // returned tensors do not need a device-wide pre-clear.
     auto expertTokenNums = torch::empty({expertPerRank}, topkIds.options().dtype(torch::kInt32));
     // Inference uses only the working route indices and prefixes up to this offset.
+    TORCH_CHECK(!plannerStatus || weight_before_gmm2_, "BF16 planner status requires training");
     const bool clearInKernel = weight_before_gmm2_ && plannerStatus && !shared.empty();
     auto routingState = weight_before_gmm2_
                             ? AllocateTrainingSavedState(savedStateLayout, x, clearInKernel)

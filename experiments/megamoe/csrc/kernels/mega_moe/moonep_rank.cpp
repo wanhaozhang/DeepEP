@@ -1293,7 +1293,7 @@ template<int R>
     RANK_BARRIER(PUBLISH_LOCAL);
     if (combineAdmission) {
         if (core_idx == 0) {
-            const auto* root = reinterpret_cast<__gm__ uint64_t*>(regions[0] + window.admission);
+            auto* root = reinterpret_cast<__gm__ uint64_t*>(regions[0] + window.admission);
             const uint64_t expected = ReadGmByPassDCache(root);
             int failure = 0;
             for (int peer = 0; peer < R; ++peer) {
