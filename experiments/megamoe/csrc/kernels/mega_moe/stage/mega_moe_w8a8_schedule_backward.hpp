@@ -117,7 +117,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -1317,6 +1317,8 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         replica_.timer = timer_;
         if constexpr (g_coreType == AIV) {
             if (VCore() % 2) replica_.ResetReady(VCore() / 2);
+            // Publish the rank-local pad table before Cube and Vector consumers resume.
+            if (VCore() == 0) InitPadPrefix();
             DataSyncBarrier<MemDsbT::ALL>();
         }
         SyncAll<false>();
@@ -1332,7 +1334,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         }
     }
-    const bool shared = a.shared.w1 != 0;
+    const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
     if (a.balanceMap && replayByExpert && a.shared.mxDy.data && UsesReplicaSchedule() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
@@ -1342,11 +1344,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && !replayAfterDispatch;
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
-        const uint32_t counterRows = a.shared.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows
-                                                       : MegaMoeImpl::kBf16SharedDownRows;
-        const uint64_t sharedCounters = a.balanceMap && shared
-            ? (a.shared.useRoutedQuantizedInput ? 3ULL : 2ULL) * ((a.shared.m + counterRows - 1) / counterRows)
-            : 0;
+        const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
     // Once cleared, each shared producer publishes only its own cache line.
@@ -1422,9 +1420,22 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool assistOwner = earlyOwner && a.fp32WeightGrad &&
                                  VCores() <= MegaMoeBalance::kMaxVectorCores &&
                                  gradientTiles_.tileCount[1] >= 8 * GetBlockNum();
+        // A helper can contribute dW without supplying this Owner's tokens or weights.
+        // In peerwise mode acquire its phase-0 publication once per consuming lane.
+        const bool peerwiseActive = PeerwiseSourceReady();
+        uint32_t activePeers[(MegaMoeBalance::kMaxWorld + 31) / 32]{};
+        const auto acquireActive = [&](uint32_t peer) __aicore__ {
+            if (!peerwiseActive || peer == a.rank) return;
+            auto& acquired = activePeers[peer / 32];
+            const uint32_t bit = 1U << (peer % 32);
+            if (acquired & bit) return;
+            WaitReplaySource(peer);
+            DataSyncBarrier<MemDsbT::ALL>();
+            acquired |= bit;
+        };
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
         if (ownerLane) {
-            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true, acquireActive,
                                       assistOwner ? DrainPart::Leading : DrainPart::All);
             // Return to dP and the rank handshake as soon as every queue stalls.
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
@@ -1476,7 +1487,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // The final fence protects both scratch and published partials.
         // No helper may delay delivery of the dX/dP payloads to its peers.
         if (assistOwner && !ownerLane) {
-            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,
+            gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true, acquireActive,
                                       DrainPart::Trailing);
             gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
         }

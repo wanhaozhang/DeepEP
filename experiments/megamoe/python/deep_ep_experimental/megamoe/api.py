@@ -20,7 +20,7 @@ from .validation import check_routing, collective_check
 if TYPE_CHECKING:
     from torch import Tensor, dtype
     from torch.distributed import ProcessGroup
-    from ._w8a8 import PreparedW8A8Weight
+    from ._w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight
 
     WeightPair = tuple[Tensor, Tensor]
 
@@ -395,6 +395,7 @@ class SymmBuffer:
             self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
             self.dispatch_rebuilder_factory = None
             self._balance = self.last_plan = None
+            self._rank_group_ranks = None
             self._mx_replica_scratch = None
             self._mx_replica_ready = None
             self._w8a8_standalone = True
@@ -609,6 +610,16 @@ class SymmBuffer:
         )
         self._plan_bs = bs
         self._plan_key = key
+
+    def _plan_spec(self, source_tokens, row_order_version=None):
+        from ._rank_plan import PlanSpec, STABLE_ORDINAL, group_ranks
+
+        if self._rank_group_ranks is None:
+            self._rank_group_ranks = group_ranks(self.group)
+        home = self.num_experts // len(self._rank_group_ranks)
+        return PlanSpec(self._rank_group_ranks, self.ranks_per_node, home, home,
+                        self.num_topk, source_tokens, self.max_recv_tokens,
+                        row_order_version or STABLE_ORDINAL)
 
     def _prepare_w8a8_backward(self, value):
         if self._w8a8_backward_plan is None:
@@ -1385,13 +1396,30 @@ def prepare_w8a8_weights(
         return finish(prepare_weights(l1_weights, l2_weights, weight_quant, allocate=allocate))
 
 
+def prepare_shared_w8a8_weights(
+    l1: PreparedW8A8Weight, l2: PreparedW8A8Weight
+) -> PreparedSharedW8A8Weights:
+    """Pack framework-quantized shared weights once per weight version.
+
+    Pass both directions in the canonical routed format, with one expert:
+    W1 [1,2F,H]/[1,H,2F] and W2 [1,H,F]/[1,F,H]. Each direction has
+    contiguous E4M3 values and E8M0 scales of shape [1,N,K/64,2]. Scales
+    may come from 32x32 weight tiles or independent K-axis groups in
+    each orientation. The helper waits on producer events and rearranges
+    W1 dgrad for the shared kernel. Pass the result as prepared_shared_weights.
+    """
+    from ._w8a8 import prepare_shared_weights
+
+    return prepare_shared_weights(l1, l2)
+
+
 def fp8_fp4_mega_moe(
     y: Tensor,
     l1_weights: WeightPair | Tensor,
     l2_weights: WeightPair | Tensor,
     sym_buffer: SymmBuffer,
-    shared_l1_weights: WeightPair | None = None,
-    shared_l2_weights: WeightPair | None = None,
+    shared_l1_weights: WeightPair | Tensor | None = None,
+    shared_l2_weights: WeightPair | Tensor | None = None,
     cumulative_local_expert_recv_stats: Tensor | None = None,
     recipe: tuple[int, int, int] = (1, 1, 32),
     activation: str = "swiglu",
@@ -1401,8 +1429,10 @@ def fp8_fp4_mega_moe(
     x: Tensor | None = None,
     timer: Tensor | None = None,
     prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight] | None = None,
+    prepared_shared_weights: PreparedSharedW8A8Weights | None = None,
     weight_grad_dtype: dtype | None = None,
     weight_grad_out: tuple[Tensor, ...] | None = None,
+    _execution_plan=None,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -1413,7 +1443,11 @@ def fp8_fp4_mega_moe(
     With mma_type="fp8xfp8" and need_grad=True, pass BF16 x and routed
     weights. Unprepared BF16 weights use 32x32 block quantization before
     kernel launch. Pass prepared_weights to reuse prequantized routed weights
-    and bind BF16 or FP32 master weights.
+    and bind BF16 or FP32 master weights. In fused MXFP8 shared mode,
+    prepared_shared_weights supplies the shared operands and leaves the
+    BF16 or FP32 shared weight slots available for autograd. Frameworks
+    can use same-shaped placeholders for prepared weights and consume
+    FP32 gradients directly via weight_grad_out.
     Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
     BF16 output buffers and omit weight_grad_dtype.
     weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
@@ -1428,6 +1462,8 @@ def fp8_fp4_mega_moe(
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math")
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if _execution_plan is not None and not sym_buffer.flexbal:
+        raise ValueError("Execution plan replay requires FlexBal")
     import torch
 
     sym_buffer._runtime.ensure_alive()
@@ -1462,13 +1498,16 @@ def fp8_fp4_mega_moe(
             prepared_weights,
             weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
-            **({"return_counts": False} if sym_buffer.flexbal else {}),
+            prepared_shared=prepared_shared_weights,
+            **({"return_counts": False, "execution_plan": _execution_plan} if sym_buffer.flexbal else {}),
         )
         return
     if weight_grad_dtype is not None or weight_grad_out is not None:
         raise ValueError("weight_grad_dtype and weight_grad_out require W8A8 training mode")
     if prepared_weights is not None:
         raise ValueError("prepared_weights requires W8A8 training mode")
+    if prepared_shared_weights is not None:
+        raise ValueError("prepared_shared_weights requires W8A8 training mode")
     if activation_clamp is not None:
         raise NotImplementedError("Quantized inference uses unclipped SwiGLU")
     _run(

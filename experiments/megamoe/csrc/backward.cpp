@@ -9,6 +9,7 @@
 #include "check.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_pad_prefix.hpp"
 #include "w8a8_dispatch_qp_plan.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 #include "host_utils.hpp"
@@ -452,7 +453,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                 for (const auto& in : *group) no_overlap(out, in);
             }
             for (size_t j = 0; j < shared.size(); ++j) {
-                if (j != 4 && j != 5) no_overlap(out, shared[j]);
+                const bool metadata = a.shared.mxDy.data && (j == 1 || j == 2);
+                if (j != 4 && j != 5 && !metadata) no_overlap(out, shared[j]);
             }
         }
     }
@@ -574,15 +576,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     reserveScratch(a.bt, padded * f);
     reserveScratch(a.sbt, padded * f / 32);
     const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
-    const bool has_replay_flags = a.shared.w1 || (recompute && source_replay);
+    const bool has_replay_flags = a.shared.f || (recompute && source_replay);
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
-    const bool routedSharedDy = a.shared.useRoutedQuantizedInput;
-    const int64_t sharedGroupRows = a.shared.mxDy.data || routedSharedDy ? MegaMoeImpl::kMxSharedBackwardRows
-                                                                         : MegaMoeImpl::kBf16SharedDownRows;
-    const int64_t sharedCounters =
-        balance_map && a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
-    reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+    const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
+    const int64_t prefixBytes = PadPrefixBytes(balance_map.has_value(), e);
+    reserveScratch(a.pipeline, prefixBytes + (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+    a.pipeline += prefixBytes;
     // Only FlexBal serializes access on the caller stream across contexts.
     torch::Tensor transient;
     auto& arena = balance_map ? flexbal_scratch_ : transient;
