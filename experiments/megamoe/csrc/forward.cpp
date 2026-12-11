@@ -2,6 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
+#include "balance.hpp"
 
 #include <limits>
 
@@ -191,8 +192,12 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
                                 c10::optional<torch::Tensor> replicaDescriptor,
                                 const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights,
-                                c10::optional<torch::Tensor> plannerStatus, bool compactReplicaWeights)
+                                c10::optional<torch::Tensor> plannerStatus, bool compactReplicaWeights,
+                                BalancePlan* rankPlanner, const std::vector<torch::Tensor>& plannerInputs,
+                                uint64_t plannerSignature, bool rankProportional, bool rankPrefix)
 {
+    TORCH_CHECK(rankPlanner ? plannerStatus && plannerInputs.size() == 3 : plannerInputs.empty(),
+                "a fused BF16 rank launch requires status, logical IDs, mapping and workspace");
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
     if (compactReplicaWeights) {
@@ -283,6 +288,9 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     }
     SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, clearInKernel);
     tiling.shared = local.args;
+    if (rankPlanner)
+        rankPlanner->rank_plan(plannerInputs[0], topkIds, plannerInputs[1], plannerInputs[2], maxRecvTokens,
+                               rankProportional, plannerSignature, topkWeights, rankPrefix, true);
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),

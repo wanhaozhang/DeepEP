@@ -74,6 +74,8 @@ struct BackwardResult {
 };
 
 // Borrows the root Session window; Python controls its collective lifetime.
+class BalancePlan;
+
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
@@ -93,7 +95,9 @@ public:
                           c10::optional<torch::Tensor> replica_descriptor = c10::nullopt,
                           const std::vector<torch::Tensor>& shared = {}, const std::vector<torch::Tensor>& home_weights = {},
                           c10::optional<torch::Tensor> planner_status = c10::nullopt,
-                          bool compact_replica_weights = false);
+                          bool compact_replica_weights = false, BalancePlan* rank_planner = nullptr,
+                          const std::vector<torch::Tensor>& planner_inputs = {}, uint64_t planner_signature = 0,
+                          bool rank_proportional = false, bool rank_prefix = false);
 
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,

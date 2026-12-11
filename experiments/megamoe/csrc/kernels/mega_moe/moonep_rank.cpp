@@ -189,6 +189,36 @@ __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildRouteHi
     }
 }
 
+// For EP8 small expert groups a TopK row fits in a register bitmap. Check
+// the logical IDs and weights while the same row updates the histogram.
+__simt_vf__ __launch_bounds__(64) inline void BuildCheckedHistogramSimt(
+    __ubuf__ int32_t* ids, __ubuf__ int32_t* hist, __ubuf__ int32_t* errors,
+    __gm__ uint8_t* weights, int rows, int topk, int experts, bool fp32)
+{
+    int mask = 0;
+    for (int row = threadIdx.x; row < rows; row += 64) {
+        uint64_t seen = 0;
+        for (int slot = 0; slot < topk; ++slot) {
+            const int i = row * topk + slot;
+            const auto expert = static_cast<uint32_t>(ids[i]);
+            if (expert >= experts) {
+                mask |= 1;
+            } else {
+                const uint64_t bit = uint64_t{1} << expert;
+                if (seen & bit) mask |= 2;
+                seen |= bit;
+                asc_atomic_add(hist + expert, 1);
+            }
+            const uint32_t bits = fp32 ? reinterpret_cast<__gm__ uint32_t*>(weights)[i] >> 16 :
+                                         reinterpret_cast<__gm__ uint16_t*>(weights)[i];
+            if ((bits & 0x7f80U) == 0x7f80U) mask |= 4;
+        }
+    }
+    if (mask & 1) asc_atomic_add(errors, 1);
+    if (mask & 2) asc_atomic_add(errors + 1, 1);
+    if (mask & 4) asc_atomic_add(errors + 2, 1);
+}
+
 __simt_vf__ __launch_bounds__(kSourceDupSimtMaxThreads) inline void BuildAllocCumsumSimt(
     __ubuf__ int32_t* alloc,
     __gm__ int32_t* alloc_cumsum,
@@ -958,7 +988,8 @@ template<int R>
 [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
-    bool use_rank_prefix, bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32) {
+    bool use_rank_prefix, bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32,
+    bool integrated_admission) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount] = {};
@@ -998,7 +1029,16 @@ template<int R>
     // repeat TPipe initialization/synchronization and buffer setup.
     using ArchTag = PlanningAscend950;
     Catlass::Arch::Resource<ArchTag> resource;
-    if (admit) {
+    const bool combineAdmission = integrated_admission && admit && R == 8 && E <= 64;
+    auto* rankCounters = reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    if (combineAdmission && capture) {
+        // These separate admission stages have no duration on the integrated path.
+        for (int i = MegaMoeBalance::VALIDATE_LOCAL; i < MegaMoeBalance::ADMIT_DONE; ++i)
+            cycles[i] = cycles[MegaMoeBalance::ENTRY_INIT];
+    }
+#endif
+    if (admit && !combineAdmission) {
         auto flags = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         Duplicate(flags, int32_t(0), 8);
         PipeBarrier<PIPE_V>();
@@ -1057,7 +1097,9 @@ template<int R>
     auto tpe_all = base + ws.sources;
     auto mapping = reinterpret_cast<__gm__ int32_t*>(physical_map);
     const int32_t route_core_num = IntMin(core_num, kMaxPlanningCores);
-    const int32_t items_per_core = (N + route_core_num - 1) / route_core_num;
+    const int32_t items_per_core = combineAdmission
+        ? ((N / topk + route_core_num - 1) / route_core_num) * topk
+        : (N + route_core_num - 1) / route_core_num;
     const int32_t begin = core_idx * items_per_core;
     const int32_t end = IntMin(begin + items_per_core, N);
     AscendC::GlobalTensor<int32_t> topk_gm;
@@ -1101,14 +1143,16 @@ template<int R>
     // rows later become exclusive per-core expert prefixes for dst ordinals.
     if (core_idx < route_core_num) {
         const int32_t histogram_bytes = AlignUpBytes(E * kInt32Bytes, 32);
+        const int32_t scratch_bytes = combineAdmission ? 32 : 0;
         AscendC::LocalTensor<int32_t> route_tile_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(histogram_bytes));
-        AscendC::Duplicate(work_ub, static_cast<int32_t>(0), E);
+                static_cast<uint32_t>(histogram_bytes + scratch_bytes));
+        const int32_t tileElems = combineAdmission
+            ? kRouteHistogramTileElems / topk * topk : kRouteHistogramTileElems;
+        AscendC::Duplicate(work_ub, static_cast<int32_t>(0), E + scratch_bytes / sizeof(int32_t));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        for (int32_t base = begin; base < end; base += kRouteHistogramTileElems) {
-            const int32_t len =
-                IntMin(kRouteHistogramTileElems, end - base);
+        for (int32_t base = begin; base < end; base += tileElems) {
+            const int32_t len = IntMin(tileElems, end - base);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             AscendC::DataCopyExtParams copy_params(
                 1,
@@ -1127,11 +1171,17 @@ template<int R>
             const uint32_t thread_count = static_cast<uint32_t>(IntMin(
                 ((len + 31) / 32) * 32,
                 kSourceDupSimtMaxThreads));
-            asc_vf_call<BuildRouteHistogramSimt>(
-                dim3(thread_count),
-                (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)work_ub.GetPhyAddr(),
-                len);
+            if (combineAdmission) {
+                auto* histogram = (__ubuf__ int32_t*)work_ub.GetPhyAddr();
+                asc_vf_call<BuildCheckedHistogramSimt>(
+                    dim3(64), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(), histogram,
+                    histogram + E, probabilities + static_cast<uint64_t>(base) * (fp32 ? 4 : 2),
+                    len / topk, topk, E, fp32);
+            } else {
+                asc_vf_call<BuildRouteHistogramSimt>(
+                    dim3(thread_count), (__ubuf__ int32_t*)route_tile_ub.GetPhyAddr(),
+                    (__ubuf__ int32_t*)work_ub.GetPhyAddr(), len);
+            }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
@@ -1152,10 +1202,25 @@ template<int R>
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        if (combineAdmission) {
+            const int mask = int(work_ub.GetValue(E) != 0) |
+                             (int(work_ub.GetValue(E + 1) != 0) << 1) |
+                             (int(work_ub.GetValue(E + 2) != 0) << 2);
+            WriteGmByPassDCache(rankCounters + core_idx * MegaMoeBalance::kReadyLineInts + 3, mask);
+        }
     }
     RANK_STAMP(HIST_CORE);
     AscendC::SyncAll<true>();
     RANK_STAMP(HIST_JOIN);
+    if (combineAdmission && core_idx == 0) {
+        int errors = 0;
+        for (int lane = 0; lane < route_core_num; ++lane)
+            errors |= ReadGmByPassDCache(rankCounters + lane * MegaMoeBalance::kReadyLineInts + 3);
+        auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[rank] + window.admission);
+        WriteGmByPassDCache(row, static_cast<uint32_t>(signature));
+        WriteGmByPassDCache(row + 1, static_cast<uint32_t>(signature >> 32));
+        WriteGmByPassDCache(row + 2, static_cast<uint32_t>(errors));
+    }
 
     // Reduce [route_core_num, E] by expert slices. A 64-expert slice is one
     // 256-byte vector width, while multiple cores remove the core-0 bottleneck.
@@ -1226,6 +1291,35 @@ template<int R>
     }
     RANK_STAMP(HIST_PUBLISH);
     RANK_BARRIER(PUBLISH_LOCAL);
+    if (combineAdmission) {
+        if (core_idx == 0) {
+            const auto* root = reinterpret_cast<__gm__ uint64_t*>(regions[0] + window.admission);
+            const uint64_t expected = ReadGmByPassDCache(root);
+            int failure = 0;
+            for (int peer = 0; peer < R; ++peer) {
+                auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[peer] + window.admission);
+                int reason = ReadGmByPassDCache(row + 2);
+                if (!reason && ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(row)) != expected)
+                    reason = 9;
+                if (reason) {
+                    failure = -(16 + peer * 16 + reason);
+                    break;
+                }
+            }
+            WriteGmByPassDCache(rankCounters + 2, failure);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::SyncAll<true>();
+        const int failure = ReadGmByPassDCache(rankCounters + 2);
+        if (failure) {
+            for (int d = core_idx; d < R; d += core_num)
+                WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, failure);
+            // A rank rejected during host preparation still joins through
+            // rank_control, which uses exactly these two collective epochs.
+            RANK_BARRIER(RETIRE_LOCAL);
+            return;
+        }
+    }
 
     // Stage 2: allgather tpe by contiguous (peer, expert-tile) tasks. This
     // avoids issuing one tiny copy per peer from every core when E is small.
@@ -2107,12 +2201,13 @@ template<int R>
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
-    bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32) {
+    bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32,
+    bool integrated_admission) {
     if (world == 8) {
-        mega_moe_moonep_rank<8><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, rank_prefix, admit, signature, probabilities, topk, fp32);
+        mega_moe_moonep_rank<8><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, rank_prefix, admit, signature, probabilities, topk, fp32, integrated_admission);
     } else if (world == 32) {
-        mega_moe_moonep_rank<32><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32);
+        mega_moe_moonep_rank<32><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32, integrated_admission);
     } else {
-        mega_moe_moonep_rank<64><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32);
+        mega_moe_moonep_rank<64><<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, false, admit, signature, probabilities, topk, fp32, integrated_admission);
     }
 }

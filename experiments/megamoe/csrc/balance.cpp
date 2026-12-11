@@ -22,7 +22,7 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool rank_prefix, bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool integrated_admission);
 
 extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
 
@@ -188,7 +188,7 @@ torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
                             int64_t capacity, bool proportional, c10::optional<uint64_t> signature,
-                            c10::optional<torch::Tensor> probabilities, bool rank_prefix)
+                            c10::optional<torch::Tensor> probabilities, bool rank_prefix, bool integrated_admission)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -209,6 +209,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
     const auto stream = c10_npu::getCurrentNPUStream();
     TORCH_CHECK(signature.has_value() == probabilities.has_value(), "admission requires route weights and signature");
+    TORCH_CHECK(!integrated_admission || signature, "integrated admission requires a call signature");
     if (probabilities) {
         CheckTensor(*probabilities, 2, "rank route weights");
         TORCH_CHECK(probabilities->device() == ids.device() && probabilities->sizes() == ids.sizes() &&
@@ -216,12 +217,12 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                     "invalid rank route weights");
         Record(*probabilities);
     }
+    for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
                    config_.baseOffset + layout_.totalBytes, capture, proportional, rank_prefix, signature.has_value(), signature.value_or(0),
                    probabilities ? Ptr(*probabilities) : nullptr, ids.size(1),
-                   probabilities && probabilities->scalar_type() == torch::kFloat);
-    for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
+                   probabilities && probabilities->scalar_type() == torch::kFloat, integrated_admission);
 }
 
 void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, c10::optional<torch::Tensor> map)

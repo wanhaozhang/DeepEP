@@ -113,7 +113,7 @@ __aicore__ inline void ClearBF16FusedForwardState(GM_ADDR context, GM_ADDR state
 
         auto clear = [&](GM_ADDR ptr, uint64_t bytes) __aicore__ {
             const uint64_t words = bytes / sizeof(int32_t);
-            const uint64_t perLane = AlignUp((words + lanes - 1) / lanes, kWordsPerBlock);
+            const uint64_t perLane = MegaMoeBF16Impl::AlignUp((words + lanes - 1) / lanes, kWordsPerBlock);
             const uint64_t first = lane * perLane;
             const uint64_t end = first + perLane < words ? first + perLane : words;
             GlobalTensor<int32_t> gm;
@@ -131,7 +131,7 @@ __aicore__ inline void ClearBF16FusedForwardState(GM_ADDR context, GM_ADDR state
                                                       tiling.compactTokenCountExchange != 0);
         const auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(context);
         auto window = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[ctx->epRankId]);
-        clear(window + kPeerDataOffset, AlignUp(counts.payloadOffset, kAlignment512) - kPeerDataOffset);
+        clear(window + kPeerDataOffset, MegaMoeBF16Impl::AlignUp(counts.payloadOffset, kAlignment512) - kPeerDataOffset);
         const auto& shared = tiling.shared;
         const uint64_t flags = (2 + MegaMoeImpl::SharedActivationChunks(shared.m)) * blocks +
                                MegaMoeImpl::SharedDownRowGroups(shared.m);

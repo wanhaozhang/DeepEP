@@ -64,7 +64,8 @@ PYBIND11_MODULE(_C, module)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
-             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("rank_prefix") = false)
+             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt,
+             py::arg("rank_prefix") = false, py::arg("integrated_admission") = false)
         .def("moonep_plus", &BalancePlan::moonep_plus)
         .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"), py::arg("map") = c10::nullopt)
         .def("restore_replica_weights", &BalancePlan::restore_replica_weights, py::arg("weight1"), py::arg("weight2"),
@@ -106,7 +107,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("save_gmm1_output"), py::arg("capture_timer"), py::arg("save_dispatched_x") = true,
              py::arg("replica_descriptor") = c10::nullopt, py::arg("shared") = std::vector<torch::Tensor>{},
              py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("planner_status") = c10::nullopt,
-             py::arg("compact_replica_weights") = false)
+             py::arg("compact_replica_weights") = false, py::arg("rank_planner") = nullptr,
+             py::arg("planner_inputs") = std::vector<torch::Tensor>{}, py::arg("planner_signature") = 0,
+             py::arg("rank_proportional") = false, py::arg("rank_prefix") = false)
         .def("backward", &BF16Plan::backward, py::arg("grad_y"), py::arg("topk_weights"), py::arg("weight1"),
              py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
              py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),

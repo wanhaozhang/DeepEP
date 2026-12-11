@@ -64,6 +64,10 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             options["compact_replica_weights"] = True
     if call.online_plan is not None:
         options["planner_status"] = call.online_plan.status_words
+    if call.rank_launch is not None:
+        logical, mapping, work, signature, proportional, prefix = call.rank_launch
+        options.update(rank_planner=owner._native_rank_plan, planner_inputs=(logical, mapping, work),
+                       planner_signature=signature, rank_proportional=proportional, rank_prefix=prefix)
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False,

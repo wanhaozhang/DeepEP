@@ -18,7 +18,7 @@ from deep_ep._native import require_native
 from deep_ep._runtime import integer
 from deep_ep._store import StoreGroup
 from . import api
-from ._rank_plan import RANK_PLANNERS
+from ._rank_plan import DeviceRankPlan, RANK_PLANNERS
 from .balancing_plan import FixedOwnerPlan, proportional_rank_plan, plan_expert_balance, plan_from_quota, _source_quota, _proportional_source_quota
 from .validation import collective_check
 
@@ -37,6 +37,7 @@ class _BalancedCall:
     direct_home: bool = False
     online_plan: object = None
     peer_home_weights: object = None
+    rank_launch: tuple | None = None
 
 
 def vmm_granularity() -> int:
@@ -285,6 +286,7 @@ class BalancedBF16Buffer:
             self._balance = ext.BalancePlan(*plan_args, True) if zero_copy_home_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
                 self._balance.enable_rank_planner()
+                self._native_rank_plan = self._balance
         except Exception as failure:
             error = str(failure)
         try:
@@ -384,12 +386,14 @@ class BalancedBF16Buffer:
         return result
 
     def _rank_plan(self, bs, outputs, signature=None, probabilities=None, *, defer_status=False):
-        from ._rank_plan import DeviceRankPlan
         physical, mapping, work = outputs
         prefix = self.planner == "moonep_rank_prefix_proportional"
         proportional = prefix or self.planner == "moonep_rank_proportional"
+        options = dict(rank_prefix=prefix)
+        if defer_status:
+            options["integrated_admission"] = True
         self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
-                                proportional, signature, probabilities, rank_prefix=prefix)
+                                proportional, signature, probabilities, **options)
         return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
 
     def make_plan(self, bs=None):
@@ -538,7 +542,7 @@ def balanced_bf16_mega_moe(
         )
         rank_mode = owner.planner in RANK_PLANNERS
         online_rank = rank_mode and plan is None
-        caller = b._runtime.use_bf16_caller_stream()
+        b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
         call_key = (signature, online_rank, owner.planner)
         direct_home = online_rank and owner.forward_schedule == 1
@@ -561,8 +565,17 @@ def balanced_bf16_mega_moe(
                 error = str(failure)
         if online_rank and error is None:
             signature_id = call_signature("rank call", call_key)
+            rank_launch = None
             if defer_status:
-                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
+                if not getattr(b, "_replica_weight_udma", False) or peer_home_weights is not None:
+                    prefix = owner.planner == "moonep_rank_prefix_proportional"
+                    proportional = prefix or owner.planner == "moonep_rank_proportional"
+                    physical, mapping, work = outputs
+                    placement = DeviceRankPlan(physical, mapping, work, owner.home_experts,
+                                               owner.max_recv_tokens, proportional, defer_status=True)
+                    rank_launch = (owner.topk_idx[:bs], mapping, work, signature_id, proportional, prefix)
+                else:
+                    placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
                 # The main kernel checks admission and selects the replica descriptor on device.
                 has_replicas = True
             else:
@@ -572,7 +585,7 @@ def balanced_bf16_mega_moe(
                 execution = (*execution[:2], None, None)
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
                                  owner.gradient_return, direct_home, placement if defer_status else None,
-                                 peer_home_weights)
+                                 peer_home_weights, rank_launch)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)
