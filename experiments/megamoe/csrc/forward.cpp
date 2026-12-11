@@ -3,6 +3,7 @@
 
 #include "plan.hpp"
 #include "balance.hpp"
+#include "planner_status_readback.hpp"
 
 #include <limits>
 
@@ -289,9 +290,18 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     }
     SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, clearInKernel);
     tiling.shared = local.args;
-    if (rankPlanner)
+    bool statusRecorded = false;
+    if (rankPlanner) {
+        if (!planner_readback_) {
+            auto readback = std::make_unique<PlannerStatusReadback>(x.device());
+            if (readback->initialize(plannerStatus->numel())) planner_readback_ = std::move(readback);
+        }
         rankPlanner->rank_plan(plannerInputs[0], topkIds, plannerInputs[1], plannerInputs[2], maxRecvTokens,
                                rankProportional, plannerSignature, topkWeights, rankPrefix, true);
+        // Still launch MegaMoE if the event fails. Peers must enter the same
+        // forward, and Python can read the status on the caller stream.
+        if (planner_readback_) statusRecorded = planner_readback_->record(stream.stream());
+    }
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),
@@ -304,6 +314,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                         ptr(routingState), dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr,
                                         ptr(workspace_), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, replica);
     }
+    const bool statusEnqueued = statusRecorded && planner_readback_->enqueue(*plannerStatus);
     // The remaining outputs and scratch were allocated on the kernel stream.
     for (const auto* tensor : {&x, &topkIds, &topkWeights, &weight1, &weight2, &out}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
@@ -321,7 +332,14 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         RememberAllocation(routingState);
         if (dispatchOutput.defined()) RememberAllocation(dispatchOutput);
     }
-    return {out, expertTokenNums, weight_before_gmm2_ ? routingState : torch::Tensor(), dispatchOutput, timer};
+    ForwardResult result{out, expertTokenNums, weight_before_gmm2_ ? routingState : torch::Tensor(),
+                         dispatchOutput, timer, c10::nullopt, false};
+    if (statusEnqueued) {
+        const auto [minimum, hasReplicas] = planner_readback_->finish();
+        result.planner_min_status = minimum;
+        result.planner_has_replicas = hasReplicas;
+    }
+    return result;
 }
 
 }  // namespace deepep::megamoe::bf16

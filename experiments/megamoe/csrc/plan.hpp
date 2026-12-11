@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <torch/extension.h>
@@ -63,6 +64,8 @@ struct ForwardResult {
     torch::Tensor saved_state;
     torch::Tensor dispatch_output;
     torch::Tensor timer;
+    c10::optional<int32_t> planner_min_status;
+    bool planner_has_replicas = false;
 };
 
 struct BackwardResult {
@@ -75,11 +78,13 @@ struct BackwardResult {
 
 // Borrows the root Session window; Python controls its collective lifetime.
 class BalancePlan;
+class PlannerStatusReadback;
 
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
              int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0);
+    ~BF16Plan();
 
     void close();
     void prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv, double limit,
@@ -160,6 +165,7 @@ private:
     uint32_t udma_stages_;
     uint32_t udma_qps_;
 
+    std::unique_ptr<PlannerStatusReadback> planner_readback_;
     int context_rank_ = -1;
     int context_world_size_ = -1;
 };

@@ -50,10 +50,13 @@ class DeviceRankPlan:
 
     def check_status(self):
         status = self.status_words.cpu().tolist()
-        check_admission(min(status))
-        if min(status) < 0:
+        self.accept_status(min(status), any(status))
+
+    def accept_status(self, minimum, has_replicas):
+        check_admission(minimum)
+        if minimum < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
-        self.is_identity = not any(status)
+        self.is_identity = not has_replicas
 
     @cached_property
     def snapshot(self):

@@ -89,7 +89,9 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("counts", &ForwardResult::counts)
         .def_readonly("saved_state", &ForwardResult::saved_state)
         .def_readonly("dispatch_output", &ForwardResult::dispatch_output)
-        .def_readonly("timer", &ForwardResult::timer);
+        .def_readonly("timer", &ForwardResult::timer)
+        .def_readonly("planner_min_status", &ForwardResult::planner_min_status)
+        .def_readonly("planner_has_replicas", &ForwardResult::planner_has_replicas);
     py::class_<BackwardResult>(module, "BackwardResult")
         .def_readonly("dx", &BackwardResult::dx)
         .def_readonly("dtopk_weights", &BackwardResult::dtopk_weights)

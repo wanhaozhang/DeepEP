@@ -255,7 +255,8 @@ def test_no_grad_keeps_training_semantics_without_graph(owner):
 
 
 @pytest.mark.parametrize("admitted", [True, False])
-def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitted):
+@pytest.mark.parametrize("native_status", [True, False])
+def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitted, native_status):
     from contextlib import nullcontext
 
     b, events, _, _ = owner
@@ -274,18 +275,37 @@ def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitt
         if not admitted:
             raise ValueError("planner rejected")
 
-    def launch(*args, home_weights, planner_status):
+    def accept_status(minimum, has_replicas):
+        events.append("used native planner status")
+        assert minimum == (0 if admitted else -17)
+        assert has_replicas is admitted
+        if not admitted:
+            raise ValueError("planner rejected")
+
+    b._native_rank_plan = object()
+    rank_launch = (b.topk_idx, status, status, 0, True, True) if native_status else None
+
+    def launch(*args, home_weights, planner_status, **rank_options):
         events.append("launch")
         assert planner_status is status and home_weights == [w1, w2]
+        if native_status:
+            assert rank_options["rank_planner"] is b._native_rank_plan
+        else:
+            assert not rank_options
         _, _, _, _, _, _, _, _, _, _, save_x, _, shared = args
         assert not save_x
         assert len(shared) == 4 and shared[0] is x and shared[1] is sw1 and shared[2] is sw2
         assert shared[3].shape == (2, x.shape[0], sw2.shape[2])
-        return SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
+        result = SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
+        if native_status:
+            result.planner_min_status = 0 if admitted else -17
+            result.planner_has_replicas = admitted
+        return result
 
     call = balance._BalancedCall(
         b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
-        direct_home=True, online_plan=SimpleNamespace(status_words=status, check_status=check_status),
+        direct_home=True, rank_launch=rank_launch,
+        online_plan=SimpleNamespace(status_words=status, check_status=check_status, accept_status=accept_status),
     )
     args = (b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p,
             w1, w2, torch.empty_like(x), (sw1, sw2))
@@ -298,7 +318,7 @@ def test_planner_status_is_separate_from_shared_state(owner, monkeypatch, admitt
         with pytest.raises(ValueError, match="planner rejected"):
             autograd.forward_call(*args)
         assert b.last_counts is previous
-    assert events == ["launch", "read planner status"]
+    assert events == ["launch", "used native planner status" if native_status else "read planner status"]
 
 
 def test_identity_skips_replica_publication_and_owner_reduction(owner):

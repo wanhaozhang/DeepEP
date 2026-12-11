@@ -77,7 +77,11 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     if call.online_plan is not None:
         # Report admission failure before publishing counts or attaching an autograd
         # node to out. The routed launch already has its unanimous device guard.
-        call.online_plan.check_status()
+        minimum = result.planner_min_status if call.rank_launch is not None else None
+        if minimum is None:
+            call.online_plan.check_status()
+        else:
+            call.online_plan.accept_status(minimum, result.planner_has_replicas)
     owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
     # Native forward sees a descriptor containing raw pointers. Retain its

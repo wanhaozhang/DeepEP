@@ -3,6 +3,7 @@
 
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
 #include "plan.hpp"
+#include "planner_status_readback.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -419,8 +420,11 @@ void BF16Plan::RecordIfForeign(const torch::Tensor& tensor) const
     c10_npu::NPUCachingAllocator::recordStream(storage.data_ptr(), stream);
 }
 
+BF16Plan::~BF16Plan() = default;
+
 void BF16Plan::close()
 {
+    planner_readback_.reset();
     allocations_.clear();
     address_ = 0;
     context_ = torch::Tensor();
