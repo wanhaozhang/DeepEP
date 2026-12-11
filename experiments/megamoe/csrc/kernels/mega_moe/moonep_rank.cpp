@@ -22,6 +22,8 @@
 using namespace AscendC;
 namespace {
 
+// Independent build switches for the next board-approved A/B round.
+
 constexpr int32_t kFillTileElems = 1024; // must be 32B aligned
 constexpr int32_t kInt32Bytes = 4;
 constexpr int32_t kMaxPlanningCores = 56;
@@ -114,6 +116,12 @@ struct PlanningAscend950 : Catlass::Arch::Ascend950 {
 };
 
 using PlanningResource = Catlass::Arch::Resource<PlanningAscend950>;
+struct MatrixTaskPartition {
+    bool parallel;
+    int quota_workers;
+    int token_begin, token_workers;
+};
+
 struct PrefetchUbLayout {
     int32_t group_counts_offset;
     int32_t group_counts_bytes;
@@ -258,6 +266,69 @@ __simt_vf__ __launch_bounds__(32) inline void BuildSourceQuotaBoundaries(
     }
 }
 
+// EP8 quota tiles are staged as eight 32-byte rows. Keep the original integer
+// rounding and source-rank tie order while avoiding scalar GM matrix loads.
+// Four eight-thread groups process four experts. Each source rank computes
+// its own exact quotient/remainder; lane zero applies stable remainder ties.
+// All 32 threads visit every barrier, including inactive tail expert groups.
+__simt_vf__ __launch_bounds__(32) inline void BuildSourceQuotaBoundariesCooperative(
+    __ubuf__ int32_t* sources, __ubuf__ int32_t* allocation, __ubuf__ int32_t* scratch,
+    __gm__ int32_t* boundaries, int32_t first, int32_t count, int32_t rank) {
+    const int thread = static_cast<int>(threadIdx.x);
+    const int e = thread / 8, source = thread % 8;
+    auto* state = scratch + e * 32;
+    if (e < count) {
+        state[source] = sources[source * 8 + e];
+        if (source == 0) {
+            int total = 0, boundary = 0, active = 0;
+            for (int s = 0; s < 8; ++s) {
+                const int value = sources[s * 8 + e];
+                total += value;
+                if (s < rank) boundary += value;
+                active += allocation[s * 8 + e] > 0;
+            }
+            state[24] = total;
+            state[25] = boundary;
+            state[26] = active;
+        }
+    }
+    asc_syncthreads();
+    for (int d = 0; d < 8; ++d) {
+        if (e < count && state[26] > 1) {
+            const int demand = allocation[d * 8 + e], total = state[24];
+            if (demand > 0 && demand != total) {
+                const int64_t product = static_cast<int64_t>(state[source]) * demand;
+                const int take = static_cast<int>(product / total);
+                state[8 + source] = take;
+                state[16 + source] = static_cast<int>(product - static_cast<int64_t>(take) * total);
+            }
+        }
+        asc_syncthreads();
+        if (e < count && state[26] > 1 && source == 0) {
+            const int demand = allocation[d * 8 + e];
+            if (demand > 0 && demand == state[24]) {
+                state[25] += state[rank];
+            } else if (demand > 0) {
+                int extra = demand;
+                for (int s = 0; s < 8; ++s) extra -= state[8 + s];
+                while (extra > 0) {
+                    int best = 0;
+                    for (int s = 1; s < 8; ++s)
+                        if (state[16 + s] > state[16 + best]) best = s;
+                    ++state[8 + best];
+                    state[16 + best] = -1;
+                    --extra;
+                }
+                state[25] += state[8 + rank];
+                for (int s = 0; s < 8; ++s) state[s] -= state[8 + s];
+            }
+            state[24] -= demand;
+            boundaries[(first + e) * 8 + d] = state[25];
+        }
+        asc_syncthreads();
+    }
+}
+
 __simt_vf__ __launch_bounds__(kPrefetchSimtMaxThreads) inline void SelectPrefetchExpertsSimt(
     __ubuf__ int32_t* group_counts,
     __ubuf__ int32_t* selected_experts,
@@ -328,85 +399,78 @@ __simt_vf__ __launch_bounds__(kPrefetchSimtMaxThreads) inline void SelectPrefetc
     }
 }
 
-__simt_vf__ __launch_bounds__(kCoreCursorSimtMaxThreads) inline void ReduceExpertTileTotalSimt(
-    __ubuf__ int32_t* expert_counts,
-    __ubuf__ int32_t* thread_totals,
-    __ubuf__ int32_t* tile_total,
-    int32_t expert_count,
-    int32_t thread_count) {
-    const int32_t thread = static_cast<int32_t>(threadIdx.x);
-    int32_t local_total = 0;
-    for (int32_t expert = thread; expert < expert_count;
-         expert += thread_count) {
-        local_total += expert_counts[expert];
+// Small-E specialization: each candidate independently computes its exact
+// order. Read all original counts before any selected entry is cleared.
+__simt_vf__ __launch_bounds__(64) inline void SelectPrefetchExpertsSmallSimt(
+    __ubuf__ int32_t* counts, __ubuf__ int32_t* selected,
+    int experts, int copies, int local_begin, int local_end)
+{
+    const int e = static_cast<int>(threadIdx.x);
+    if (e < copies) {
+        selected[e] = -1;
+        counts[experts + e] = 0;
     }
-    thread_totals[thread] = local_total;
-    asc_syncthreads();
-
-    if (thread == 0) {
-        int32_t total = 0;
-        for (int32_t source_thread = 0; source_thread < thread_count;
-             ++source_thread) {
-            total += thread_totals[source_thread];
+    int order = copies;
+    int value = 0;
+    if (e < experts && (e < local_begin || e >= local_end)) {
+        value = counts[e];
+        if (value > 0) {
+            order = 0;
+            for (int other = 0; other < experts; ++other) {
+                if (other >= local_begin && other < local_end) continue;
+                const int v = counts[other];
+                if (v > value || (v == value && other > e)) ++order;
+            }
         }
-        tile_total[0] = total;
+    }
+    asc_syncthreads();
+    if (order < copies) {
+        selected[order] = e;
+        counts[experts + order] = value;
+        counts[e] = 0;
+    }
+    asc_syncthreads();
+}
+
+// Build independent expert slots in SIMT; counts still contains every
+// unselected expert's original allocation after prefetch selection.
+__simt_vf__ __launch_bounds__(kPrefetchSimtMaxThreads) inline void BuildReplicaMapSimt(
+    __ubuf__ int32_t* counts, __ubuf__ int32_t* selected, __ubuf__ int32_t* flags,
+    __gm__ int32_t* mapping, __gm__ int32_t* offsets,
+    int experts, int copies, int dest, int threads)
+{
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread < 2) flags[thread] = 0;
+    asc_syncthreads();
+    for (int j = thread; j < copies; j += threads) {
+        const int copy = selected[j];
+        mapping[dest * (2 * copies) + j] = dest * copies + j;
+        mapping[dest * (2 * copies) + copies + j] = copy;
+        if (copy >= 0) asc_atomic_add(flags, 1);
+    }
+    for (int e = thread; e < experts; e += threads) {
+        int slot = e / copies == dest ? e % copies : -1;
+        for (int j = 0; j < copies; ++j)
+            if (selected[j] == e) slot = copies + j;
+        if (slot < 0 && counts[e] > 0) asc_atomic_add(flags + 1, 1);
+        offsets[dest * experts + e] = slot < 0 ? -1 : dest * (2 * copies) + slot;
     }
 }
 
-__simt_vf__ __launch_bounds__(kCoreCursorSimtMaxThreads) inline void BuildCoreExpertCursorsSimt(
-    __ubuf__ int32_t* core_counts,
-    __ubuf__ int32_t* tpe_counts,
-    __ubuf__ int32_t* thread_prefix,
-    __ubuf__ int32_t* expert_carry,
-    int32_t core_count,
-    int32_t expert_count,
-    int32_t row_stride,
-    int32_t thread_count) {
-    const int32_t thread = static_cast<int32_t>(threadIdx.x);
-    const int32_t experts_per_thread =
-        (expert_count + thread_count - 1) / thread_count;
-    const int32_t begin = thread * experts_per_thread;
-    int32_t end = begin + experts_per_thread;
-    if (end > expert_count) {
-        end = expert_count;
-    }
-
-    int32_t local_total = 0;
-    for (int32_t expert = begin; expert < end; ++expert) {
-        local_total += tpe_counts[expert];
-        tpe_counts[expert] = local_total;
-    }
-    thread_prefix[thread] = local_total;
-    asc_syncthreads();
-
-    if (thread == 0) {
-        int32_t prefix = expert_carry[0];
-        for (int32_t source_thread = 0;
-             source_thread < thread_count;
-             ++source_thread) {
-            const int32_t thread_total = thread_prefix[source_thread];
-            thread_prefix[source_thread] = prefix;
-            prefix += thread_total;
-        }
-        expert_carry[0] = prefix;
-    }
-    asc_syncthreads();
-
-    const int32_t thread_base = thread_prefix[thread];
-    for (int32_t expert = begin; expert < end; ++expert) {
-        const int32_t expert_base =
-            thread_base + (expert == begin ? 0 : tpe_counts[expert - 1]);
-        int32_t cursor = expert_base;
-        for (int32_t source_core = 0;
-             source_core < core_count;
-             ++source_core) {
-            const int32_t offset = source_core * row_stride + expert;
-            const int32_t count = core_counts[offset];
-            core_counts[offset] = cursor;
-            cursor += count;
+// Only the difference between a core cursor and core 0 is consumed.
+// The common expert-major base cancels, so compute that difference directly.
+__simt_vf__ __launch_bounds__(kCoreCursorSimtMaxThreads) inline void BuildCoreExpertRelativeCursorsSimt(
+    __ubuf__ int32_t* counts, int cores, int experts, int stride, int threads)
+{
+    for (int e = static_cast<int>(threadIdx.x); e < experts; e += threads) {
+        int prefix = 0;
+        for (int core = 0; core < cores; ++core) {
+            const int offset = core * stride + e;
+            const int count = counts[offset];
+            counts[offset] = prefix;
+            prefix += count;
         }
     }
-    asc_syncthreads();
 }
 
 __simt_vf__ __launch_bounds__(kDstSimtMaxThreads) inline void BuildDstTileSimt(
@@ -545,6 +609,26 @@ __aicore__ inline int32_t AlignUpBytes(int32_t value, int32_t alignment) {
 
 __aicore__ inline int32_t AlignUpInt32(int32_t value) {
     return ((value + 7) / 8) * 8;
+}
+
+// All outputs are disjoint rows/columns of the admitted R*E matrices.
+// Restrict the fused schedule to EP8 with spare AIVs and aligned expert rows.
+__aicore__ inline void InitMatrixTaskPartition(int ranks, int experts, int workers, MatrixTaskPartition& plan)
+{
+    plan.parallel = ranks == 8 && experts >= 8 && experts % 8 == 0 && workers >= ranks + 2;
+    plan.token_workers = plan.parallel ? IntMin(8, IntMin(experts / 8, (workers-ranks)/2)) : 0;
+    plan.quota_workers = plan.parallel ? workers-ranks-plan.token_workers : 0;
+    plan.token_begin = ranks + plan.quota_workers;
+}
+
+__aicore__ inline void PartitionExpertBlocks(int experts, int workers, int lane, int& begin, int& end)
+{
+    const int blocks = (experts+7)/8;
+    const int per_worker = blocks/workers, tail = blocks%workers;
+    const int first = lane*per_worker + IntMin(lane,tail);
+    const int count = per_worker + (lane<tail ? 1 : 0);
+    begin = IntMin(experts,first*8);
+    end = IntMin(experts,(first+count)*8);
 }
 
 __aicore__ inline void InitDstUbLayout(
@@ -714,24 +798,42 @@ __aicore__ inline void FillContiguousGm(
 }
 
 
+template <bool UseBitset, bool CheckWeights = true>
 __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* ids, __gm__ uint8_t* weights,
     __ubuf__ int32_t* errors, int rows, int topk, int experts, bool fp32, int core, int cores)
 {
     int mask = 0;
     for (int row = core * 64 + threadIdx.x; row < rows; row += cores * 64) {
-        int seen[32];  // TopK is bounded independently of the number of experts.
+        // The <=64-expert specialization has no dynamically indexed private
+        // array or quadratic scan. Keep the general TopK<=32 path for larger E.
+        int seen[UseBitset ? 1 : 32];
+        uint32_t seen_lo = 0, seen_hi = 0;
         for (int slot = 0; slot < topk; ++slot) {
             const int i = row * topk + slot, id = ids[i];
             if (static_cast<uint32_t>(id) >= static_cast<uint32_t>(experts)) {
                 mask |= 1;
             } else {
-                for (int prior = 0; prior < slot; ++prior)
-                    if (seen[prior] == id) mask |= 2;
+                if constexpr (UseBitset) {
+                    if (id < 32) {
+                        const uint32_t bit = uint32_t(1) << id;
+                        if (seen_lo & bit) mask |= 2;
+                        seen_lo |= bit;
+                    } else {
+                        const uint32_t bit = uint32_t(1) << (id - 32);
+                        if (seen_hi & bit) mask |= 2;
+                        seen_hi |= bit;
+                    }
+                } else {
+                    for (int prior = 0; prior < slot; ++prior)
+                        if (seen[prior] == id) mask |= 2;
+                }
             }
-            seen[slot] = id;
-            const uint32_t bits = fp32 ? reinterpret_cast<__gm__ uint32_t*>(weights)[i] >> 16 :
-                                         reinterpret_cast<__gm__ uint16_t*>(weights)[i];
-            if ((bits & 0x7f80U) == 0x7f80U) mask |= 4;
+            if constexpr (!UseBitset) seen[slot] = id;
+            if constexpr (CheckWeights) {
+                const uint32_t bits = fp32 ? reinterpret_cast<__gm__ uint32_t*>(weights)[i] >> 16 :
+                                             reinterpret_cast<__gm__ uint16_t*>(weights)[i];
+                if ((bits & 0x7f80U) == 0x7f80U) mask |= 4;
+            }
         }
     }
     if (mask & 1) asc_atomic_add(errors, 1);
@@ -739,18 +841,38 @@ __simt_vf__ __launch_bounds__(64) inline void CheckRoutesSimt(__gm__ int32_t* id
     if (mask & 4) asc_atomic_add(errors + 2, 1);
 }
 
+// Weight finiteness is independent of ID validity/uniqueness. Its own AIV
+// group scans contiguous elements, without loading IDs or maintaining a bitmap.
+__simt_vf__ __launch_bounds__(64) inline void CheckWeightsSimt(__gm__ uint8_t* weights,
+    __ubuf__ int32_t* errors, int elements, bool fp32, int core, int cores)
+{
+    bool invalid = false;
+    for (int i = core * 64 + threadIdx.x; i < elements; i += cores * 64) {
+        const uint32_t bits = fp32 ? reinterpret_cast<__gm__ uint32_t*>(weights)[i] >> 16 :
+                                     reinterpret_cast<__gm__ uint16_t*>(weights)[i];
+        invalid |= (bits & 0x7f80U) == 0x7f80U;
+    }
+    if (invalid) asc_atomic_add(errors + 2, 1);
+}
+
 // Every online forward and backward enters this same rank exchange. A bad
 // input or different microbatch order is visible to all ranks before anyone
 // enters a data-dependent collective. The second fence retires peer readers.
+template <typename Trace = MegaMoeBalance::NoBarrierTrace>
 __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, int rank, int world, int home,
-                                        uint64_t signature, GM_ADDR routeFlags, int32_t localError)
+                                        uint64_t signature, GM_ADDR routeFlags, int32_t localError, Trace trace = {},
+                                        GM_ADDR const* suppliedRegions = nullptr)
 {
     using namespace MegaMoeBalance;
     const RankWindow window(world, world == 8 ? kMaxHomeExperts : home);
     auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(peerContext);
-    GM_ADDR regions[kMaxWorld];
-    for (int peer = 0; peer < world; ++peer)
-        regions[peer] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[peer]) + offset;
+    GM_ADDR regionStorage[kMaxWorld];
+    GM_ADDR const* regions = suppliedRegions;
+    if (!regions) {
+        for (int peer = 0; peer < world; ++peer)
+            regionStorage[peer] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[peer]) + offset;
+        regions = regionStorage;
+    }
     const int lane = get_block_idx() * get_subblockdim() + get_subblockid();
     const int workers = get_block_num() * get_subblockdim();
     if (lane == 0) {
@@ -760,17 +882,55 @@ __aicore__ inline int32_t RankAdmission(GM_ADDR peerContext, uint64_t offset, in
         const int flags = routeFlags ? ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(routeFlags)) : 0;
         WriteGmByPassDCache(row + 2, static_cast<uint32_t>(localError ? 8 : flags));
     }
-    CrossRankBarrier(regions, window.counters, rank, world, lane, workers);
-    auto* root = reinterpret_cast<__gm__ uint32_t*>(regions[0] + window.admission);
-    const uint32_t lo = ReadGmByPassDCache(root), hi = ReadGmByPassDCache(root + 1);
+    trace(0);
+    CrossRankBarrier(regions, window.counters, rank, world, lane, workers,
+        [&](int i) __aicore__ { trace(1 + i); });
     int failure = 0;
-    for (int peer = 0; peer < world; ++peer) {
-        auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[peer] + window.admission);
-        int code = ReadGmByPassDCache(row + 2);
-        if (code == 0 && (ReadGmByPassDCache(row) != lo || ReadGmByPassDCache(row + 1) != hi)) code = 9;
-        if (code != 0 && failure == 0) failure = -(16 + peer * 16 + code);
+    const int readers = IntMin(world, workers);
+    if (lane < readers) {
+        // Each peer is inspected by exactly one AIV. Use rank 0's signature,
+        // rather than our own, so every rank selects the same failing peer.
+        auto* root = reinterpret_cast<__gm__ uint32_t*>(regions[0] + window.admission);
+        const uint64_t root_signature = ReadGmByPassDCache(
+            reinterpret_cast<__gm__ uint64_t*>(root));
+        for (int peer = lane; peer < world; peer += workers) {
+            auto* row = reinterpret_cast<__gm__ uint32_t*>(regions[peer] + window.admission);
+            int code = ReadGmByPassDCache(row + 2);
+            if (code == 0) {
+                if (ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(row)) != root_signature) code = 9;
+            }
+            if (code != 0 && failure == 0) failure = -(16 + peer * 16 + code);
+        }
+        // Word 0 is the barrier epoch. Word 1 is private admission scratch;
+        // CrossRankBarrier only touches word 0 of each 64-byte counter line.
+        auto* partial = reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters) +
+                        lane * kReadyLineInts + 1;
+        WriteGmByPassDCache(partial, failure);
     }
-    CrossRankBarrier(regions, window.counters, rank, world, lane, workers);
+    trace(5);
+    CrossRankBarrier(regions, window.counters, rank, world, lane, workers,
+        [&](int i) __aicore__ {
+            trace(6 + i);
+            // i=0 follows the existing local producer fence. Reduction can
+            // overlap peer retirement, and the existing final local fence
+            // publishes the result to every AIV. No extra barrier is added.
+            if (i == 0 && lane == 0) {
+                int merged = 0;
+                for (int reader = 0; reader < readers; ++reader) {
+                    auto* partial = reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters) +
+                                    reader * kReadyLineInts + 1;
+                    const int code = ReadGmByPassDCache(partial);
+                    if (code != 0 && (merged == 0 || code > merged)) merged = code;
+                }
+                // Word 0 remains the epoch; word 1 remains lane 0's partial.
+                WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters) + 2, merged);
+            }
+        });
+    // Its initial local fence publishes all partials; its peer fence retires
+    // admission readers. No additional collective or scratch allocation is
+    // needed. Same-stream kernel completion protects these local readers
+    // from a subsequent control/plan call reusing the scratch.
+    failure = ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(regions[rank] + window.counters) + 2);
     return failure;
 }
 
@@ -801,7 +961,7 @@ template<int R>
     bool use_rank_prefix, bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
-    uint64_t cycles[MegaMoeBalance::kRankMarkCount];
+    uint64_t cycles[MegaMoeBalance::kRankMarkCount] = {};
     auto stamp = [&](int mark) __aicore__ {
         if (capture) {
             asm volatile("" ::: "memory");
@@ -831,17 +991,44 @@ template<int R>
     const int32_t owner_reduce_tile_elems = epn;
     const MegaMoeBalance::RankWorkspace ws(E, R);
     auto base = reinterpret_cast<__gm__ int32_t*>(work);
+    RANK_STAMP(ENTRY_INIT);
+    // Validation and histogram use UB sequentially. Keep one TPipe/resource
+    // lifetime: validation waits V_S and admission fences PIPE_ALL before the
+    // histogram reuses byte 0. Reconstructing Resource here and below would
+    // repeat TPipe initialization/synchronization and buffer setup.
+    using ArchTag = PlanningAscend950;
+    Catlass::Arch::Resource<ArchTag> resource;
     if (admit) {
-        Catlass::Arch::Resource<PlanningAscend950> validationResource;
-        auto flags = validationResource.ubBuf.template GetBufferByByte<int32_t>(0);
+        auto flags = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         Duplicate(flags, int32_t(0), 8);
         PipeBarrier<PIPE_V>();
-        asc_vf_call<CheckRoutesSimt>(dim3(64), reinterpret_cast<__gm__ int32_t*>(topk_idx), probabilities,
-            (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, E, fp32, core_idx, core_num);
+        // Reserve half of the AIVs for the independent flat weight scan.
+        // Keep the original combined path for a single-worker launch.
+        const int weight_workers = core_num / 2;
+        const int id_workers = core_num - weight_workers;
+        if (weight_workers && core_idx >= id_workers) {
+            asc_vf_call<CheckWeightsSimt>(dim3(64), probabilities,
+                (__ubuf__ int32_t*)flags.GetPhyAddr(), N, fp32, core_idx - id_workers, weight_workers);
+        } else if (weight_workers) {
+            if (E <= 64) {
+                asc_vf_call<CheckRoutesSimt<true, false>>(dim3(64), reinterpret_cast<__gm__ int32_t*>(topk_idx), probabilities,
+                    (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, E, fp32, core_idx, id_workers);
+            } else {
+                asc_vf_call<CheckRoutesSimt<false, false>>(dim3(64), reinterpret_cast<__gm__ int32_t*>(topk_idx), probabilities,
+                    (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, E, fp32, core_idx, id_workers);
+            }
+        } else if (E <= 64) {
+            asc_vf_call<CheckRoutesSimt<true>>(dim3(64), reinterpret_cast<__gm__ int32_t*>(topk_idx), probabilities,
+                (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, E, fp32, core_idx, core_num);
+        } else {
+            asc_vf_call<CheckRoutesSimt<false>>(dim3(64), reinterpret_cast<__gm__ int32_t*>(topk_idx), probabilities,
+                (__ubuf__ int32_t*)flags.GetPhyAddr(), N / topk, topk, E, fp32, core_idx, core_num);
+        }
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
         int mask = int(flags.GetValue(0) != 0) | (int(flags.GetValue(1) != 0) << 1) |
                    (int(flags.GetValue(2) != 0) << 2);
+        RANK_STAMP(VALIDATE_LOCAL);
         WriteGmByPassDCache(base + core_idx, mask);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
@@ -849,14 +1036,21 @@ template<int R>
             for (int i = 1; i < core_num; ++i) mask |= ReadGmByPassDCache(base + i);
             WriteGmByPassDCache(base, mask);
         }
+        RANK_STAMP(VALIDATE_JOIN);
         const int failure = RankAdmission(peer_context, symmetric_offset, rank, R, epn, signature,
-                                          reinterpret_cast<GM_ADDR>(base), 0);
+                                          reinterpret_cast<GM_ADDR>(base), 0,
+            [&](int i) __aicore__ {
+#ifdef DEEPEP_MEGAMOE_TIMER
+                stamp(MegaMoeBalance::ADMIT_PUBLISH + i);
+#endif
+            }, regions);
         if (failure) {
             for (int d = core_idx; d < R; d += core_num)
                 WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, failure);
             return;
         }
     }
+    RANK_STAMP(ADMIT_DONE);
     auto alloc_cumsum = base + ws.boundaries;
     auto expert_offsets = base + ws.slots;
     auto core_expert_counts = base + ws.coreCounts;
@@ -892,8 +1086,6 @@ template<int R>
     cursor_worker_scratch_gm.SetGlobalBuffer(core_expert_counts + kMaxPlanningCores * E);
     AscendC::GlobalTensor<int32_t> local_shmem_gm;
     local_shmem_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(regions[rank]));
-    using ArchTag = PlanningAscend950;
-    Catlass::Arch::Resource<ArchTag> resource;
     AscendC::LocalTensor<int32_t> work_ub =
         resource.ubBuf.template GetBufferByByte<int32_t>(0);
 
@@ -1389,6 +1581,8 @@ template<int R>
     RANK_STAMP(EXPERT_ALLOC);
     AscendC::SyncAll<true>();
     RANK_STAMP(ALLOC_JOIN);
+    MatrixTaskPartition matrix_plan;
+    InitMatrixTaskPartition(R, E, core_num, matrix_plan);
     // The selected experts are moved from their original E slots to the B
     // trailing slots in one in-place E+B count row. The scratch rows hold
     // Top-B reduction candidates, then are reused by prefix/offset building.
@@ -1425,369 +1619,216 @@ template<int R>
 
         const int32_t local_expert_begin = d * epn;
         const int32_t local_expert_end = local_expert_begin + epn;
-        asc_vf_call<SelectPrefetchExpertsSimt>(
-            dim3(static_cast<uint32_t>(prefetch_thread_count)),
+        if (E <= 64) {
+            asc_vf_call<SelectPrefetchExpertsSmallSimt>(dim3(64),
+                (__ubuf__ int32_t*)group_counts_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)selected_experts_ub.GetPhyAddr(),
+                E, B, local_expert_begin, local_expert_end);
+        } else {
+            asc_vf_call<SelectPrefetchExpertsSimt>(
+                dim3(static_cast<uint32_t>(prefetch_thread_count)),
+                (__ubuf__ int32_t*)group_counts_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)selected_experts_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)scratch_counts_ub.GetPhyAddr(),
+                (__ubuf__ int32_t*)scratch_experts_ub.GetPhyAddr(),
+                E,
+                B,
+                local_expert_begin,
+                local_expert_end,
+                prefetch_thread_count);
+        }
+
+        AscendC::PipeBarrier<PIPE_V>();
+        asc_vf_call<BuildReplicaMapSimt>(dim3(static_cast<uint32_t>(prefetch_thread_count)),
             (__ubuf__ int32_t*)group_counts_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)selected_experts_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)scratch_counts_ub.GetPhyAddr(),
-            (__ubuf__ int32_t*)scratch_experts_ub.GetPhyAddr(),
-            E,
-            B,
-            local_expert_begin,
-            local_expert_end,
-            prefetch_thread_count);
-
+            mapping, expert_offsets, E, epn, d, prefetch_thread_count);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        int status = 0;
-        for (int j = 0; j < epn; ++j) {
-            const int copy = selected_experts_ub.GetValue(j);
-            WriteGmByPassDCache(mapping + d * (2 * epn) + j, d * epn + j);
-            WriteGmByPassDCache(mapping + d * (2 * epn) + epn + j, copy);
-            if (copy >= 0) status = 1;
-        }
-        for (int e = 0; e < E; ++e) {
-            int slot = e / epn == d ? e % epn : -1;
-            for (int j = 0; j < epn; ++j)
-                if (selected_experts_ub.GetValue(j) == e) slot = epn + j;
-            if (slot < 0 && ReadGmByPassDCache(base + ws.alloc + d * E + e) > 0) status = -1;
-            WriteGmByPassDCache(expert_offsets + d * E + e, slot < 0 ? -1 : d * (2 * epn) + slot);
-        }
+        const int status = scratch_counts_ub.GetValue(1) ? -1 :
+                           (scratch_counts_ub.GetValue(0) ? 1 : 0);
         WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, status);
     }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     CleanInvalidDataCache();
     RANK_STAMP(REPLICA_MAP);
-    for (int owner = core_idx; proportional && owner < R; owner += core_num) {
-        asc_vf_call<BuildSourceQuotaBoundaries<R>>(dim3(32), tpe_all, base + ws.alloc,
-            alloc_cumsum, E, owner * epn, epn, rank);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    // Destination mapping uses lanes [0,R). Give independent source quotas
+    // to the remaining AIVs so they can execute while mapping is still running.
+    if (proportional && core_num > R) {
+        const int quota_workers = matrix_plan.parallel ? matrix_plan.quota_workers : core_num - R;
+        if (core_idx >= R && core_idx < R + quota_workers) {
+            const int quota_lane = core_idx - R;
+            const int per_worker = (E + quota_workers - 1) / quota_workers;
+            const int first = IntMin(E, quota_lane * per_worker);
+            const int count = IntMin(per_worker, E - first);
+            if (count > 0) {
+                if (R == 8 && count <= 4) {
+                    auto quota_sources = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+                    auto quota_allocation = resource.ubBuf.template GetBufferByByte<int32_t>(256);
+                    auto quota_scratch = resource.ubBuf.template GetBufferByByte<int32_t>(512);
+                    AscendC::DataCopyExtParams load(8, count * kInt32Bytes,
+                        (E-count) * kInt32Bytes, 0, 0);
+                    AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+                    AscendC::DataCopyPad(quota_sources, tpe_all_gm[first], load, pad);
+                    AscendC::DataCopyPad(quota_allocation, alloc_gm[first], load, pad);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                    asc_vf_call<BuildSourceQuotaBoundariesCooperative>(dim3(32),
+                        (__ubuf__ int32_t*)quota_sources.GetPhyAddr(),
+                        (__ubuf__ int32_t*)quota_allocation.GetPhyAddr(),
+                        (__ubuf__ int32_t*)quota_scratch.GetPhyAddr(), alloc_cumsum, first, count, rank);
+                } else {
+                    asc_vf_call<BuildSourceQuotaBoundaries<R>>(dim3(32), tpe_all, base + ws.alloc,
+                        alloc_cumsum, E, first, count, rank);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            }
+        }
+    } else {
+        for (int owner = core_idx; proportional && owner < R; owner += core_num) {
+            asc_vf_call<BuildSourceQuotaBoundaries<R>>(dim3(32), tpe_all, base + ws.alloc,
+                alloc_cumsum, E, owner * epn, epn, rank);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        }
     }
     RANK_STAMP(SOURCE_QUOTA);
-    if (rank == 0) {
-        FillContiguousGm(
-            tpe_prefix_gm,
-            work_ub,
-            0,
-            E,
-            0,
-            core_idx,
-            core_num);
-    } else {
-        constexpr int32_t kTpePrefixMatrixOffsetBytes = kTpeReduceRegRowBytes;
-        const int32_t tpe_prefix_row_bytes = IntMin(
-            kTpeReduceRegRowBytes,
-            ((kPlanningUbSizeBytes - kTpePrefixMatrixOffsetBytes) / R / 32) * 32);
-        const int32_t tpe_prefix_tile_elems = tpe_prefix_row_bytes / kInt32Bytes;
-        AscendC::LocalTensor<int32_t> tpe_prefix_matrix_ub = resource.ubBuf.template GetBufferByByte<int32_t>(
-            static_cast<uint32_t>(kTpePrefixMatrixOffsetBytes));
-        AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
-
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        for (int32_t base = tpe_begin;
-             base < tpe_end;
-             base += tpe_prefix_tile_elems) {
-            const int32_t len =
-                IntMin(tpe_prefix_tile_elems, tpe_end - base);
-            const int32_t aligned_row_bytes =
-                AlignUpBytes(len * kInt32Bytes, 32);
-            AscendC::DataCopyExtParams matrix_copy_params(
-                static_cast<uint16_t>(rank),
-                static_cast<uint32_t>(len * kInt32Bytes),
-                static_cast<uint32_t>((E - len) * kInt32Bytes),
-                static_cast<uint32_t>(
-                    (tpe_prefix_row_bytes - aligned_row_bytes) / 32),
-                0);
-            AscendC::DataCopyExtParams output_copy_params(
-                1,
-                static_cast<uint32_t>(len * kInt32Bytes),
-                0,
-                0,
-                0);
-
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-            AscendC::DataCopyPad(
-                tpe_prefix_matrix_ub,
-                tpe_all_gm[base],
-                matrix_copy_params,
-                pad_params);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-            asc_vf_call<ReduceTpeRowsReg>(
-                (__ubuf__ int32_t*)work_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)tpe_prefix_matrix_ub.GetPhyAddr(),
-                static_cast<uint32_t>(rank),
-                static_cast<uint32_t>(len),
-                static_cast<uint32_t>(tpe_prefix_row_bytes / kInt32Bytes));
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::DataCopyPad(
-                tpe_prefix_gm[base],
-                work_ub,
-                output_copy_params);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-        }
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+    const bool token_prepare = !matrix_plan.parallel || core_idx >= matrix_plan.token_begin;
+    int source_begin = tpe_begin, source_end = tpe_end;
+    if (matrix_plan.parallel && token_prepare) {
+        PartitionExpertBlocks(E, matrix_plan.token_workers, core_idx - matrix_plan.token_begin,
+            source_begin, source_end);
     }
+    if (token_prepare) {
+        if (rank == 0 && matrix_plan.parallel) {
+            FillContiguousGm(tpe_prefix_gm, work_ub, source_begin, source_end - source_begin, 0, 0, 1);
+        } else if (rank == 0) {
+            FillContiguousGm(
+                tpe_prefix_gm,
+                work_ub,
+                0,
+                E,
+                0,
+                core_idx,
+                core_num);
+        } else {
+            constexpr int32_t kTpePrefixMatrixOffsetBytes = kTpeReduceRegRowBytes;
+            const int32_t tpe_prefix_row_bytes = IntMin(
+                kTpeReduceRegRowBytes,
+                ((kPlanningUbSizeBytes - kTpePrefixMatrixOffsetBytes) / R / 32) * 32);
+            const int32_t tpe_prefix_tile_elems = tpe_prefix_row_bytes / kInt32Bytes;
+            AscendC::LocalTensor<int32_t> tpe_prefix_matrix_ub = resource.ubBuf.template GetBufferByByte<int32_t>(
+                static_cast<uint32_t>(kTpePrefixMatrixOffsetBytes));
+            AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            for (int32_t base = source_begin;
+                 base < source_end;
+                 base += tpe_prefix_tile_elems) {
+                const int32_t len =
+                    IntMin(tpe_prefix_tile_elems, source_end - base);
+                const int32_t aligned_row_bytes =
+                    AlignUpBytes(len * kInt32Bytes, 32);
+                AscendC::DataCopyExtParams matrix_copy_params(
+                    static_cast<uint16_t>(rank),
+                    static_cast<uint32_t>(len * kInt32Bytes),
+                    static_cast<uint32_t>((E - len) * kInt32Bytes),
+                    static_cast<uint32_t>(
+                        (tpe_prefix_row_bytes - aligned_row_bytes) / 32),
+                    0);
+                AscendC::DataCopyExtParams output_copy_params(
+                    1,
+                    static_cast<uint32_t>(len * kInt32Bytes),
+                    0,
+                    0,
+                    0);
+
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                AscendC::DataCopyPad(
+                    tpe_prefix_matrix_ub,
+                    tpe_all_gm[base],
+                    matrix_copy_params,
+                    pad_params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                asc_vf_call<ReduceTpeRowsReg>(
+                    (__ubuf__ int32_t*)work_ub.GetPhyAddr(),
+                    (__ubuf__ int32_t*)tpe_prefix_matrix_ub.GetPhyAddr(),
+                    static_cast<uint32_t>(rank),
+                    static_cast<uint32_t>(len),
+                    static_cast<uint32_t>(tpe_prefix_row_bytes / kInt32Bytes));
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::DataCopyPad(
+                    tpe_prefix_gm[base],
+                    work_ub,
+                    output_copy_params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            }
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        }
+    } // token_prepare
     RANK_STAMP(SOURCE_PREFIX);
-    AscendC::SyncAll<true>();
+    // In the matrix schedule these consumers only need the earlier ALLOC_JOIN
+    // inputs. Defer the single producer join until all token prefixes finish.
+    if (!matrix_plan.parallel) AscendC::SyncAll<true>();
     RANK_STAMP(PREFIX_JOIN);
 
     // Split 32-byte-aligned expert columns across AIV cores. If an expert row
     // itself is not 32-byte aligned, keep one worker so two MTE3 writers cannot
     // touch the same GM cache line at a row boundary.
-    constexpr int32_t kExpertsPerDataBlock = 32 / kInt32Bytes;
-    const int32_t cursor_expert_block_count =
-        (E + kExpertsPerDataBlock - 1) / kExpertsPerDataBlock;
-    const int32_t cursor_worker_num = E % kExpertsPerDataBlock == 0
-        ? IntMin(route_core_num, cursor_expert_block_count)
-        : 1;
-    const int32_t cursor_blocks_per_worker =
-        cursor_expert_block_count / cursor_worker_num;
-    const int32_t cursor_block_tail_workers =
-        cursor_expert_block_count -
-        cursor_blocks_per_worker * cursor_worker_num;
-    const int32_t cursor_block_begin =
-        core_idx * cursor_blocks_per_worker +
-        IntMin(core_idx, cursor_block_tail_workers);
-    const int32_t cursor_block_count =
-        cursor_blocks_per_worker +
-        (core_idx < cursor_block_tail_workers ? 1 : 0);
-    const int32_t cursor_expert_begin = IntMin(
-        E,
-        cursor_block_begin * kExpertsPerDataBlock);
-    const int32_t cursor_expert_end = IntMin(
-        E,
-        (cursor_block_begin + cursor_block_count) *
-            kExpertsPerDataBlock);
-    const int32_t cursor_expert_count =
-        cursor_expert_end - cursor_expert_begin;
+    const int32_t cursor_expert_block_count = (E + 7) / 8;
+    const int32_t cursor_worker_num = matrix_plan.parallel ? matrix_plan.token_workers :
+        (E % 8 == 0 ? IntMin(route_core_num, cursor_expert_block_count) : 1);
+    const int cursor_lane = matrix_plan.parallel ? core_idx - matrix_plan.token_begin : core_idx;
+    const bool cursor_active = cursor_lane >= 0 && cursor_lane < cursor_worker_num;
+    int cursor_expert_begin = 0, cursor_expert_end = 0;
+    if (cursor_active) PartitionExpertBlocks(E, cursor_worker_num, cursor_lane,
+        cursor_expert_begin, cursor_expert_end);
+    const int cursor_expert_count = cursor_expert_end - cursor_expert_begin;
 
-    // Publish one total per worker into a dedicated, 32-byte-strided GM row.
-    // This scratch is outside the source-dup workspace and is fully overwritten
-    // on every launch before any worker reads it.
-    if (core_idx < cursor_worker_num) {
-        constexpr int32_t kTotalTileBytes =
-            kFillTileElems * kInt32Bytes;
-        constexpr int32_t kThreadTotalsOffset = kTotalTileBytes;
-        constexpr int32_t kTileTotalOffset =
-            kThreadTotalsOffset + kCoreCursorThreadPrefixBytes;
-        static_assert(
-            kTileTotalOffset + kCoreCursorCarryBytes <=
-            kPlanningUbSizeBytes);
-
-        AscendC::LocalTensor<int32_t> tpe_tile_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(0);
-        AscendC::LocalTensor<int32_t> thread_totals_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(kThreadTotalsOffset));
-        AscendC::LocalTensor<int32_t> tile_total_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(kTileTotalOffset));
-        AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
-
-        const bool accumulate_total_tiles =
-            cursor_expert_count > kFillTileElems;
-        int32_t worker_total = 0;
-        for (int32_t base = cursor_expert_begin;
-             base < cursor_expert_end;
-             base += kFillTileElems) {
-            const int32_t len =
-                IntMin(kFillTileElems, cursor_expert_end - base);
-            AscendC::DataCopyExtParams copy_params(
-                1,
-                static_cast<uint32_t>(len * kInt32Bytes),
-                0,
-                0,
-                0);
-            AscendC::DataCopyPad(
-                tpe_tile_ub,
-                tpe_gm[base],
-                copy_params,
-                pad_params);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-
-            const int32_t thread_count = IntMin(
-                kCoreCursorSimtMaxThreads,
-                ((len + 31) / 32) * 32);
-            asc_vf_call<ReduceExpertTileTotalSimt>(
-                dim3(static_cast<uint32_t>(thread_count)),
-                (__ubuf__ int32_t*)tpe_tile_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)thread_totals_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)tile_total_ub.GetPhyAddr(),
-                len,
-                thread_count);
-            if (accumulate_total_tiles) {
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-                worker_total += tile_total_ub.GetValue(0);
-            }
-        }
-
-        if (accumulate_total_tiles) {
-            tile_total_ub.SetValue(0, worker_total);
-            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-        } else {
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        }
-        AscendC::DataCopyExtParams total_store_params(
-            1,
-            32,
-            0,
-            0,
-            0);
-        AscendC::DataCopyPad(
-            cursor_worker_scratch_gm[
-                core_idx * kCursorWorkerScratchRowElems],
-            tile_total_ub,
-            total_store_params);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-    }
+    // No expert-major total/carry is needed for relative cursors. Preserve
+    // mark names for trace compatibility, but no total pass or barrier remains.
     RANK_STAMP(CURSOR_TOTAL);
-    AscendC::SyncAll<true>();
     RANK_STAMP(TOTAL_JOIN);
-
-    // Convert [route_core, expert] counts to expert-major cursors. A worker
-    // starts from the sum of all preceding expert partitions and advances its
-    // carry across local tiles.
-    if (core_idx < cursor_worker_num) {
-        const int32_t fixed_ub_bytes =
-            kCoreCursorThreadPrefixBytes + kCoreCursorCarryBytes;
-        const int32_t max_cursor_row_bytes =
-            (((kPlanningUbSizeBytes - fixed_ub_bytes) /
-              (route_core_num + 1)) /
-             32) *
-            32;
-        const int32_t cursor_tile_elems = IntMin(
-            IntMin(kFillTileElems, cursor_expert_count),
-            max_cursor_row_bytes / kInt32Bytes);
-        const int32_t cursor_row_bytes =
-            AlignUpBytes(cursor_tile_elems * kInt32Bytes, 32);
-        const int32_t cursor_matrix_bytes =
-            route_core_num * cursor_row_bytes;
-        const int32_t tpe_tile_offset = cursor_matrix_bytes;
-        const int32_t thread_prefix_offset =
-            tpe_tile_offset + cursor_row_bytes;
-        const int32_t expert_carry_offset =
-            thread_prefix_offset + kCoreCursorThreadPrefixBytes;
-
-        AscendC::LocalTensor<int32_t> cursor_matrix_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(0);
-        AscendC::LocalTensor<int32_t> tpe_tile_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(tpe_tile_offset));
-        AscendC::LocalTensor<int32_t> thread_prefix_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(thread_prefix_offset));
-        AscendC::LocalTensor<int32_t> expert_carry_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(expert_carry_offset));
-
-        AscendC::DataCopyExtParams totals_load_params(
-            1,
-            static_cast<uint32_t>(
-                cursor_worker_num * kCursorWorkerScratchRowElems *
-                kInt32Bytes),
-            0,
-            0,
-            0);
-        AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
-        AscendC::DataCopyPad(
-            cursor_matrix_ub,
-            cursor_worker_scratch_gm[0],
-            totals_load_params,
-            pad_params);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-        int32_t expert_base = 0;
-        for (int32_t worker = 0; worker < core_idx; ++worker) {
-            expert_base += cursor_matrix_ub.GetValue(
-                worker * kCursorWorkerScratchRowElems);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        AscendC::Duplicate(
-            expert_carry_ub,
-            expert_base,
-            kCoreCursorCarryBytes / kInt32Bytes);
-
+    if (cursor_active) {
+        const int max_row_bytes = (kPlanningUbSizeBytes / route_core_num / 32) * 32;
+        const int tile_elems = IntMin(cursor_expert_count, max_row_bytes / kInt32Bytes);
+        const int row_bytes = AlignUpBytes(tile_elems * kInt32Bytes, 32);
+        auto matrix = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+        AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-        for (int32_t base = cursor_expert_begin;
-             base < cursor_expert_end;
-             base += cursor_tile_elems) {
-            const int32_t len =
-                IntMin(cursor_tile_elems, cursor_expert_end - base);
-            const int32_t active_row_bytes = len * kInt32Bytes;
-            const int32_t aligned_active_row_bytes =
-                AlignUpBytes(active_row_bytes, 32);
-            AscendC::DataCopyExtParams matrix_load_params(
-                static_cast<uint16_t>(route_core_num),
-                static_cast<uint32_t>(active_row_bytes),
-                static_cast<uint32_t>((E - len) * kInt32Bytes),
-                static_cast<uint32_t>(
-                    (cursor_row_bytes - aligned_active_row_bytes) / 32),
-                0);
-            AscendC::DataCopyExtParams tpe_load_params(
-                1,
-                static_cast<uint32_t>(active_row_bytes),
-                0,
-                0,
-                0);
-
+        for (int first = cursor_expert_begin; first < cursor_expert_end; first += tile_elems) {
+            const int len = IntMin(tile_elems, cursor_expert_end - first);
+            const int active_bytes = len * kInt32Bytes;
+            const int aligned_bytes = AlignUpBytes(active_bytes, 32);
+            AscendC::DataCopyExtParams load(static_cast<uint16_t>(route_core_num),
+                static_cast<uint32_t>(active_bytes), static_cast<uint32_t>((E-len)*kInt32Bytes),
+                static_cast<uint32_t>((row_bytes-aligned_bytes)/32), 0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            AscendC::DataCopyPad(
-                cursor_matrix_ub,
-                core_expert_counts_gm[base],
-                matrix_load_params,
-                pad_params);
-            AscendC::DataCopyPad(
-                tpe_tile_ub,
-                tpe_gm[base],
-                tpe_load_params,
-                pad_params);
+            AscendC::DataCopyPad(matrix, core_expert_counts_gm[first], load, pad);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-
-            const int32_t thread_count = IntMin(
-                kCoreCursorSimtMaxThreads,
-                ((len + 31) / 32) * 32);
-            asc_vf_call<BuildCoreExpertCursorsSimt>(
-                dim3(static_cast<uint32_t>(thread_count)),
-                (__ubuf__ int32_t*)cursor_matrix_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)tpe_tile_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)thread_prefix_ub.GetPhyAddr(),
-                (__ubuf__ int32_t*)expert_carry_ub.GetPhyAddr(),
-                route_core_num,
-                len,
-                cursor_row_bytes / kInt32Bytes,
-                thread_count);
-
+            const int threads = IntMin(kCoreCursorSimtMaxThreads, ((len + 31) / 32) * 32);
+            asc_vf_call<BuildCoreExpertRelativeCursorsSimt>(dim3(static_cast<uint32_t>(threads)),
+                (__ubuf__ int32_t*)matrix.GetPhyAddr(), route_core_num, len, row_bytes / kInt32Bytes, threads);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::DataCopyExtParams matrix_store_params(
-                static_cast<uint16_t>(route_core_num),
-                static_cast<uint32_t>(active_row_bytes),
-                static_cast<uint32_t>(
-                    (cursor_row_bytes - aligned_active_row_bytes) / 32),
-                static_cast<uint32_t>((E - len) * kInt32Bytes),
-                0);
-            AscendC::DataCopyPad(
-                core_expert_counts_gm[base],
-                cursor_matrix_ub,
-                matrix_store_params);
+            AscendC::DataCopyExtParams store(static_cast<uint16_t>(route_core_num),
+                static_cast<uint32_t>(active_bytes), static_cast<uint32_t>((row_bytes-aligned_bytes)/32),
+                static_cast<uint32_t>((E-len)*kInt32Bytes), 0);
+            AscendC::DataCopyPad(core_expert_counts_gm[first], matrix, store);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
     RANK_STAMP(CURSOR_PREFIX);
+    AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::SyncAll<true>();
     RANK_STAMP(CURSOR_JOIN);
     const int32_t expert_row_bytes = AlignUpBytes(E * kInt32Bytes, 32);
@@ -1800,10 +1841,6 @@ template<int R>
         AscendC::LocalTensor<int32_t> current_core_count_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(
                 static_cast<uint32_t>(expert_row_bytes));
-        AscendC::LocalTensor<int32_t> core_zero_count_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(
-                    expert_row_bytes + kOrdinalScratchBytes));
         AscendC::PipeBarrier<PIPE_ALL>();
         for (int32_t base = 0; base < E; base += kFillTileElems) {
             const int32_t len = IntMin(kFillTileElems, E - base);
@@ -1824,20 +1861,9 @@ template<int R>
                 core_expert_counts_gm[core_idx * E + base],
                 copy_params,
                 pad_params);
-            AscendC::DataCopyPad(
-                core_zero_count_ub,
-                core_expert_counts_gm[base],
-                copy_params,
-                pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-            AscendC::Sub(
-                current_core_count_ub,
-                current_core_count_ub,
-                core_zero_count_ub,
-                len);
-            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Add(
                 expert_ordinal_ub[base],
                 expert_ordinal_ub[base],

@@ -7,6 +7,20 @@ constexpr uint32_t kRankBlocks = 32;
 // Per-lane device cycle stamps for opt-in Timer builds. Keep status as the final word per rank.
 #define DEEPEP_RANK_MARKS(X) \
     X(ENTRY) \
+    X(ENTRY_INIT) \
+    X(VALIDATE_LOCAL) \
+    X(VALIDATE_JOIN) \
+    X(ADMIT_PUBLISH) \
+    X(ADMIT1_LOCAL) \
+    X(ADMIT1_SIGNAL) \
+    X(ADMIT1_PEER) \
+    X(ADMIT1_JOIN) \
+    X(ADMIT_CHECK) \
+    X(ADMIT2_LOCAL) \
+    X(ADMIT2_SIGNAL) \
+    X(ADMIT2_PEER) \
+    X(ADMIT2_JOIN) \
+    X(ADMIT_DONE) \
     X(HIST_BEGIN) \
     X(HIST_CORE) \
     X(HIST_JOIN) \
