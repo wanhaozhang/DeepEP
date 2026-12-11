@@ -164,7 +164,7 @@ namespace deepep::megamoe::bf16 {
 namespace {
 
 torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedStateLayout& savedStateLayout,
-                                         const torch::Tensor& like)
+                                         const torch::Tensor& like, bool clearInKernel)
 {
     // The compact ordinary-BF16 layout begins at cumsumOffset=0. Embedded
     // layouts still skip their ptrA payload here. Keep only
@@ -179,7 +179,8 @@ torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedSta
 
     auto savedState =
         torch::empty({static_cast<int64_t>(savedStateLayout.totalBytes)}, like.options().dtype(torch::kUInt8));
-    savedState.narrow(0, static_cast<int64_t>(initOffset), static_cast<int64_t>(initBytes)).zero_();
+    if (!clearInKernel)
+        savedState.narrow(0, static_cast<int64_t>(initOffset), static_cast<int64_t>(initBytes)).zero_();
     return savedState;
 }
 
@@ -256,8 +257,9 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     // returned tensors do not need a device-wide pre-clear.
     auto expertTokenNums = torch::empty({expertPerRank}, topkIds.options().dtype(torch::kInt32));
     // Inference uses only the working route indices and prefixes up to this offset.
+    const bool clearInKernel = weight_before_gmm2_ && plannerStatus && !shared.empty();
     auto routingState = weight_before_gmm2_
-                            ? AllocateTrainingSavedState(savedStateLayout, x)
+                            ? AllocateTrainingSavedState(savedStateLayout, x, clearInKernel)
                             : torch::zeros({static_cast<int64_t>(savedStateLayout.savedTokenCountsOffset)},
                                            x.options().dtype(torch::kUInt8));
     torch::Tensor dispatchOutput;
@@ -265,7 +267,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         dispatchOutput =
             torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)}, x.options().dtype(torch::kUInt8));
     }
-    ClearWindowControl();
+    if (!clearInKernel) ClearWindowControl();
 
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
@@ -279,7 +281,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         tiling.plannerStatus = reinterpret_cast<uint64_t>(plannerStatus->data_ptr());
         c10_npu::NPUCachingAllocator::recordStream(plannerStatus->storage().data_ptr(), stream);
     }
-    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim);
+    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, clearInKernel);
     tiling.shared = local.args;
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),

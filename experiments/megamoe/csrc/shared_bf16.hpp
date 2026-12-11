@@ -13,9 +13,10 @@ struct SharedBF16Launch {
     std::vector<torch::Tensor> scratch;
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
-                     bool backward, bool recompute = false, uint32_t blocks = 0)
+                     bool backward, bool recompute = false, uint32_t blocks = 0, bool clearInKernel = false)
     {
         if (tensors.empty()) return;
+        scratch.reserve(backward ? 4 : 3);
         TORCH_CHECK(backward ? tensors.size() == 6 : tensors.size() == 4, "Incomplete BF16 shared expert state");
         const int64_t m = like.size(0), h = like.size(1);
         const auto& w2 = tensors[2];
@@ -56,9 +57,10 @@ struct SharedBF16Launch {
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");
             const int64_t lines = (2 + MegaMoeImpl::SharedActivationChunks(m)) * blocks +
                                   MegaMoeImpl::SharedDownRowGroups(m);
-            args.forwardFlags = reinterpret_cast<uint64_t>(
-                scratch.emplace_back(torch::zeros({lines, MegaMoeImpl::INT_CACHELINE},
-                                                   like.options().dtype(torch::kInt32))).data_ptr());
+            const auto options = like.options().dtype(torch::kInt32);
+            const int64_t shape[] = {lines, MegaMoeImpl::INT_CACHELINE};
+            scratch.emplace_back(clearInKernel ? torch::empty(shape, options) : torch::zeros(shape, options));
+            args.forwardFlags = reinterpret_cast<uint64_t>(scratch.back().data_ptr());
         }
     }
 };

@@ -68,13 +68,12 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False,
         b.save_dispatched_x and not (shared and getattr(owner, "redispatch_x", True)), descriptor,
-        *([shared] if shared else []), **options,
+        shared, **options,
     )
     if call.online_plan is not None:
         # Report admission failure before publishing counts or attaching an autograd
         # node to out. The routed launch already has its unanimous device guard.
-        with torch.npu.stream(owner._planner_stream):
-            call.online_plan.check_status()
+        call.online_plan.check_status()
     owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
     # Native forward sees a descriptor containing raw pointers. Retain its

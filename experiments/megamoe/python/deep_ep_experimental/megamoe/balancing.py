@@ -274,7 +274,6 @@ class BalancedBF16Buffer:
         self.last_counts = None
         self.last_plan = None
         self._sequence = 0
-        self._planner_stream = None
         self._shared_exec_weights = None
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
         error = None
@@ -286,9 +285,6 @@ class BalancedBF16Buffer:
             self._balance = ext.BalancePlan(*plan_args, True) if zero_copy_home_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
                 self._balance.enable_rank_planner()
-                if fuse_shared_and_redispatch and self.forward_schedule == 1:
-                    import torch
-                    self._planner_stream = torch.npu.Stream(device=b._device)
         except Exception as failure:
             error = str(failure)
         try:
@@ -566,10 +562,7 @@ def balanced_bf16_mega_moe(
         if online_rank and error is None:
             signature_id = call_signature("rank call", call_key)
             if defer_status:
-                owner._planner_stream.wait_stream(caller)
-                with torch.npu.stream(owner._planner_stream):
-                    placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
-                caller.wait_stream(owner._planner_stream)
+                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
                 # The main kernel checks admission and selects the replica descriptor on device.
                 has_replicas = True
             else:
@@ -603,7 +596,5 @@ def balanced_bf16_mega_moe(
             )
         else:
             forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights)
-        for tensor in (physical_ids, physical_map):
-            tensor.record_stream(caller)
         owner.last_plan = placement
         owner._sequence += 1

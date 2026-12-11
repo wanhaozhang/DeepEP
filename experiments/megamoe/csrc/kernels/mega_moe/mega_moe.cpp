@@ -91,6 +91,60 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
 #include "mega_moe_wave_bf16.hpp"
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "mega_moe_bf16_backward.hpp"
+
+__aicore__ inline void ClearBF16FusedForwardState(GM_ADDR context, GM_ADDR state,
+                                                const MegaMoeBf16TilingData& tiling)
+{
+    using namespace AscendC;
+    using namespace MegaMoeBF16Impl;
+    if constexpr (g_coreType == AIV) {
+        const uint32_t blocks = get_block_num();
+        const uint32_t lanes = blocks * get_subblockdim();
+        const uint32_t lane = get_block_idx() * get_subblockdim() + get_subblockid();
+        constexpr uint32_t kZeroWords = 1024;
+        constexpr uint32_t kWordsPerBlock = 32 / sizeof(int32_t);
+        TPipe pipe;
+        TBuf<> buffer;
+        pipe.InitBuffer(buffer, kZeroWords * sizeof(int32_t));
+        auto zero = buffer.Get<int32_t>();
+        Duplicate(zero, int32_t{0}, kZeroWords);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+
+        auto clear = [&](GM_ADDR ptr, uint64_t bytes) __aicore__ {
+            const uint64_t words = bytes / sizeof(int32_t);
+            const uint64_t perLane = AlignUp((words + lanes - 1) / lanes, kWordsPerBlock);
+            const uint64_t first = lane * perLane;
+            const uint64_t end = first + perLane < words ? first + perLane : words;
+            GlobalTensor<int32_t> gm;
+            gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(ptr));
+            for (uint64_t at = first; at < end; at += kZeroWords) {
+                const uint64_t left = end - at;
+                DataCopy(gm[at], zero, static_cast<uint32_t>(left < kZeroWords ? left : kZeroWords));
+            }
+        };
+        const TrainingSavedStateLayout saved(tiling.m, tiling.k, tiling.topK, tiling.epWorldSize,
+                                             tiling.expertPerRank, tiling.maxOutputSize, tiling.n,
+                                             false, false, false, false);
+        clear(state + saved.cumsumOffset, saved.legacyBytes - saved.cumsumOffset);
+        const CompactTokenCountExchangeLayout counts(tiling.epWorldSize, tiling.expertPerRank,
+                                                      tiling.compactTokenCountExchange != 0);
+        const auto* ctx = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(context);
+        auto window = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[ctx->epRankId]);
+        clear(window + kPeerDataOffset, AlignUp(counts.payloadOffset, kAlignment512) - kPeerDataOffset);
+        const auto& shared = tiling.shared;
+        const uint64_t flags = (2 + MegaMoeImpl::SharedActivationChunks(shared.m)) * blocks +
+                               MegaMoeImpl::SharedDownRowGroups(shared.m);
+        clear(reinterpret_cast<GM_ADDR>(shared.forwardFlags),
+              flags * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
+        PipeBarrier<PIPE_ALL>();
+        DataSyncBarrier<MemDsbT::DDR>();
+        pipe.Destroy();
+    }
+    // AIC publishing shared Gate/Up and AIV publishing peer arrivals both
+    // require every local clear to have completed.
+    SyncAll<false>();
+}
 #endif
 
 template <typename TopkWeightT>
@@ -117,6 +171,8 @@ __mix__(1, 2) __global__ __aicore__
         }
         if (!hasReplicas) replicaDescriptorGM = nullptr;
     }
+    if (tilingData.plannerStatus && tilingData.shared.forwardFlags)
+        ClearBF16FusedForwardState(context, trainingSavedStateGM, tilingData);
     if constexpr (g_coreType == AscendC::AIC) {
         if (tilingData.shared.w1) MegaMoeSharedBF16::ForwardGateUp(tilingData.shared, &timer);
     }
