@@ -716,13 +716,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     const uint32_t weightWorkers = ForwardReplicaWeightWorkers();
     const bool submitWeights = blockIdx_ < weightWorkers;
-    const uint32_t home = replica_.desc[MegaMoeBalance::kHomeExperts];
-    const uint32_t physicalSlots = replica_.desc[MegaMoeBalance::kPhysicalExperts];
+    const uint32_t home = weightWorkers ? replica_.desc[MegaMoeBalance::kHomeExperts] : 0U;
+    const uint32_t physicalSlots = weightWorkers ? replica_.desc[MegaMoeBalance::kPhysicalExperts] : 0U;
+    const bool useWindow = MegaMoeBalance::UseForwardReplicaWindow(weightWorkers, k_, params_.tilingData->hiddenDim / 2);
     const auto lookupReplica = [&](uint32_t slot) __aicore__ {
         auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
         return ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
     };
-#if DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW
     MegaMoeBalance::ForwardReplicaWindow window{home};
     const auto submit = [&](uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
         SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
@@ -744,7 +744,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         window.Advance(beforeDispatch, end.expertIdx, end.tokenIndexInExpert, physicalSlots,
                        params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire);
     };
-#else
+    // Keep the existing all-slot schedule for other shapes and the control build.
     ForwardCombinePendingPeers replicaPeers{};
     uint32_t w1Rows = 0, w2Rows = 0;
     const auto retireReplica = [&]() __aicore__ {
@@ -786,7 +786,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         w1Rows = w1End;
         w2Rows = w2End;
     };
-#endif
 #endif
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
@@ -863,21 +862,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         }
         const auto range = PlanWave(produced);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-#if DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW
-        if (submitWeights && window.slot < physicalSlots) {
+        const bool reachesReplica = submitWeights && !useWindow && range.end.expertIdx >= home;
+        if (submitWeights && useWindow && window.slot < physicalSlots) {
             if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
             advanceReplica(true, range.end);
-        }
-#else
-        // A short Home prefix can reach a replica before all stripes were
-        // issued. Enqueue the tail before Dispatch and fence after Dispatch.
-        const bool reachesReplica = submitWeights &&
-            range.end.expertIdx >= static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
-        if (reachesReplica) {
+        } else if (reachesReplica) {
             if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
             submitReplica(true);
         }
-#endif
 #endif
         BindWaveScratch(producedWaves, produced.globalTokenIndex);
         // Retain the full-Wave peer and owner mapping while advancing each
@@ -910,15 +902,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (weightWorkers) {
             if (submitWeights) {
                 if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
-#if DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW
-                if (window.slot < physicalSlots) advanceReplica(false, range.end);
-#else
-                if (reachesReplica) {
+                if (useWindow) {
+                    if (window.slot < physicalSlots) advanceReplica(false, range.end);
+                } else if (reachesReplica) {
                     retireReplica();
                 } else if (producedWaves >= 2U) {
                     submitReplica(false);
                 }
-#endif
             }
         } else
 #endif
@@ -929,13 +919,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (sentWaves < producedWaves) send(false);
     }
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-#if DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW
-    if (submitWeights && window.slot < physicalSlots) {
-        advanceReplica(false, ExpertTokenPosition{physicalSlots, 0U, 0U});
+    if (submitWeights) {
+        if (useWindow) {
+            if (window.slot < physicalSlots) advanceReplica(false, ExpertTokenPosition{physicalSlots, 0U, 0U});
+        } else {
+            retireReplica();
+        }
     }
-#else
-    if (submitWeights) retireReplica();
-#endif
 #endif
     while (sentWaves < producedWaves) send(true);
     flushUrmaCombine();

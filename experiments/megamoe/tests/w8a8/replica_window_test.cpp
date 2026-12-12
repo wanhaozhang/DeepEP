@@ -106,6 +106,11 @@ void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_
 
 int main()
 {
+    using MegaMoeBalance::UseForwardReplicaWindow;
+    static_assert(UseForwardReplicaWindow(24, 3584, 1792) == bool(DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW));
+    static_assert(!UseForwardReplicaWindow(0, 3584, 1792));
+    static_assert(!UseForwardReplicaWindow(32, 7168, 2560));
+    static_assert(!UseForwardReplicaWindow(32, 3584, 1536));
     // EP32 P90, six M groups per wave. R22 first needs the replica partway
     // through wave 5. R6 finishes wave 8 exactly on the Home boundary.
     WaveEnd r22[23], r6[23];

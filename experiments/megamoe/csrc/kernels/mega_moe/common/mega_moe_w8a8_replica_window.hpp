@@ -15,6 +15,11 @@
 
 namespace MegaMoeBalance {
 
+MEGAMOE_REPLICA_WINDOW_HD constexpr bool UseForwardReplicaWindow(uint32_t workers, uint32_t hidden, uint32_t ffn)
+{
+    return DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && workers != 0U && hidden == 3584U && ffn == 1792U;
+}
+
 // Private to one AIV1 weight QP. Only one (slot, projection) can be in
 // flight. Its expert stays pinned until the last W2 stripe has retired.
 struct ForwardReplicaWindow {
