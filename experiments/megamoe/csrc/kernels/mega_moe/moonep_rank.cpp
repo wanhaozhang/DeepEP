@@ -7,6 +7,7 @@
 #endif
 #include "basic_api/kernel_basic_intf.h"
 #include "common/moonep_rank_layout.hpp"
+#include "common/moonep_small_replicas.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mc2_common/mc2_moe_context.hpp"
 #include "catlass/arch/arch.hpp"
@@ -798,7 +799,7 @@ __aicore__ inline void FillContiguousGm(
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t world, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
-    bool fixed_owner) {
+    bool fixed_owner, int32_t homeBudget) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1265,6 +1266,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             // disjoint alloc_gm columns.  Inside one owner, follow MoonEP's
             // greedy policy: largest remaining destination quota first, then
             // largest remaining local expert segment.
+            // Consume the original greedy quotas unchanged. Credit retained rows
+            // only after the last choice so they cannot be donated a second time.
+            int32_t retained[8] = {};
+            int32_t left = (R == 32 && epn == 8) ? homeBudget : 0;
             for (int32_t iter = 0; iter < R + epn; ++iter) {
                 int32_t target_rank = 0;
                 int32_t max_quota = quota_ub.GetValue(0);
@@ -1296,11 +1301,21 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 const int32_t owner_offset = owner_row_offset + selected_local_expert;
                 const int32_t target_offset =
                     target_rank * s_alloc_row_elems + selected_local_expert;
-                s_alloc_ub.SetValue(
-                    target_offset,
-                    s_alloc_ub.GetValue(target_offset) + take);
+                if (left > 0 && MegaMoeBalance::KeepAtHome(owner, target_rank, take, left)) {
+                    retained[selected_local_expert] += take;
+                    left -= take;
+                } else {
+                    s_alloc_ub.SetValue(target_offset, s_alloc_ub.GetValue(target_offset) + take);
+                }
                 s_alloc_ub.SetValue(owner_offset, max_remaining - take);
                 quota_ub.SetValue(target_rank, max_quota - take);
+            }
+
+            if (left < homeBudget && epn == 8) {
+                for (int32_t e = 0; e < 8; ++e) {
+                    const int32_t pos = owner_row_offset + e;
+                    s_alloc_ub.SetValue(pos, s_alloc_ub.GetValue(pos) + retained[e]);
+                }
             }
 
             // One owner contributes one compact expert segment to every
@@ -1877,11 +1892,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
+extern "C" __attribute__((visibility("default"))) void moonep_rank_budget_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity,
     uint64_t offset, bool capture, bool proportional,
-    bool fixed_owner) {
+    bool fixed_owner, int32_t homeBudget) {
     mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, world, n, home,
-        capacity, offset, capture, proportional, fixed_owner);
+        capacity, offset, capture, proportional, fixed_owner, homeBudget);
 }

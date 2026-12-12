@@ -2,6 +2,7 @@
 
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include "kernels/mega_moe/common/moonep_small_replicas.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,9 +21,10 @@ extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uin
 extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
                                      int32_t home, int32_t capacity);
 
-extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
+extern "C" void moonep_rank_budget_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner,
+                               int32_t homeBudget);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -204,9 +206,11 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
     const auto stream = c10_npu::getCurrentNPUStream();
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
-    moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
+    const auto homeBudget = MegaMoeBalance::HomeRowBudget(config_.world, config_.home, config_.hidden, config_.ffn,
+                                                          ids.size(0), ids.size(1), capacity, proportional, fixed_owner);
+    moonep_rank_budget_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner);
+                   config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner, homeBudget);
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
