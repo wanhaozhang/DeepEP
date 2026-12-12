@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_w8a8_dz_ready.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
 #include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
@@ -210,7 +211,8 @@ private:
     __aicore__ inline bool UsesReplicaSchedule() const
     {
         return !UsesBackwardUdma() ||
-               (a.udmaStages == MegaMoeTransport::kW8A8Default && a.balanceMap && a.homeWeights[0] &&
+               (MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default &&
+                a.balanceMap && a.homeWeights[0] &&
                 a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !a.dispatchBf16 &&
                 a.saveMode == kSaveMxFp8 && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
@@ -224,7 +226,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -367,7 +369,7 @@ private:
     __aicore__ inline bool UsesUdmaDxHalves() const
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
-        return a.udmaStages == MegaMoeTransport::kW8A8Default && a.flexbalFastPath &&
+        return MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default && a.flexbalFastPath &&
                a.hidden == 2 * kDxHalfColumns && UsesReplicaSchedule();
 #else
         return false;
@@ -377,11 +379,21 @@ private:
     uint32_t dxSentHalf_ = 0;
     __aicore__ inline void SendTile(uint32_t e, uint32_t localRow, uint32_t col, uint32_t rows, uint32_t cols);
 #ifdef DEEPEP_MEGAMOE_UDMA
-    // One submitted peer segment per sender. Its GM source outlives the backward drain.
-    int32_t pendingDxPeer_ = -1;
+    __aicore__ inline bool UsesDxPutWindows() const
+    {
+        return MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages) && !UsesUdmaDxHalves();
+    }
+    struct DxPutWindow {
+        int32_t peer = -1;
+        uint32_t rows = 0;
 #ifdef DEEPEP_MEGAMOE_TIMER
-    uint32_t pendingDxExpert_ = 0, pendingDxRow_ = 0, pendingDxRows_ = 0, pendingDxColumn_ = 0, pendingDxColumns_ = 0;
+        uint32_t expert = 0, row = 0, column = 0, width = 0;
 #endif
+    };
+    static constexpr uint32_t kDxWindowPeers = 4;
+    DxPutWindow pendingDx_[kDxWindowPeers];
+    __aicore__ inline void RetireDxWindow(DxPutWindow& window);
+    __aicore__ inline void RetireDxPutForPeer(uint32_t peer);
     __aicore__ inline void RetireDxPut();
 #endif
     __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col, uint32_t columns,
@@ -396,6 +408,10 @@ private:
     __aicore__ inline uint32_t DzStripes() const
     {
         return a.saveMode != kSaveNone && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+    }
+    __aicore__ inline bool AggregatesDzDone() const
+    {
+        return MegaMoeTrainW8A8::AggregatesDzDone(a.flexbalFastPath, DzStripes());
     }
     __aicore__ inline __gm__ int32_t* DzStripeReady(uint32_t expert, uint32_t stripe) const
     {
@@ -591,7 +607,7 @@ __aicore__ inline void FusedTrain::FetchRows(LocalTensor<int32_t> records, uint3
                              __aicore__ -> uint32_t { return records.GetValue((first + row) * a.mapStride + 1); };
 #ifdef DEEPEP_MEGAMOE_UDMA
         if ((a.udmaStages & stage) && rank != a.rank) {
-            RetireDxPut();
+            RetireDxPutForPeer(rank);
             LocalTensor<uint8_t> wqe{TPosition::VECIN, 67 * 1024, 16 * 64};
             MegaMoeUrma::GetIndexedRows<16, WaitForCompletion>(
                 Addr(dst + uint64_t(first) * rowBytes), Peer(a.rank, peerOffset), end - first, rowBytes, rank,
@@ -712,7 +728,8 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                 if (first < end) WaitReplaySource(source);
                 // The owner already established one peer for [first,end). Keep that
                 // peer's data and scale on one QP, with one local completion per window.
-                constexpr uint32_t maxRows = 128;
+                const bool tuneWindow = MegaMoeTransport::UseW8A8SmallHiddenTuning(a.udmaStages);
+                const uint32_t maxRows = (tuneWindow && !Prefetch) ? 256U : 128U;
                 constexpr uint32_t submitRows = 32;
                 const uint32_t mapCapacity = (32 * 1024) / (a.mapStride * sizeof(int32_t));
                 const uint32_t window = mapCapacity < maxRows ? mapCapacity : maxRows;
@@ -733,12 +750,18 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                         return wideRecords.GetValue(i * a.mapStride + 1);
                     };
                     const uint64_t offset = begin * a.hidden;
-                    RetireDxPut();
-                    MegaMoeUrma::GetIndexedRows<submitRows, false>(Addr(a.xq + offset), Peer(a.rank, peer.replayX),
-                        count, a.hidden, source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
-                    MegaMoeUrma::GetIndexedRows<submitRows, !Prefetch>(Addr(a.sx + offset / 32),
-                        Peer(a.rank, peer.replayX + uint64_t(a.maxTokens) * a.hidden), count, a.hidden / 32,
-                        source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
+                    RetireDxPutForPeer(source);
+                    if (tuneWindow) {
+                        MegaMoeUrma::GetIndexedMxRows<!Prefetch>(Addr(a.xq + offset), Addr(a.sx + offset / 32),
+                            Peer(a.rank, peer.replayX), Peer(a.rank, peer.replayX + uint64_t(a.maxTokens) * a.hidden),
+                            count, a.hidden, source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
+                    } else {
+                        MegaMoeUrma::GetIndexedRows<submitRows, false>(Addr(a.xq + offset), Peer(a.rank, peer.replayX),
+                            count, a.hidden, source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
+                        MegaMoeUrma::GetIndexedRows<submitRows, !Prefetch>(Addr(a.sx + offset / 32),
+                            Peer(a.rank, peer.replayX + uint64_t(a.maxTokens) * a.hidden), count, a.hidden / 32,
+                            source, BackwardUdmaQueue(), scratch, EVENT_ID3, sourceToken);
+                    }
                     if constexpr (Prefetch) {
                         initial->source = source;
                         initial->first = row;

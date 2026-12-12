@@ -81,7 +81,7 @@ public:
     __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
     {
         tokenUnpermuteConfig_.sharedOutput = shared.output;
-        if (!shared.w1) {
+        if (!shared.f) {
             Process();
             return;
         }
@@ -435,18 +435,25 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // EVENT_ID0..EVENT_ID(bufferCount-1) 形成软流水；
     // Host 与 Device 使用相同的 slotBytes；BF16 槽还包含专家端 H 向量化的工作区。
 #ifdef DEEPEP_MEGAMOE_UDMA
-    // Reserve the tail of the route-index allocation for a same-peer GET batch.
+    // Reserve the tail of the route-index allocation for same-peer UDMA batches.
     // Keep the payload slots at their original addresses and reserve whole index pages.
     constexpr uint32_t indexPageItems = 256;
     constexpr uint32_t wqeBytes = 64;
     constexpr uint32_t wqeRegionBytes = 512;
     static_assert(MAX_DISPATCH_BUFFER_COUNT * wqeBytes + wqeBytes - 1 <= wqeRegionBytes);
-    if (params_.workspaceInfo.dispatchStaging && routeItemsPerBatch >= 2 * indexPageItems) {
+    const auto stages = params_.tilingData->udmaStages;
+    const bool tuneCombine = MegaMoeTransport::UseW8A8SmallHiddenTuning(stages) &&
+                             (stages & MegaMoeTransport::ForwardCombine);
+    if ((params_.workspaceInfo.dispatchStaging || tuneCombine) && routeItemsPerBatch >= 2 * indexPageItems) {
         tokenDispatchConfig_.bufferConfig.routeItemsPerBatch -= indexPageItems;
         const uint32_t tail = validTopkIndexTensorAddr + validTopkIndexTensorSize - wqeRegionBytes;
         const uint32_t wqeAddr = (tail + wqeBytes - 1) / wqeBytes * wqeBytes;
         LocalTensor<uint8_t> wqe(TPosition::VECCALC, wqeAddr, MAX_DISPATCH_BUFFER_COUNT * wqeBytes);
-        tokenDispatchScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+        auto* wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+        if (params_.workspaceInfo.dispatchStaging) tokenDispatchScratch_.wqeScratch = wqeScratch;
+        if (tuneCombine && wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
+            waveCombineScratch_.wqeScratch = wqeScratch;
+        }
     }
 #endif
     tokenDispatchScratch_.copyTmpBaseAddr = validTopkIndexTensorAddr + validTopkIndexTensorSize;
@@ -739,7 +746,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         w2Rows = w2End;
     };
 #endif
-    constexpr uint32_t maxNonblockingGroups = 2U;
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent);
@@ -792,7 +798,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 ++sent.expertIdx;
                 sent.tokenIndexInExpert = 0;
             }
-            if (!blocking && ++groups == maxNonblockingGroups && !IsSameExpertTokenPosition(sent, pending.end)) {
+            if (!blocking && ++groups == kW8A8CombineGroupsPerTurn && !IsSameExpertTokenPosition(sent, pending.end)) {
                 return false;
             }
         }
@@ -828,7 +834,13 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         // Retain the full-Wave peer and owner mapping while advancing each
         // owner's part in bounded turns. Shorter Dispatch turns balance the
         // two-group Combine limit without moving more work to the drain.
-        constexpr uint32_t dispatchRows = 16;
+        uint32_t dispatchRows = 16;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // A 16-row turn would prevent a steady segment from filling the transport window.
+        if (MegaMoeTransport::UseSmallRecordDispatchWindow(*params_.tilingData)) {
+            dispatchRows = MegaMoeTransport::kDispatchSmallRecordRows;
+        }
+#endif
         const uint32_t stepRows = (sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
         bool more;
         for (uint32_t offset = 0;; offset += stepRows) {

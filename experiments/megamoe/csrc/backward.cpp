@@ -10,6 +10,7 @@
 #include "shmem.h"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "w8a8_dispatch_qp_plan.hpp"
+#include "w8a8_udma_policy.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 #include "host_utils.hpp"
 #include "kernel_launch.hpp"
@@ -452,7 +453,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                 for (const auto& in : *group) no_overlap(out, in);
             }
             for (size_t j = 0; j < shared.size(); ++j) {
-                if (j != 4 && j != 5) no_overlap(out, shared[j]);
+                const bool metadata = (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput) &&
+                                      (j == 1 || j == 2);
+                if (j != 4 && j != 5 && !metadata) no_overlap(out, shared[j]);
             }
         }
     }
@@ -475,7 +478,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
     }
     a.peers = address(peers_);
-    a.udmaStages = udma_stages;
+    a.udmaStages = W8A8TrainingTransport(udma_stages, a.hidden);
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (dispatch_qp_plan_.defined() && !recompute && !dispatch_bf16 &&
         (udma_stages & MegaMoeTransport::BackwardDispatch)) {
@@ -574,14 +577,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     reserveScratch(a.bt, padded * f);
     reserveScratch(a.sbt, padded * f / 32);
     const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
-    const bool has_replay_flags = a.shared.w1 || (recompute && source_replay);
+    const bool has_replay_flags = a.shared.f || (recompute && source_replay);
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
-    const bool routedSharedDy = a.shared.useRoutedQuantizedInput;
-    const int64_t sharedGroupRows = a.shared.mxDy.data || routedSharedDy ? MegaMoeImpl::kMxSharedBackwardRows
-                                                                         : MegaMoeImpl::kBf16SharedDownRows;
-    const int64_t sharedCounters =
-        balance_map && a.shared.w1 ? (routedSharedDy ? 3 : 2) * CeilDiv(int64_t{a.shared.m}, sharedGroupRows) : 0;
+    const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
     // Only FlexBal serializes access on the caller stream across contexts.
     torch::Tensor transient;

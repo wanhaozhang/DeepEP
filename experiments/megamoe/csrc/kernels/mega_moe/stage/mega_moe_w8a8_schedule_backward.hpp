@@ -58,7 +58,7 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
 #endif
-    if (section == DZ_DONE && a.flexbalFastPath && DzStripes()) {
+    if (section == DZ_DONE && AggregatesDzDone()) {
         // The striped dW1 path uses its own readiness lines. All remaining
         // consumers of DZ_DONE require every AIV producer to have retired.
         auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, 0));
@@ -85,11 +85,9 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
 {
-    if (section == DZ_DONE && a.flexbalFastPath && DzStripes()) {
-        WaitFlagValue(section, e, 0, count);
-        return;
-    }
-    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
+    const auto lines = section == DZ_DONE && AggregatesDzDone() ? DzDoneLines(true, count)
+                                                              : ProducerReadyLines{count, static_cast<int32_t>(value)};
+    for (uint32_t line = 0; line < lines.count; ++line) WaitFlagValue(section, e, line, lines.required);
 }
 
 // Owner AIV0 lanes produce both dX and dP in the fused MTE path. Publish the
@@ -117,7 +115,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.w1 && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -392,7 +390,8 @@ __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) c
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
     const uint32_t block = GetBlockIdx();
-    if (!a.flexbalFastPath || (a.udmaStages && !UsesReplicaSchedule()) || GetBlockNum() != 32 ||
+    if (!a.flexbalFastPath || (MegaMoeTransport::W8A8StageMask(a.udmaStages) && !UsesReplicaSchedule()) ||
+        GetBlockNum() != 32 ||
         a.hidden != 7168 || a.ffn != 2560) {
         return block;
     }
@@ -549,12 +548,19 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
     // The token-axis dY and Hp planes are immutable after every producer publishes.
     // This Cube owns the same output tiles when it resumes dW2 in the normal phase.
     const uint32_t jobs = ((a.hidden + 255) / 256) * ((a.ffn + 255) / 256);
+    const uint32_t workers = GetBlockNum();
     while (dw2DonorVisit_ < visit) {
         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
         if (dw2Job_ < jobs) {
-            while (dw2Producers_ < GetBlockNum()) {
-                auto ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, donor, dw2Producers_));
-                if (ReadGmByPassDCache(ready) < 1) return false;
+            const auto dz = Dw2DzDoneLines(donor, AggregatesDzDone(), VCores());
+            const uint32_t dependencies = workers + dz.count;
+            while (dw2Producers_ < dependencies) {
+                const bool needDz = dw2Producers_ >= workers;
+                const uint32_t producer = needDz ? dw2Producers_ - workers : dw2Producers_;
+                auto ready = reinterpret_cast<__gm__ int32_t*>(
+                    FlagAddress(needDz ? DZ_DONE : D_WGRAD_READY, donor, producer));
+                const int32_t value = ReadGmByPassDCache(ready);
+                if (needDz ? !dz.Reached(value) : value < 1) return false;
                 ++dw2Producers_;
             }
             if (Rows(donor)) return true;
@@ -882,8 +888,8 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
         TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
     else
         RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
-    // dW2 also consumes Hp, and dX will overwrite the dHp input after publication.
-    WaitWorkers(DZ_DONE, e, VCores());
+    // The split path lets this lane continue while the Cube checks both producer sets.
+    if (!WaitDzAtCube(e)) WaitWorkers(DZ_DONE, e, VCores());
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
 
@@ -1018,25 +1024,28 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
 
 __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
 {
-    for (uint32_t worker = 0; worker < GetBlockNum(); ++worker) {
-        auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(D_WGRAD_READY, e, worker));
-        while (ReadGmByPassDCache(ptr) < 1) {
-            if (CanRunReadyDw1Tile()) {
-                RunReadyDw1Tile();
-
-            } else {
-                const uint64_t begin = GetSystemCycle();
-                while (GetSystemCycle() - begin < 64) {
+    const auto waitProducers = [&](uint32_t flag, ProducerReadyLines lines) __aicore__ {
+        for (uint32_t line = 0; line < lines.count; ++line) {
+            auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(flag, e, line));
+            while (!lines.Reached(ReadGmByPassDCache(ptr))) {
+                if (CanRunReadyDw1Tile()) {
+                    RunReadyDw1Tile();
+                } else {
+                    const uint64_t begin = GetSystemCycle();
+                    while (GetSystemCycle() - begin < 64) {
+                    }
                 }
             }
         }
-    }
+    };
+    waitProducers(D_WGRAD_READY, Dw2DyReadyLines(GetBlockNum()));
+    waitProducers(DZ_DONE, Dw2DzDoneLines(e, AggregatesDzDone(), VCores()));
 }
 
 __aicore__ inline void FusedTrain::ComputeEarlyDw2()
 {
-    // Every Cube observes all D_WGRAD_READY producers before writing dX.
-    // Those producers retire all dB readers and dq/sd -> dt/sdt transfers.
+    // Every Cube observes both the retired dB readers and dq/sd -> dt/sdt
+    // transfers before writing dX. The split path checks the two flags separately.
     // dW2 reads separate dt/sdt: no extra all-Cube retirement fence is needed
     // when this expert's dq/sd band becomes BF16 packedY. Other bands persist.
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
@@ -1332,7 +1341,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             }
         }
     }
-    const bool shared = a.shared.w1 != 0;
+    const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
     if (a.balanceMap && replayByExpert && a.shared.mxDy.data && UsesReplicaSchedule() &&
         Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
@@ -1342,11 +1351,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
     const bool startRecomputeEarly = a.saveMode == kSaveNone && !shared && !replayAfterDispatch;
     if constexpr (g_coreType == AIV) {
         const uint64_t flags = RowFlagCount() + uint64_t(a.experts) * (11 * VCores() + DzStripes());
-        const uint32_t counterRows = a.shared.mxDy.data ? MegaMoeImpl::kMxSharedBackwardRows
-                                                       : MegaMoeImpl::kBf16SharedDownRows;
-        const uint64_t sharedCounters = a.balanceMap && shared
-            ? (a.shared.useRoutedQuantizedInput ? 3ULL : 2ULL) * ((a.shared.m + counterRows - 1) / counterRows)
-            : 0;
+        const uint64_t sharedCounters = a.balanceMap ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
         Zero(a.pipeline, (flags + ((shared || replayBeforeDispatch) ? 3 * GetBlockNum() : 0) + sharedCounters) * 64);
     }
     // Once cleared, each shared producer publishes only its own cache line.

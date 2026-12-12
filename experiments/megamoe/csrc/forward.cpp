@@ -6,6 +6,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include "bench_launch_barrier.hpp"
 #include "shared_bf16.hpp"
+#include "w8a8_udma_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include "kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_peermem.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
@@ -33,6 +35,13 @@ static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
     if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
+        if (MegaMoeTransport::UseSmallRecordDispatchWindow(t)) {
+            const int64_t recordBytes = t.bf16Dispatch
+                ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
+                : MegaMoeImpl::CalcQuantTokenScaleBytes(t.h, 1, t.topK, true);
+            dispatchScratch = std::max(dispatchScratch,
+                int64_t{t.aicNum} * MegaMoeTransport::kDispatchSmallRecordRows * recordBytes);
+        }
     }
 #endif
     return readyBytes + dispatchScratch;
@@ -204,7 +213,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         launch_tiling.udmaStages = udma_stages;
         launch_tiling.w8a8RowMajorWeight = row_major_weight;
         if (activation_clamp) launch_tiling.clampLimit = static_cast<float>(*activation_clamp);
-        if (local.args.w1) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
+        if (local.args.f) ConfigureSharedWaveRouting(launch_tiling, platform_.ub);
         auto staging = is_a8w4 ? torch::Tensor{} : torch::empty({W8ForwardStagingBytes(launch_tiling)}, x.options().dtype(torch::kUInt8));
         if (staging.defined()) {
             const int64_t readyBytes = (CeilDiv<int64_t>(launch_tiling.maxOutputSize, 256) +
@@ -389,7 +398,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         torch::Tensor{}};
     auto tiling = tiling_;
     if (replica) tiling.savedExpertOffsets = reinterpret_cast<uint64_t>(saved.offsets.data_ptr());
-    tiling.udmaStages = udma_stages;
+    tiling.udmaStages = W8A8TrainingTransport(udma_stages, tiling.h);
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
@@ -425,9 +434,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
             tiling.homeMX[i] = reinterpret_cast<uint64_t>(home[i].data_ptr());
         }
     }
-    if (local.args.w1) ConfigureSharedWaveRouting(tiling, platform_.ub);
+    if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
     if (capture_timer) {
-        const int64_t sharedElements = local.args.w1 ? m * local.args.f : 0;
+        const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =
             AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false, !save_gate_up, sharedElements,
                               replica.has_value());
