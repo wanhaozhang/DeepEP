@@ -7,6 +7,10 @@
 #define DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW 1
 #endif
 
+#ifndef DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE
+#define DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE 1
+#endif
+
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGAMOE_REPLICA_WINDOW_HD __host_aicore__
 #else
@@ -18,6 +22,35 @@ namespace MegaMoeBalance {
 MEGAMOE_REPLICA_WINDOW_HD constexpr bool UseForwardReplicaWindow(uint32_t workers, uint32_t hidden, uint32_t ffn)
 {
     return DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && workers != 0U && hidden == 3584U && ffn == 1792U;
+}
+
+// Merge only contiguous stripes of the same plane inside a single submit
+// range. Limit each data GET to 112 KiB per worker. Neither the WQE scratch
+// footprint nor the prefix retired by quiet changes.
+MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaGetRows(uint32_t ep, uint32_t workers,
+                                                                  uint32_t hidden, uint32_t ffn, uint32_t matrix)
+{
+    if (DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE && ep == 32U && workers >= 16U &&
+        UseForwardReplicaWindow(workers, hidden, ffn)) {
+        return matrix ? 1024U : 512U;
+    }
+    return 256U;
+}
+
+struct ForwardReplicaSegment {
+    uint32_t offset;
+    uint32_t bytes;
+};
+
+// All workers use the same submit range. Split data and scale independently
+// on 32-byte boundaries, including when the worker count is not a power of two.
+MEGAMOE_REPLICA_WINDOW_HD constexpr ForwardReplicaSegment ForwardReplicaSlice(uint32_t bytes, uint32_t worker,
+                                                                             uint32_t workers)
+{
+    const uint32_t blocks = bytes / 32U;
+    const uint32_t base = blocks / workers, extra = blocks % workers;
+    return {(worker * base + (worker < extra ? worker : extra)) * 32U,
+            (base + uint32_t(worker < extra)) * 32U};
 }
 
 // Private to one AIV1 weight QP. Only one (slot, projection) can be in

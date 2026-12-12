@@ -13,6 +13,41 @@ struct WaveEnd {
     uint32_t slot, row;
 };
 
+void CheckGetRanges(uint32_t workers)
+{
+    using MegaMoeBalance::ForwardReplicaGetRows;
+    using MegaMoeBalance::ForwardReplicaSlice;
+    constexpr uint32_t hidden = 3584, ffn = 1792;
+    const bool merge = DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE &&
+                       workers >= 16;
+    for (uint32_t m = 0; m < 2; ++m) {
+        const uint32_t rows = m ? hidden : ffn, depth = m ? ffn : hidden;
+        const uint32_t step = ForwardReplicaGetRows(32, workers, hidden, ffn, m);
+        assert(step == (merge ? (m ? 1024U : 512U) : 256U));
+        // Include every possible prefix, short tail and forced catch-up range.
+        for (uint32_t begin = 0; begin < rows; begin += 256) {
+            for (uint32_t end = begin + 256; end <= rows; end += 256) {
+                for (uint32_t scale = 0; scale < 2; ++scale) {
+                    const uint32_t stride = scale ? depth / 32 : depth;
+                    uint32_t next = begin * stride;
+                    for (uint32_t row = begin; row < end; row += step) {
+                        const uint32_t count = end - row < step ? end - row : step;
+                        for (uint32_t w = 0; w < workers; ++w) {
+                            const auto slice = ForwardReplicaSlice(count * stride, w, workers);
+                            assert(row * stride + slice.offset == next);
+                            assert(slice.bytes && slice.bytes % 32 == 0);
+                            if (merge) assert(slice.bytes <= 112 * 1024);
+                            next += slice.bytes;
+                        }
+                        assert(next == (row + count) * stride);
+                    }
+                    assert(next == end * stride);
+                }
+            }
+        }
+    }
+}
+
 // Replay PlanWave's 6 x 256-row groups, padding each physical slot separately.
 void BuildWaves(const uint32_t (&rows)[slots], WaveEnd (&waves)[23])
 {
@@ -107,6 +142,10 @@ void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_
 int main()
 {
     using MegaMoeBalance::UseForwardReplicaWindow;
+    using MegaMoeBalance::ForwardReplicaGetRows;
+    static_assert(ForwardReplicaGetRows(8, 24, 3584, 1792, 0) == 256);
+    static_assert(ForwardReplicaGetRows(32, 24, 7168, 2560, 1) == 256);
+    static_assert(ForwardReplicaGetRows(32, 0, 3584, 1792, 1) == 256);
     static_assert(UseForwardReplicaWindow(24, 3584, 1792) == bool(DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW));
     static_assert(!UseForwardReplicaWindow(0, 3584, 1792));
     static_assert(!UseForwardReplicaWindow(32, 7168, 2560));
@@ -122,6 +161,7 @@ int main()
     constexpr WaveEnd oneWave[] = {{16, 0}};
     constexpr int32_t holes[] = {1, -1, 522, 1016, -1, -1, -1, 9};
     for (uint32_t workers = 1; workers <= cubes; ++workers) {
+        CheckGetRanges(workers);
         Check({155, 156, -1, -1, -1, -1, -1, -1}, r22, 23, 1792, 3584, workers, true);
         Check({39, 35, -1, -1, -1, -1, -1, -1}, r6, 23, 1792, 3584, workers);
         Check({-1, -1, -1, -1, -1, -1, -1, -1}, oneWave, 1, 1792, 3584, workers);

@@ -986,18 +986,16 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
     const auto localWindow = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]);
     const auto source = replica_.WeightSource(localWindow, matrix, expert, plane);
     const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
-    for (uint32_t row = begin; row < end; row += 256U) {
+    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(worldSize_, workers, k_, f, matrix);
+    for (uint32_t row = begin; row < end; row += step) {
+        const uint32_t countRows = Min(step, end - row);
         MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
                                                                     : MegaMoeTrainTimer::AIV_REPLICA_W1,
-                                             slot, row, 256, qp, 256, 256, depth, depth, 0x4711U, owner);
+                                             slot, row, countRows, qp, 256, 256, depth, depth, 0x4711U, owner);
         aclshmemx_submit_state_t batch{};
         const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
-            // Split each plane into nearly equal 32-byte segments. The
-            // workload is balanced even when the spare QP count is 24.
-            const uint32_t blocks = bytes / 32U;
-            const uint32_t base = blocks / workers, extra = blocks % workers;
-            const uint32_t offset = (blockIdx_ * base + Min(blockIdx_, extra)) * 32U;
-            const uint32_t count = (base + uint32_t(blockIdx_ < extra)) * 32U;
+            const auto segment = MegaMoeBalance::ForwardReplicaSlice(bytes, blockIdx_, workers);
+            const uint32_t offset = segment.offset, count = segment.bytes;
             if (submit) {
                 aclshmemx_udma_qp_get_nbi<uint8_t>(dst + offset, src + offset, scratch, count, owner, qp,
                                                   EVENT_ID7, aclshmemx_submit_t(batch));
@@ -1008,9 +1006,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitF
         };
         for (uint32_t half = 0; half < halves; ++half) {
             const uint64_t offset = uint64_t(half * rows + row) * depth;
-            get(data + dstOffset + offset, source.data + offset, 256U * depth, false);
+            get(data + dstOffset + offset, source.data + offset, countRows * depth, false);
             get(scale + (dstOffset + offset) / 32U, source.scale + offset / 32U,
-                8U * depth, half + 1 == halves);
+                countRows * depth / 32U, half + 1 == halves);
         }
     }
 }
