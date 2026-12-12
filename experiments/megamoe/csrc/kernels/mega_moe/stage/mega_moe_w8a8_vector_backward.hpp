@@ -101,15 +101,14 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
     const uint32_t maxRows = productsBytes / (f * kFloatBytes);
     const uint32_t batch = maxRows < kMaxBatchRows ? maxRows : kMaxBatchRows;
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
-    // Whole-row ReduceSum uses each input bank as scratch. The grouped
-    // reduction instead needs its original scratch layout at 96 KiB.
-    // F1792 already fits below Gate. Leave that bank and the grouped-plan
-    // scratch untouched, and interleave a second bank only for whole rows.
-    const bool pipeline1792 = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && plan.width == f && UsesEp32VectorPath();
+    const bool pipeline1792 = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && UsesEp32VectorPath() &&
+                              (plan.width == f || GroupedDpUb::Supports(plan.width, plan.stripesPerGroup));
+    const bool grouped1792 = pipeline1792 && plan.width != f;
     const bool pipeline = pipeline1792 ||
                           (cachedProductsFit && plan.width == f && a.flexbalFastPath && UsesReplicaSchedule());
     const uint32_t sendShift = pipeline ? DpUb::sendShift : 0;
-    LocalTensor<float> alternate{TPosition::VECCALC, kCachedReductionOffset, productsBytes / kFloatBytes};
+    const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
+    LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + sendShift, kMaxBatchRows};
     BwdSwi swi;
     BwdSwi::Arguments args;
@@ -205,13 +204,25 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                 sums, current, current.ReinterpretCast<uint8_t>(), shape, false);
         } else {
             for (uint32_t i = 0; i < take; ++i) {
-                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(products[i * f], f, plan, reductionScratchOffset);
-                SyncFunc<HardEvent::V_S>();
-                sums.SetValue(i, sum.GetValue(0));
-                SyncFunc<HardEvent::S_V>();
+                const uint32_t scratch = grouped1792 ? GroupedDpUb::scratch + i * GroupedDpUb::rowBytes
+                                                     : reductionScratchOffset;
+                auto sum = MegaMoeImpl::ReduceTopkGradGroupedRow(current[i * f], f, plan, scratch);
+                if (!grouped1792) {
+                    SyncFunc<HardEvent::V_S>();
+                    sums.SetValue(i, sum.GetValue(0));
+                    SyncFunc<HardEvent::S_V>();
+                }
             }
         }
         SyncFunc<HardEvent::V_S>();
+        if (grouped1792) {
+            // Gather the original FP32 results without another arithmetic operation.
+            constexpr uint32_t strideFloats = GroupedDpUb::rowBytes / kFloatBytes;
+            LocalTensor<float> results{TPosition::VECCALC, GroupedDpUb::Sums(plan.width),
+                                       (kMaxBatchRows - 1U) * strideFloats + 1U};
+            for (uint32_t i = 0; i < take; ++i) sums.SetValue(i, results.GetValue(i * strideFloats));
+            SyncFunc<HardEvent::S_V>();
+        }
         if (pipeline1792) {
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
         } else {

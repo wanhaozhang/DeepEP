@@ -72,6 +72,40 @@ void CheckDpProducts()
     }
 }
 
+void CheckGroupedDp()
+{
+    constexpr uint32_t f = 1792, bytes = DpUb::batch * f * sizeof(float);
+    static_assert(DpUb::products + bytes <= GroupedDpUb::alternate);
+    static_assert(GroupedDpUb::alternate + bytes <= GroupedDpUb::scratch);
+    static_assert(!GroupedDpUb::Supports(1792, 1) && !GroupedDpUb::Supports(128, 7));
+    static_assert(!GroupedDpUb::Supports(64, 28) && !GroupedDpUb::Supports(384, 5));
+    constexpr auto enabled = bool(DEEPEP_MEGAMOE_W8A8_GROUPED_DP);
+    constexpr uint32_t mapStart = DpUb::maps + DpUb::sendShift;
+    for (uint32_t rows : {32694U, 32898U, 32805U, 32833U, 32618U, 32578U, 32791U}) {
+        const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, f, 64);
+        assert(GroupedDpUb::Supports(plan.width, plan.stripesPerGroup) == enabled);
+        const uint32_t aligned = (plan.width + 7) / 8 * 8;
+        const uint32_t stripes = (f + plan.width - 1) / plan.width;
+        const uint32_t groups = (stripes + plan.stripesPerGroup - 1) / plan.stripesPerGroup;
+        assert(groups == 1);
+        for (uint32_t take = 1; take <= DpUb::batch; ++take) {
+            std::vector<uint32_t> ub(mapStart / 4, 0U);
+            for (uint32_t i = 0; i < take; ++i) {
+                // Recreate the row helper's scratch footprint, including its carry blocks.
+                const uint32_t begin = GroupedDpUb::scratch + i * GroupedDpUb::rowBytes;
+                const uint32_t sums = begin + 8 * aligned, end = sums + 32 * (33 + groups);
+                assert(begin % 32 == 0 && end <= begin + GroupedDpUb::rowBytes && end <= mapStart);
+                std::fill(ub.begin() + begin / 4, ub.begin() + end / 4, UINT32_MAX);
+                ub[sums / 4] = 0x80000000U + i;
+            }
+            for (uint32_t i = 0; i < take; ++i) {
+                const uint32_t src = GroupedDpUb::Sums(plan.width) + i * GroupedDpUb::rowBytes;
+                assert(ub[src / 4] == 0x80000000U + i);
+            }
+        }
+    }
+}
+
 // Model the 16x16 transposes with one repeat per 16 features, then scatter
 // whole token groups into a padded expert. Compare every element and scale
 // group's membership, including the 64-token tail and untouched neighbors.
@@ -116,10 +150,11 @@ int main()
         assert(TokenGroups(rows, 64) == TokenGroups(rows, FullDzTokenTile(rows, 256) ? 128 : 64));
     }
     CheckDpProducts();
+    CheckGroupedDp();
     for (uint32_t rows : {0U, 3U, 8U, 9U, 128U, 1024U, 1025U, 15477U, 32768U, 78080U}) {
         for (uint32_t workers : {1U, 28U, 32U, 36U}) {
             for (uint32_t polls : {0U, 1U, 3U, UINT32_MAX}) CheckDpWindows(rows, workers, polls);
         }
     }
-    std::cout << "dP windows, FP32 column order, dZ transpose and group membership passed\n";
+    std::cout << "dP windows, grouped scratch, FP32 column order, dZ transpose and group membership passed\n";
 }

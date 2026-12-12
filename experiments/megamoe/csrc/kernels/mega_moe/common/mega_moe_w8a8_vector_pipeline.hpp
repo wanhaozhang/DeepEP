@@ -6,6 +6,9 @@
 #ifndef DEEPEP_MEGAMOE_W8A8_OVERLAP_DP
 #define DEEPEP_MEGAMOE_W8A8_OVERLAP_DP 1
 #endif
+#ifndef DEEPEP_MEGAMOE_W8A8_GROUPED_DP
+#define DEEPEP_MEGAMOE_W8A8_GROUPED_DP 1
+#endif
 #ifndef DEEPEP_MEGAMOE_W8A8_DZ_128
 #define DEEPEP_MEGAMOE_W8A8_DZ_128 1
 #endif
@@ -37,6 +40,28 @@ static_assert(DpUb::maps + DpUb::batch * 8 * sizeof(int32_t) <= DpUb::sums);
 static_assert(DpUb::sums + DpUb::batch * sizeof(float) <= DpUb::compact);
 static_assert(DpUb::compact + 32 * sizeof(uint16_t) <= DpUb::padded);
 static_assert(DpUb::batch * 32 <= DpUb::slot);
+
+// Cached F1792 products leave the Gate bank free for the next batch.
+// Keep all eight ReduceTopkGradGroupedRow results live until one V -> S
+// handoff. Each row owns left, right, 33 sums blocks and one group block.
+struct GroupedDpUb {
+    static constexpr uint32_t alternate = DpUb::gate;
+    static constexpr uint32_t scratch = alternate + (DpUb::gate - DpUb::products);
+    static constexpr uint32_t rowBytes = 2U * 896U * sizeof(float) + (33U + 1U) * 32U;
+
+    MEGAMOE_VECTOR_PIPE_HD static constexpr bool Supports(uint32_t width, uint32_t stripesPerGroup)
+    {
+        return DEEPEP_MEGAMOE_W8A8_GROUPED_DP &&
+               (width == 128 || width == 256 || width == 448 || width == 896) && width * stripesPerGroup == 1792;
+    }
+
+    MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t Sums(uint32_t width)
+    {
+        // The four supported widths are already 32-byte aligned.
+        return scratch + 2U * width * sizeof(float);
+    }
+};
+static_assert(GroupedDpUb::scratch + DpUb::batch * GroupedDpUb::rowBytes <= DpUb::maps + DpUb::sendShift);
 
 // At a dX poll boundary neither input bank may hold a prefetched dP batch.
 // Full-row local dX and the UDMA WQE scratch reuse those two banks.
