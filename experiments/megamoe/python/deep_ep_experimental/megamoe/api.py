@@ -156,6 +156,8 @@ class SymmBuffer:
         flexbal_fixed_owner: bool = False,
         flexbal_cost_ns: tuple[int, ...] | None = None,
         flexbal_owner_push: bool = False,
+        flexbal_planner: Literal["device", "device_v4", "v4", "greedy"] = "device",
+        flexbal_locality_quota: bool = False,
         symmetric_weight_layers: int = 0,
         fuse_shared_and_redispatch: bool = False,
         forward_dispatch: str | None = None,
@@ -233,6 +235,14 @@ class SymmBuffer:
                 raise ValueError("flexbal_fixed_owner requires FlexBal")
             if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
                 raise ValueError("flexbal_proportional requires FlexBal")
+            if type(flexbal_locality_quota) is not bool or (flexbal_locality_quota and not flexbal):
+                raise ValueError("flexbal_locality_quota requires FlexBal")
+            if flexbal_planner not in ("device", "device_v4", "v4", "greedy"):
+                raise ValueError("flexbal_planner must be 'device', 'device_v4', 'v4', or 'greedy'")
+            if flexbal_planner != "device" and not flexbal:
+                raise ValueError("flexbal_planner requires FlexBal")
+            if flexbal_cost_ns is not None and flexbal_planner != "device":
+                raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
             if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
             if flexbal and (not w8a8_training or num_experts // size > 32
@@ -339,7 +349,8 @@ class SymmBuffer:
         )
         if flexbal:
             config += (shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
-                       flexbal_owner_push, fuse_shared_and_redispatch, placement_cost)
+                       flexbal_owner_push, flexbal_planner, flexbal_locality_quota,
+                       fuse_shared_and_redispatch, placement_cost)
         # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -406,6 +417,10 @@ class SymmBuffer:
             self.flexbal_fixed_owner = flexbal_fixed_owner
             self.flexbal_cost_ns = placement_cost
             self.flexbal_owner_push = flexbal_owner_push
+            self.flexbal_planner = flexbal_planner
+            self.flexbal_locality_quota = flexbal_locality_quota
+            self._host_plan_cache = {}
+            self._v4_last_opts = None
             self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
             self.dispatch_rebuilder_factory = None
             self._balance = self.last_plan = None
@@ -487,10 +502,22 @@ class SymmBuffer:
             try:
                 self._balance = ext.BalancePlan(address, capacity, balance_offset, self._runtime.rank, size,
                                                 self.x, hidden, intermediate_hidden, home, home)
-                if placement_cost is None:
-                    self._balance.enable_rank_planner()
-                else:
+                if placement_cost is not None:
                     self._balance.enable_rank_planner(cost_ns=placement_cost)
+                elif flexbal_planner == "device_v4" or flexbal_locality_quota:
+                    self._balance.enable_rank_planner(
+                        planner_mode=1 if flexbal_planner == "device_v4" else 0,
+                        locality_quota=flexbal_locality_quota,
+                        has_shared=num_shared_experts > 0,
+                    )
+                    self._v4_last_opts = (
+                        1 if flexbal_planner == "device_v4" else 0,
+                        flexbal_locality_quota,
+                        True,
+                        num_shared_experts > 0,
+                    )
+                else:
+                    self._balance.enable_rank_planner()
             except Exception as failure:
                 error = str(failure)
             try:

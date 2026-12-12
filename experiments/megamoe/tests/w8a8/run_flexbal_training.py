@@ -30,6 +30,10 @@ def arguments():
                         help="EP8 row, owner, worker, active and optional uncertainty costs in ns")
     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
+    parser.add_argument("--flexbal-planner", choices=("device", "device_v4", "v4", "greedy"), default="device",
+                        help="Placement planner: on-device MoonEP ('device'), on-device v4 minimax ('device_v4'), host v4 minimax ('v4'), or host greedy ('greedy')")
+    parser.add_argument("--flexbal-locality-quota", action="store_true",
+                        help="Maximize local token retention in source_quota before cross-rank balancing")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
     parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")
@@ -239,6 +243,8 @@ def main():
             flexbal_fixed_owner=args.flexbal_fixed_owner,
             flexbal_cost_ns=args.flexbal_cost_ns,
             flexbal_owner_push=args.flexbal_owner_push,
+            flexbal_planner=args.flexbal_planner,
+            flexbal_locality_quota=args.flexbal_locality_quota,
             fuse_shared_and_redispatch=args.flexbal and args.fuse_shared_and_redispatch,
             forward_dispatch=args.forward_dispatch,
             forward_combine=args.forward_combine,

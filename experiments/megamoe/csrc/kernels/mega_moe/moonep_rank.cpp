@@ -7,6 +7,7 @@
 #endif
 #include "basic_api/kernel_basic_intf.h"
 #include "common/moonep_cost_placement.hpp"
+#include "common/moonep_placement_v4.hpp"
 #include "common/moonep_rank_layout.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mc2_common/mc2_moe_context.hpp"
@@ -252,6 +253,60 @@ __simt_vf__ __launch_bounds__(32) inline void BuildSourceQuotaBoundaries(
                     for (int s = 1; s < ranks; ++s)
                         if (residues[s] > residues[best]) best = s;
                     --remaining[best];
+                    if (best == rank) ++boundary;
+                    residues[best] = -1;
+                    --extra;
+                }
+            }
+            total -= demand;
+            boundaries[e * ranks + d] = boundary;
+        }
+    }
+}
+
+// Locality-aware source quota: retain local routes q[r, e, r] = min(src[r, e], dst[e, r])
+// first, then apportion remaining cross-rank demand proportionally across remaining supply.
+template<int MaxRanks>
+__simt_vf__ __launch_bounds__(32) inline void BuildLocalitySourceQuotaBoundaries(
+    __gm__ int32_t* sources, __gm__ int32_t* allocation, __gm__ int32_t* boundaries,
+    int32_t experts, int32_t first, int32_t count, int32_t rank, int32_t ranks) {
+    for (int local = static_cast<int>(threadIdx.x); local < count; local += 32) {
+        const int e = first + local;
+        int active = 0;
+        for (int d = 0; d < ranks; ++d) active += allocation[d * experts + e] > 0;
+        if (active <= 1) continue;
+        int remSrc[MaxRanks], remDst[MaxRanks], localKeep[MaxRanks];
+        int total = 0, boundary = 0;
+        for (int s = 0; s < ranks; ++s) {
+            const int srcVal = sources[s * experts + e];
+            const int dstVal = allocation[s * experts + e];
+            const int keep = srcVal < dstVal ? srcVal : dstVal;
+            localKeep[s] = keep;
+            remSrc[s] = srcVal - keep;
+            remDst[s] = dstVal - keep;
+            total += remSrc[s];
+            if (s < rank) boundary += srcVal;
+        }
+        for (int d = 0; d < ranks; ++d) {
+            if (d == rank) boundary += localKeep[rank];
+            const int demand = remDst[d];
+            if (demand > 0 && demand == total) {
+                boundary += remSrc[rank];
+            } else if (demand > 0) {
+                int residues[MaxRanks], extra = demand;
+                for (int s = 0; s < ranks; ++s) {
+                    const int64_t product = static_cast<int64_t>(remSrc[s]) * demand;
+                    const int take = static_cast<int>(product / total);
+                    residues[s] = static_cast<int>(product - static_cast<int64_t>(take) * total);
+                    remSrc[s] -= take;
+                    extra -= take;
+                    if (s == rank) boundary += take;
+                }
+                while (extra > 0) {
+                    int best = 0;
+                    for (int s = 1; s < ranks; ++s)
+                        if (residues[s] > residues[best]) best = s;
+                    --remSrc[best];
                     if (best == rank) ++boundary;
                     residues[best] = -1;
                     --extra;
@@ -800,7 +855,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t world, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
     bool fixed_owner, int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
-    int32_t active_ns, int32_t uncertainty_ns) {
+    int32_t active_ns, int32_t uncertainty_ns, int32_t planner_mode, bool locality_quota, int32_t hidden, int32_t ffn,
+    int32_t topk, bool fp32_dw, bool has_shared) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1157,6 +1213,192 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     AscendC::SyncAll<true>();
     RANK_STAMP(OWNER_JOIN);
 
+    const bool useV4Device =
+        (planner_mode == 1) && row_ns == 0 && !fixed_owner && R >= 2 && R <= MegaMoeBalance::kV4MaxRanks &&
+        epn >= 1 && epn <= MegaMoeBalance::kV4MaxHome && logicalExperts <= MegaMoeBalance::kV4MaxExperts &&
+        core_num >= MegaMoeBalance::kV4NumStarts;
+
+    if (useV4Device) {
+        // 2 concurrent multi-start groups (Start 0 Identity + Start 1 Acyclic Pair-Spread)
+        // x P parallel workers per group (P=16 -> 32 AIV cores active concurrently).
+        // Keep V4Scratch on scalar stack (7.3 KiB fits in L1 D-Cache) and exchange 4 int32s/worker via ws.boundaries.
+        const int32_t maxP = (R * E) / (2 * 4);
+        int32_t P = 1;
+        if (core_num >= 32 && maxP >= 16) P = 16;
+        else if (core_num >= 16 && maxP >= 8) P = 8;
+        else if (core_num >= 8 && maxP >= 4) P = 4;
+        const int32_t group = core_idx / P;
+        const int32_t wid = core_idx - group * P;
+        const bool active = (core_idx < 2 * P);
+        // Double-buffer scratch across ws.boundaries and ws.slots (both >= R*E ints, unused until ALLOC_JOIN)
+        // so consecutive barriers never overwrite a buffer another core is still reading.
+        __gm__ int32_t* candBufs[2] = {alloc_cumsum, expert_offsets};
+        int32_t candSlot = 0;
+
+        MegaMoeBalance::V4EvalCtx ctx;
+        MegaMoeBalance::V4StepTimeConfig cfg;
+        MegaMoeBalance::V4Scratch v4Scratch;
+        int32_t totalReps = 0;
+        float bestTot = 1.0e30f;
+        bool valid = false;
+
+        if (active) {
+            int32_t v4Counts[MegaMoeBalance::kV4MaxExperts];
+            int64_t totalTok = 0;
+            for (int32_t e = 0; e < logicalExperts; ++e) {
+                v4Counts[e] = AscendC::ReadGmByPassDCache(base + ws.alloc + (e / epn) * E + e);
+                totalTok += v4Counts[e];
+            }
+            cfg.seq = topk > 0 ? (N / topk) : (N / 8);
+            cfg.hidden = hidden > 0 ? hidden : 7168;
+            cfg.ffn = ffn > 0 ? ffn : 2560;
+            cfg.topk = topk > 0 ? topk : 8;
+            cfg.fp32Dw = fp32_dw;
+            cfg.hasShared = has_shared;
+            cfg.udmaReplicaPull = true;
+            cfg.v24fKernelOpt = true;
+            cfg.sustainedTdp = true;
+            if (totalTok <= int64_t(R) * capacity) {
+                MegaMoeBalance::InitV4Ctx(ctx, R, epn, epn, capacity, cfg);
+                if (group == 0) {
+                    for (int32_t e = 0; e < logicalExperts; ++e) {
+                        const int32_t o = e / epn;
+                        for (int32_t r = 0; r < R; ++r) {
+                            v4Scratch.candStart[e * R + r] = (r == o) ? v4Counts[e] : 0;
+                        }
+                    }
+                } else {
+                    MegaMoeBalance::BuildAcyclicPairSpreadStartV4(ctx, v4Counts, cfg.tileRows, v4Scratch.candStart);
+                }
+                valid = MegaMoeBalance::RepairCapacityV4(ctx, v4Scratch.candStart);
+                if (valid) {
+                    MegaMoeBalance::LoadScratchFromDest(ctx, &v4Scratch, v4Scratch.candStart, totalReps);
+                    bestTot = MegaMoeBalance::CurrentTotalTime(ctx, &v4Scratch);
+                }
+            }
+            if (wid == 0) {
+                AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(group), valid ? 1 : 0);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            }
+        }
+        AscendC::SyncAll<true>();
+        bool groupDone[2] = {
+            AscendC::ReadGmByPassDCache(base + ws.transfers + 0) == 0,
+            AscendC::ReadGmByPassDCache(base + ws.transfers + 1) == 0,
+        };
+
+        const int32_t maxSteps = (12 < logicalExperts) ? 12 : logicalExperts;
+        const int32_t capG[2] = {(8 < maxSteps) ? 8 : maxSteps, maxSteps};
+        for (int32_t step = 0; step < maxSteps; ++step) {
+            if (step >= capG[0]) groupDone[0] = true;
+            if (step >= capG[1]) groupDone[1] = true;
+            if (groupDone[0] && groupDone[1]) break;
+
+            __gm__ int32_t* candGm = candBufs[candSlot];
+            if (active && !groupDone[group]) {
+                MegaMoeBalance::V4MoveCand mv;
+                MegaMoeBalance::PolishV4EvalMainSlice(ctx, cfg, &v4Scratch, totalReps, wid, P, mv);
+                const int32_t sc = (mv.e >= 0) ? MegaMoeBalance::V4PackScore(mv.bestScore) : 0x7fffffff;
+                const int32_t pk = (mv.e >= 0) ? ((mv.e << 16) | (mv.src << 8) | mv.dst) : -1;
+                const int32_t off = core_idx * 4;
+                AscendC::WriteGmByPassDCache(candGm + off + 0, sc);
+                AscendC::WriteGmByPassDCache(candGm + off + 1, pk);
+                AscendC::WriteGmByPassDCache(candGm + off + 2, mv.take);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            }
+            AscendC::SyncAll<true>();
+            candSlot ^= 1;
+
+            int32_t bestSc[2] = {0x7fffffff, 0x7fffffff};
+            int32_t bestPk[2] = {-1, -1};
+            int32_t bestTk[2] = {0, 0};
+            for (int32_t g = 0; g < 2; ++g) {
+                if (groupDone[g]) continue;
+                for (int32_t w = 0; w < P; ++w) {
+                    const int32_t off = (g * P + w) * 4;
+                    const int32_t sc = AscendC::ReadGmByPassDCache(candGm + off + 0);
+                    if (sc < bestSc[g]) {
+                        bestSc[g] = sc;
+                        bestPk[g] = AscendC::ReadGmByPassDCache(candGm + off + 1);
+                        bestTk[g] = AscendC::ReadGmByPassDCache(candGm + off + 2);
+                    }
+                }
+            }
+
+            const bool needCol[2] = {!groupDone[0] && bestPk[0] < 0, !groupDone[1] && bestPk[1] < 0};
+            if (needCol[0] || needCol[1]) {
+                __gm__ int32_t* colGm = candBufs[candSlot];
+                if (active && needCol[group]) {
+                    MegaMoeBalance::V4MoveCand mv;
+                    MegaMoeBalance::PolishV4EvalCollapseSlice(ctx, cfg, &v4Scratch, totalReps, wid, P, mv);
+                    const int32_t sc = (mv.e >= 0) ? MegaMoeBalance::V4PackScore(mv.bestScore) : 0x7fffffff;
+                    const int32_t pk = (mv.e >= 0) ? ((mv.e << 16) | (mv.src << 8) | mv.dst) : -1;
+                    const int32_t off = core_idx * 4;
+                    AscendC::WriteGmByPassDCache(colGm + off + 0, sc);
+                    AscendC::WriteGmByPassDCache(colGm + off + 1, pk);
+                    AscendC::WriteGmByPassDCache(colGm + off + 2, mv.take);
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                }
+                AscendC::SyncAll<true>();
+                candSlot ^= 1;
+                for (int32_t g = 0; g < 2; ++g) {
+                    if (!needCol[g]) continue;
+                    for (int32_t w = 0; w < P; ++w) {
+                        const int32_t off = (g * P + w) * 4;
+                        const int32_t sc = AscendC::ReadGmByPassDCache(colGm + off + 0);
+                        if (sc < bestSc[g]) {
+                            bestSc[g] = sc;
+                            bestPk[g] = AscendC::ReadGmByPassDCache(colGm + off + 1);
+                            bestTk[g] = AscendC::ReadGmByPassDCache(colGm + off + 2);
+                        }
+                    }
+                }
+            }
+
+            if (bestPk[0] < 0) groupDone[0] = true;
+            if (bestPk[1] < 0) groupDone[1] = true;
+            if (active && !groupDone[group]) {
+                const int32_t pk = bestPk[group];
+                MegaMoeBalance::V4MoveCand win;
+                win.e = (pk >> 16) & 0xff;
+                win.src = (pk >> 8) & 0xff;
+                win.dst = pk & 0xff;
+                win.take = bestTk[group];
+                MegaMoeBalance::PolishV4ApplyMove(ctx, &v4Scratch, totalReps, v4Scratch.candStart, bestTot, win);
+            }
+        }
+
+        if (active && wid == 0) {
+            const int32_t sc = valid ? MegaMoeBalance::V4PackScore(bestTot) : 0x7fffffff;
+            AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(group), sc);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        }
+        RANK_STAMP(DEST_QUOTA);
+        AscendC::SyncAll<true>();
+        RANK_STAMP(QUOTA_JOIN);
+
+        if (active && wid == 0) {
+            const int32_t sc0 = AscendC::ReadGmByPassDCache(base + ws.transfers + 0);
+            const int32_t sc1 = AscendC::ReadGmByPassDCache(base + ws.transfers + 1);
+            const int32_t winner = (sc1 < sc0) ? 1 : 0;
+            const int32_t bestScore = (winner == 0) ? sc0 : sc1;
+            if (group == winner && bestScore < 0x7fffffff) {
+                for (int32_t e = 0; e < logicalExperts; ++e) {
+                    int32_t prefix = 0;
+                    for (int32_t d = 0; d < R; ++d) {
+                        const int32_t v = v4Scratch.candStart[e * R + d];
+                        prefix += v;
+                        AscendC::WriteGmByPassDCache(base + ws.alloc + d * E + e, v);
+                        AscendC::WriteGmByPassDCache(alloc_cumsum + e * R + d, prefix);
+                    }
+                }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            }
+        }
+        RANK_STAMP(EXPERT_ALLOC);
+        AscendC::SyncAll<true>();
+        RANK_STAMP(ALLOC_JOIN);
+    } else {
     if (core_idx == 0) {
         // The previous work_ub users have completed and synchronized here, so
         // the balance planner can reuse UB from offset 0 with a semantic name.
@@ -1381,6 +1623,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_STAMP(EXPERT_ALLOC);
     AscendC::SyncAll<true>();
     RANK_STAMP(ALLOC_JOIN);
+    }
     MatrixTaskPartition matrix_plan;
     InitMatrixTaskPartition(R, E, core_num, matrix_plan);
     // The selected experts are moved from their original E slots to the B
@@ -1465,7 +1708,15 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     // Destination mapping uses lanes [0,R). Give independent source quotas
     // to the remaining AIVs so they can execute while mapping is still running.
     auto buildSourceQuota = [&](int first, int count) __aicore__ {
-        if (R <= MegaMoeBalance::kMoonEpWorld) {
+        if (locality_quota) {
+            if (R <= MegaMoeBalance::kMoonEpWorld) {
+                asc_vf_call<BuildLocalitySourceQuotaBoundaries<MegaMoeBalance::kMoonEpWorld>>(
+                    dim3(32), tpe_all, base + ws.alloc, alloc_cumsum, E, first, count, rank, R);
+            } else {
+                asc_vf_call<BuildLocalitySourceQuotaBoundaries<MegaMoeBalance::kMaxWorld>>(
+                    dim3(32), tpe_all, base + ws.alloc, alloc_cumsum, E, first, count, rank, R);
+            }
+        } else if (R <= MegaMoeBalance::kMoonEpWorld) {
             asc_vf_call<BuildSourceQuotaBoundaries<MegaMoeBalance::kMoonEpWorld>>(
                 dim3(32), tpe_all, base + ws.alloc, alloc_cumsum, E, first, count, rank, R);
         } else {
@@ -1473,7 +1724,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 dim3(32), tpe_all, base + ws.alloc, alloc_cumsum, E, first, count, rank, R);
         }
     };
-    if (proportional && core_num > R) {
+    const bool useSourceQuota = proportional || locality_quota;
+    if (useSourceQuota && core_num > R) {
         const int quota_workers = matrix_plan.parallel ? matrix_plan.quota_workers : core_num - R;
         if (core_idx >= R && core_idx < R + quota_workers) {
             const int quota_lane = core_idx - R;
@@ -1481,7 +1733,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             const int first = IntMin(E, quota_lane * per_worker);
             const int count = IntMin(per_worker, E - first);
             if (count > 0) {
-                if (R == 8 && count <= 4) {
+                if (R == 8 && count <= 4 && !locality_quota) {
                     auto quota_sources = resource.ubBuf.template GetBufferByByte<int32_t>(0);
                     auto quota_allocation = resource.ubBuf.template GetBufferByByte<int32_t>(256);
                     auto quota_scratch = resource.ubBuf.template GetBufferByByte<int32_t>(512);
@@ -1504,7 +1756,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
         }
     } else {
-        for (int owner = core_idx; proportional && owner < R; owner += core_num) {
+        for (int owner = core_idx; useSourceQuota && owner < R; owner += core_num) {
             buildSourceQuota(owner * epn, epn);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -1927,8 +2179,9 @@ extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint8_t* work, int32_t rank, int32_t world, int32_t n, int32_t home, int32_t capacity,
     uint64_t offset, bool capture, bool proportional,
     bool fixed_owner, int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
-    int32_t active_ns, int32_t uncertainty_ns) {
+    int32_t active_ns, int32_t uncertainty_ns, int32_t planner_mode, bool locality_quota, int32_t hidden,
+    int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared) {
     mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, world, n, home,
         capacity, offset, capture, proportional, fixed_owner, row_ns, owner_replica_ns, worker_replica_ns,
-        active_ns, uncertainty_ns);
+        active_ns, uncertainty_ns, planner_mode, locality_quota, hidden, ffn, topk, fp32_dw, has_shared);
 }

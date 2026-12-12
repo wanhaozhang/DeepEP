@@ -380,6 +380,8 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
     SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
 
     const auto issueLoad = [&](uint64_t pos, uint32_t slot) __aicore__ {
         const uint32_t count = stop - pos < block ? static_cast<uint32_t>(stop - pos) : block;
@@ -422,18 +424,20 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
         WaitFlag<HardEvent::MTE3_V>(ev);
         __VEC_SCOPE__
         {
+            auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+            Reg::RegTensor<float> one, zero, hi, lo;
+            Reg::Duplicate(hi, bound, mask);
+            Reg::Duplicate(lo, -bound, mask);
+            Reg::Duplicate(one, 1.0f, mask);
+            Reg::Duplicate(zero, 0.0f, mask);
             for (uint16_t j = 0; j < vectors; ++j) {
                 const uint32_t off = j * 64U;
-                auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
                 Reg::RegTensor<bfloat16_t> tmp;
-                Reg::RegTensor<float> rawG, rawU, gf, uf, one, zero, hi, lo, sig, silu, t, dh, gradG, gradU;
+                Reg::RegTensor<float> rawG, rawU, gf, uf, sig, silu, t, dh, gradG, gradU;
                 Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, g + off);
                 Reg::Cast<float, bfloat16_t, toFloat>(rawG, tmp, mask);
                 Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, u + off);
                 Reg::Cast<float, bfloat16_t, toFloat>(rawU, tmp, mask);
-                Reg::Duplicate(hi, bound, mask);
-                Reg::Duplicate(lo, -bound, mask);
-                Reg::Duplicate(one, 1.0f, mask);
                 Reg::Min(gf, rawG, hi, mask);
                 Reg::Min(uf, rawU, hi, mask);
                 Reg::Max(uf, uf, lo, mask);
@@ -470,7 +474,6 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
                     Reg::Mul(gradU, gradU, gf, mask);
                 }
                 Reg::MaskReg active;
-                Reg::Duplicate(zero, 0.0f, mask);
                 Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
                 Reg::Select(gradG, gradG, zero, active);
                 Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
@@ -491,17 +494,19 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
         DataCopy(Plane(s.dz)[i], dg, count);
         DataCopy(Plane(s.dz)[size + i], du, count);
         SetFlag<HardEvent::MTE3_V>(ev);
-        // Quantize dg and du directly from UB without re-reading s.dz from GM.
+        // Ping-pong quantize dg (slot 0 / EVENT_ID4) and du (slot 1 / EVENT_ID5) directly from UB.
         const uint16_t qRows = static_cast<uint16_t>(count / 256U);
-        quant.QuantizeTile(dg, reinterpret_cast<GM_ADDR>(s.mxDz.data), reinterpret_cast<GM_ADDR>(s.mxDz.scale),
-                           qRows, 256U, 256U, i, true);
-        quant.QuantizeTile(du, reinterpret_cast<GM_ADDR>(s.mxDz.data), reinterpret_cast<GM_ADDR>(s.mxDz.scale),
-                           qRows, 256U, 256U, size + i, true);
+        quant.QuantizeTileSlot(0U, dg, reinterpret_cast<GM_ADDR>(s.mxDz.data),
+                               reinterpret_cast<GM_ADDR>(s.mxDz.scale), qRows, 256U, 256U, i, true);
+        quant.QuantizeTileSlot(1U, du, reinterpret_cast<GM_ADDR>(s.mxDz.data),
+                               reinterpret_cast<GM_ADDR>(s.mxDz.scale), qRows, 256U, 256U, size + i, true);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     SyncFunc<HardEvent::MTE3_S>();
 }
 
@@ -538,17 +543,18 @@ struct ActivationCursor {
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
             __VEC_SCOPE__
             {
+                auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+                Reg::RegTensor<float> hi, lo;
+                Reg::Duplicate(hi, bound, mask);
+                Reg::Duplicate(lo, -bound, mask);
                 for (uint16_t j = 0; j < vectors; ++j) {
                     const uint32_t off = j * 64U;
-                    auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
                     Reg::RegTensor<bfloat16_t> tmp;
-                    Reg::RegTensor<float> rawG, rawU, gf, uf, hi, lo, silu, t;
+                    Reg::RegTensor<float> rawG, rawU, gf, uf, silu, t;
                     Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, g + off);
                     Reg::Cast<float, bfloat16_t, toFloat>(rawG, tmp, mask);
                     Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(tmp, u + off);
                     Reg::Cast<float, bfloat16_t, toFloat>(rawU, tmp, mask);
-                    Reg::Duplicate(hi, bound, mask);
-                    Reg::Duplicate(lo, -bound, mask);
                     Reg::Min(gf, rawG, hi, mask);
                     Reg::Min(uf, rawU, hi, mask);
                     Reg::Max(uf, uf, lo, mask);

@@ -83,6 +83,12 @@ private:
     TrainParams a;
     MegaMoeBalance::GradientTiles gradientTiles_;
     MegaMoeBalance::MxReplica replica_;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    uint32_t bwdReplicaWeightWorkers_ = 0U;
+    bool bwdW1Pending_ = false;
+    uint64_t bwdW1PeersLo_ = 0ULL;
+    uint64_t bwdW1PeersHi_ = 0ULL;
+#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
     bool firstReplicaRelease_[2]{};
 #endif
@@ -100,17 +106,8 @@ private:
         return Addr((matrix ? a.dw2 : a.dw1) + expert * bytes);
     }
 
-    __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
+    __aicore__ inline void RecordReplicaRelease(uint32_t e, uint32_t matrix, uint32_t row, uint32_t col)
     {
-        // The dZ readiness checks, GEMM and owner publication share one weight-tile order.
-        cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad,
-                                gradientTiles_.packedPartials && e >= a.experts / 2);
-        if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
-        const auto coord = WeightBlockCoord(params.problemShape, job);
-        const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;
-        auto* flags = gradientTiles_.Flags(a.rank, e, matrix);
-        // A W8A8 FIX tile releases two 128x256 owner reduction tiles.
-        MegaMoeBalance::PublishGradientTile(flags, a.balanceEpoch, row, col, columns);
 #ifdef DEEPEP_MEGAMOE_TIMER
         // Sample the first visible 128-row replica tile per Cube and projection.
         if (timer_ && e >= a.experts / 2 && !firstReplicaRelease_[matrix]) {
@@ -123,8 +120,26 @@ private:
             }
             timer_->RestoreMetadataContext(before);
         }
+#else
+        (void)e;
+        (void)matrix;
+        (void)row;
+        (void)col;
 #endif
-        MegaMoeBalance::PublishGradientTile(flags, a.balanceEpoch, row + 128, col, columns);
+    }
+
+    __aicore__ inline void RunGradientJob(const Gemm::Params& params, uint32_t job, uint32_t e, uint32_t matrix)
+    {
+        // The dZ readiness checks, GEMM and owner publication share one weight-tile order.
+        cubeGemm->RunWeightTile(params, job, a.transposeWeightGrad, a.fp32WeightGrad,
+                                gradientTiles_.packedPartials && e >= a.experts / 2);
+        if (!a.balanceMap || (e < a.experts / 2 && !gradientTiles_.SharedHome(e))) return;
+        const auto coord = WeightBlockCoord(params.problemShape, job);
+        const uint32_t row = coord.m() * 256, col = coord.n() * 256, columns = matrix ? a.ffn : a.hidden;
+        auto* flags = gradientTiles_.Flags(a.rank, e, matrix);
+        // Publish both 128x256 owner reduction tiles from one 256x256 FIX tile under a single FIX_S + DSB.
+        MegaMoeBalance::PublishGradientTilePair(flags, a.balanceEpoch, row, col, columns);
+        RecordReplicaRelease(e, matrix, row, col);
     }
 
     MegaMoeTrainTimerDevice* timer_;
@@ -335,6 +350,13 @@ private:
     __aicore__ inline void ComputeSharedDhp();
     __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
     __aicore__ inline void PrepareSharedGradientInputs();
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    __aicore__ inline uint32_t BackwardReplicaWeightWorkers() const;
+    __aicore__ inline void SubmitBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
+                                                    uint64_t& peerMaskLo, uint64_t& peerMaskHi);
+    __aicore__ inline void RetireBackwardReplicaGet(uint32_t matrix, uint32_t weightWorkers,
+                                                    uint64_t& peerMaskLo, uint64_t& peerMaskHi);
+#endif
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);

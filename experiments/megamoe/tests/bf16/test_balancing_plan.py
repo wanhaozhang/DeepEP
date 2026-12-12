@@ -325,5 +325,69 @@ class GreedyBalancingPolicy(_PlanAssertions, unittest.TestCase):
                 np.testing.assert_array_equal(executed.reshape(plan.execution_counts.shape), plan.execution_counts)
 
 
+class V4MinimaxBalancingPolicy(_PlanAssertions, unittest.TestCase):
+    def test_locality_source_quota_maximizes_local_retention(self):
+        rng = np.random.default_rng(20261210)
+        for rows in (0, 1, 17, 4096):
+            source = rng.multinomial(rows, [0.1, 0.2, 0.15, 0.05, 0.25, 0.1, 0.1, 0.05], size=6).T
+            dest = rng.multinomial(rows, [0.15, 0.15, 0.1, 0.1, 0.2, 0.1, 0.1, 0.1], size=6)
+            quota = planner._locality_source_quota(source, dest)
+            np.testing.assert_array_equal(quota.sum(axis=2), source)
+            np.testing.assert_array_equal(quota.sum(axis=0), dest)
+            self.assertTrue((quota >= 0).all())
+            for e in range(source.shape[1]):
+                for r in range(source.shape[0]):
+                    self.assertEqual(int(quota[r, e, r]), min(int(source[r, e]), int(dest[e, r])))
+
+    def test_v4_minimax_auto_bypass_and_skewed_balance(self):
+        # Small seq + mild skew (all experts fit within 2 M-tiles): v4 minimax auto-bypasses (0 replicas).
+        ep, home = 8, 8
+        experts = ep * home
+        base = np.full((ep, experts), 56, dtype=np.int32)
+        base[:, :home] = 64  # 1.14x on rank 0 (512 rows/expert = 2 M-tiles)
+        base[:, -home:] = 48
+        plan_small = planner.plan_v4_minimax(
+            base, home_experts=home, replica_slots=home, max_recv_tokens=8192,
+            hidden=7168, ffn=2560, topk=8, dw_dtype="fp32", quota_mode="locality",
+        )
+        self.assert_conserved(plan_small)
+        self.assertTrue(plan_small.is_identity)
+
+        # Large seq + heavy 2.17x skew: v4 minimax must balance and satisfy hard capacity.
+        heavy = np.full((ep, experts), 512, dtype=np.int32)
+        heavy[:, :home] = 1110
+        heavy[:, home:2 * home] = 800
+        heavy[:, -2 * home:] = 150
+        cap = int(heavy.sum() // ep * 1.15)
+        plan_heavy = planner.plan_v4_minimax(
+            heavy, home_experts=home, replica_slots=home, max_recv_tokens=cap,
+            hidden=7168, ffn=2560, topk=8, dw_dtype="fp32", quota_mode="locality",
+        )
+        self.assert_conserved(plan_heavy)
+        self.assertFalse(plan_heavy.is_identity)
+        self.assertLessEqual(int(plan_heavy.receive_counts.max()), cap)
+
+    def test_remap_physical_ids_fast_matches_oracle(self):
+        rng = np.random.default_rng(91827)
+        ep, home = 4, 4
+        experts = ep * home
+        routes = []
+        for _ in range(ep):
+            p = rng.random(experts) ** 3
+            p /= p.sum()
+            routes.append(np.array([rng.choice(experts, 4, replace=False, p=p) for _ in range(64)], dtype=np.int32))
+        source = np.stack([np.bincount(ids.ravel(), minlength=experts) for ids in routes])
+        for mode in ("interval", "proportional", "locality"):
+            plan = planner.plan_v4_minimax(
+                source, home_experts=home, replica_slots=home, max_recv_tokens=int(source.sum()),
+                hidden=7168, ffn=2560, topk=4, quota_mode=mode, tile_rows=16, min_new_replica_rows=32,
+            )
+            self.assert_conserved(plan)
+            for rank, ids in enumerate(routes):
+                expected = planner.remap_physical_ids(plan, rank, ids)
+                actual = planner.remap_physical_ids_fast(plan, rank, ids)
+                np.testing.assert_array_equal(actual, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

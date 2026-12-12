@@ -613,8 +613,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     // This prefix belongs to this projection and slot in the current launch only.
     uint32_t visibleStripes = replicaSlot ? 0U : UINT32_MAX;
     const bool eagerPublish = gmmAddrInfo.eagerPublish && !replicaSlot;
-    uint32_t pendingGroups[4];
-    uint32_t pendingCount = 0U;
+    uint32_t pendingGroups[2][4];
+    uint32_t pendingCount[2] = {0U, 0U};
+    uint32_t batchSlot = 0U;
     bool hasPendingFix = false;
     uint32_t pendingFixGroup = 0U;
     uint32_t fixSlot = 0U;
@@ -624,6 +625,16 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
             AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingFixGroup * INT_CACHELINE, int32_t(1));
             hasPendingFix = false;
+        }
+    };
+    auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
+        if constexpr (NotifyCombineTileReady && !IsShared) {
+            if (pendingCount[slot] == 0U) return;
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
+            for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
+                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[slot][pi] * INT_CACHELINE, int32_t(1));
+            }
+            pendingCount[slot] = 0U;
         }
     };
     GroupSyncSlotLayout groupSyncSlotLayout{};
@@ -641,8 +652,11 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         const uint32_t stripes = (nLoc + Get<N_VALUE>(actualShape) + 255) / 256;
-        if (visibleStripes < stripes)
+        if (visibleStripes < stripes) {
+            if (eagerPublish) retirePendingFix();
+            else retireBatchSlot(batchSlot ^ 1U);
             visibleStripes = gmmAddrInfo.replica.Wait(1, gmmAddrInfo.replicaSlot, stripes);
+        }
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
@@ -673,6 +687,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
             if (waveIdx != lastWaveWaited) {
                 if (eagerPublish) retirePendingFix();
+                else retireBatchSlot(batchSlot ^ 1U);
                 WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
                 lastWaveWaited = waveIdx;
             }
@@ -738,10 +753,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 pendingFixGroup = group;
                 hasPendingFix = true;
             } else {
-                // Steady waves: batch up to 4 tiles to avoid per-tile FIX_S overhead on AIC_GMM2.
-                pendingGroups[pendingCount++] = group;
+                // Steady waves: ping-pong FIX_S batching across two 4-tile slots to hide FIX_S stall.
+                pendingGroups[batchSlot][pendingCount[batchSlot]++] = group;
                 if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
-                    if (!replicaSlot && pendingCount < 4U && loopIdx + config.blockNum < tileNum) {
+                    if (!replicaSlot && pendingCount[batchSlot] < 4U && loopIdx + config.blockNum < tileNum) {
                         const auto next = workSet.scheduler.GetBlockCoord(loopIdx + config.blockNum);
                         const uint32_t nextGroup = Get<M_VALUE>(next) / L1_TILE_M_256;
                         const uint32_t nextRows =
@@ -755,12 +770,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                         }
                     }
                 }
-                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-                for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-                    AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
-                }
-                pendingCount = 0U;
+                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
+                batchSlot ^= 1U;
+                retireBatchSlot(batchSlot);
             }
         } else if constexpr (IsLayered && !IsShared) {
             NotifyCombineConsumersOfTileCompletion(mLoc, groupSyncSlotLayout, gmmAddrInfo.gmm2CombineSyncCounter);
@@ -771,11 +783,13 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     if constexpr (NotifyCombineTileReady && !IsShared) {
         if (eagerPublish) {
             retirePendingFix();
-        } else if (pendingCount > 0U) {
-            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-                AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
+        } else {
+            if (pendingCount[batchSlot] > 0U) {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
+                retireBatchSlot(batchSlot ^ 1U);
+                retireBatchSlot(batchSlot);
+            } else {
+                retireBatchSlot(batchSlot ^ 1U);
             }
         }
     }

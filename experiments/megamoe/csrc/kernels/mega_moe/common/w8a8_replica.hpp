@@ -93,15 +93,41 @@ struct MxReplica {
     {
         // Keep every worker active on the short scale planes. The caller owns
         // at least scratchBytes of UB until both DMA pipes retire this stripe.
+        // 2-slot UB ping-pong overlaps MTE2 remote read with MTE3 local HBM write.
         const uint32_t perWorker = ((bytes + workers * 32 - 1) / (workers * 32)) * 32;
-        const uint32_t chunk = perWorker < scratchBytes ? perWorker : scratchBytes;
-        LocalTensor<uint8_t> tmp(TPosition::VECCALC, ub, chunk);
         GlobalTensor<uint8_t> input, output;
         input.SetGlobalBuffer(src);
         output.SetGlobalBuffer(dst);
         input.SetL2CacheHint(localSource ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+                                         : AscendC::CacheMode::CACHE_MODE_DISABLE);
         output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const uint32_t halfScratch = (scratchBytes / 2U) & ~31U;
+        if (halfScratch >= 1024U && perWorker > halfScratch) {
+            const uint32_t chunk = halfScratch;
+            LocalTensor<uint8_t> slots[2] = {
+                LocalTensor<uint8_t>(TPosition::VECCALC, ub, chunk),
+                LocalTensor<uint8_t>(TPosition::VECCALC, ub + chunk, chunk),
+            };
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            uint32_t slot = 0U;
+            for (uint32_t i = worker * chunk; i < bytes; i += workers * chunk, slot ^= 1U) {
+                const uint32_t count = bytes - i < chunk ? bytes - i : chunk;
+                const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+                DataCopyExtParams cp{1, count, 0, 0, 0};
+                WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                DataCopyPad(slots[slot], input[i], cp, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_MTE3>(ev);
+                WaitFlag<HardEvent::MTE2_MTE3>(ev);
+                DataCopyPad(output[i], slots[slot], cp);
+                SetFlag<HardEvent::MTE3_MTE2>(ev);
+            }
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            return;
+        }
+        const uint32_t chunk = perWorker < scratchBytes ? perWorker : scratchBytes;
+        LocalTensor<uint8_t> tmp(TPosition::VECCALC, ub, chunk);
         for (uint32_t i = worker * chunk; i < bytes; i += workers * chunk) {
             const uint32_t count = bytes - i < chunk ? bytes - i : chunk;
             DataCopyExtParams cp{1, count, 0, 0, 0};

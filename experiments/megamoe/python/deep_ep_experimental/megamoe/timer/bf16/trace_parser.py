@@ -227,7 +227,8 @@ def chrome_events(events, origin, *, include_wait=True):
             if task:
                 if "expert_id" in task:
                     label += f" e{task['expert_id']}"
-                label += f" m{task['row_start']} n{task['n_start']}"
+                if "row_start" in task and "n_start" in task:
+                    label += f" m{task['row_start']} n{task['n_start']}"
             if name == "AIC_BW_DW2" and event.get("wave_id", -1) >= 0:
                 label = label.replace(name, name + "_EARLY", 1)
             if event.get("wave_id", -1) >= 0:

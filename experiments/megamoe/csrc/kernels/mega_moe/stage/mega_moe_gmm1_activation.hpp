@@ -201,8 +201,9 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     // This prefix belongs to this projection and slot in the current launch only.
     uint32_t visibleStripes = replicaSlot ? 0U : UINT32_MAX;
     const bool eagerPublish = gmmAddrInfo.eagerPublish && !replicaSlot;
-    uint32_t pendingLoops[4];
-    uint32_t pendingCount = 0U;
+    uint32_t pendingLoops[2][4];
+    uint32_t pendingCount[2] = {0U, 0U};
+    uint32_t batchSlot = 0U;
     bool hasPendingFix = false;
     uint32_t pendingLoop = 0U;
     uint32_t fixSlot = 0U;
@@ -212,14 +213,13 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
         hasPendingFix = false;
     };
-    auto flushBatched = [&]() __aicore__ {
-        if (pendingCount == 0U) return;
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-        for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
-            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[pi]);
+    auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
+        if (pendingCount[slot] == 0U) return;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
+        for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
+            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[slot][pi]);
         }
-        pendingCount = 0U;
+        pendingCount[slot] = 0U;
     };
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
         auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
@@ -227,8 +227,11 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         const uint32_t stripes = (nLoc + Get<N_VALUE>(actualShape) + 255) / 256;
-        if (visibleStripes < stripes)
+        if (visibleStripes < stripes) {
+            if (eagerPublish) retirePendingFix();
+            else retireBatchSlot(batchSlot ^ 1U);
             visibleStripes = gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot, stripes);
+        }
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
@@ -244,17 +247,20 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             mLoc / config.tileM);
 #endif
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-        auto b = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
-            Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-        auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc),
-            Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
-        typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
-                                            Get<K_VALUE>(actualShape), 0};
-        blockMmad.PrefetchWeight(b, sb, shape);
+        if (loopIdx == startLoopIdx) {
+            auto b = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
+                Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc),
+                Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+            typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                                                Get<K_VALUE>(actualShape), 0};
+            blockMmad.PrefetchWeight(b, sb, shape);
+        }
 #endif
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
             if (eagerPublish) retirePendingFix();
+            else retireBatchSlot(batchSlot ^ 1U);
             WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
             lastWaveWaited = waveIdx;
         }
@@ -312,17 +318,22 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             pendingLoop = loopIdx;
             hasPendingFix = true;
         } else {
-            pendingLoops[pendingCount++] = loopIdx;
-            if (pendingCount < 2U && nextInputReady) {
-                continue;
+            pendingLoops[batchSlot][pendingCount[batchSlot]++] = loopIdx;
+            if (pendingCount[batchSlot] >= 2U || !nextInputReady) {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
+                batchSlot ^= 1U;
+                retireBatchSlot(batchSlot);
             }
-            flushBatched();
         }
     }
     if (eagerPublish) {
         retirePendingFix();
     } else {
-        flushBatched();
+        retireBatchSlot(batchSlot ^ 1U);
+        if (pendingCount[batchSlot] > 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
+            retireBatchSlot(batchSlot);
+        }
     }
 }
 

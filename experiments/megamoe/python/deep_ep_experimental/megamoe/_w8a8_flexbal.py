@@ -683,13 +683,17 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 or buffer.dispatch_rebuilder or buffer.dispatch_rebuilder_factory or buffer.save_dispatched_x):
             raise ValueError("Fused shared and redispatch requires native shared forward/backward and source replay")
         if buffer.flexbal:
-            from ._rank_plan import DeviceRankPlan
+            from ._rank_plan import DeviceRankPlan, HostRankPlan
             if buffer.dispatch_rebuilder is not None and buffer.dispatch_rebuilder_factory is None:
                 raise ValueError("Use dispatch_rebuilder_factory(physical_ids, local_slots) with FlexBal")
             if ids.numel() > buffer.max_recv_tokens:
                 raise ValueError("Average execution count exceeds max_recv_tokens")
             timer_capture = getattr(buffer, "_timer_capture", None)
-            physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
+            planner_mode = getattr(buffer, "flexbal_planner", "device")
+            use_device_planner = planner_mode in ("device", "device_v4")
+            use_locality = bool(getattr(buffer, "flexbal_locality_quota", False))
+            if use_device_planner:
+                physical, mapping, workspace = buffer._balance.rank_outputs(ids, timer_capture is not None)
             # Registered weights must be visible before the Planner rendezvous.
             symmetric = (prepared is not None and buffer._symmetric_weight_range is not None
                          and buffer._symmetric_weight_addresses(tuple(t for w in prepared for t in w.forward_pair)))
@@ -697,7 +701,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 for weight in prepared:
                     if caller != weight.stream:
                         caller.wait_event(weight.ready)
-            defer_plan = (symmetric and buffer.fuse_shared_and_redispatch
+            defer_plan = (use_device_planner and symmetric and buffer.fuse_shared_and_redispatch
                           and buffer.gmm1_save_type == "mxfp8" and not buffer.flexbal_owner_push
                           and not buffer.dispatch_bf16)
             if prepared_shared is not None and caller != prepared_shared.stream:
@@ -717,9 +721,73 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     _, _, shared_planes, _, weights_ready = cached
             enqueue_weights = prepared is None or (prepare_shared and shared_planes is None)
             before_plan = caller.record_event() if enqueue_weights else None
-            if not defer_plan:
-                buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
-                                          buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+            if use_device_planner:
+                v4_opts = (
+                    1 if planner_mode == "device_v4" else 0,
+                    use_locality,
+                    weight_grad_dtype == torch.float32,
+                    bool(shared),
+                )
+                if defer_plan:
+                    if (planner_mode == "device_v4" or use_locality or getattr(buffer, "_v4_last_opts", None) is not None):
+                        if v4_opts != getattr(buffer, "_v4_last_opts", None):
+                            buffer._balance.set_v4_options(*v4_opts)
+                            buffer._v4_last_opts = v4_opts
+                elif planner_mode == "device_v4" or use_locality:
+                    buffer._balance.rank_plan(
+                        ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                        buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner,
+                        planner_mode=v4_opts[0], locality_quota=v4_opts[1],
+                        fp32_dw=v4_opts[2], has_shared=v4_opts[3],
+                    )
+                else:
+                    buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
+                                              buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner)
+            else:
+                import numpy as np
+                import torch.distributed as dist
+                from .balancing_plan import (
+                    identity_plan, plan_expert_balance, plan_v4_minimax, remap_physical_ids_fast,
+                )
+                world = buffer.group.size()
+                ids_np = ids.detach().cpu().numpy()
+                local_cnt = np.bincount(ids_np.ravel(), minlength=world * e).astype(np.int32)
+                local_t = torch.from_numpy(local_cnt).to(ids.device)
+                all_t = torch.empty((world, world * e), dtype=torch.int32, device=ids.device)
+                dist.all_gather_into_tensor(all_t, local_t, group=buffer.group)
+                source_np = all_t.cpu().numpy()
+                dw_str = "fp32" if weight_grad_dtype == torch.float32 else "bf16"
+                quota_mode = (
+                    "locality" if use_locality
+                    else ("proportional" if buffer.flexbal_proportional else "interval")
+                )
+                cache_key = (
+                    source_np.tobytes(), planner_mode, quota_mode, dw_str,
+                    buffer.flexbal_fixed_owner, bool(shared),
+                )
+                plan = buffer._host_plan_cache.get(cache_key)
+                if plan is None:
+                    if buffer.flexbal_fixed_owner:
+                        plan = identity_plan(source_np, home_experts=e, replica_slots=e,
+                                             max_recv_tokens=buffer.max_recv_tokens)
+                    elif planner_mode == "greedy":
+                        plan = plan_expert_balance(source_np, home_experts=e, replica_slots=e,
+                                                   max_recv_tokens=buffer.max_recv_tokens)
+                    else:
+                        plan = plan_v4_minimax(
+                            source_np, home_experts=e, replica_slots=e,
+                            max_recv_tokens=buffer.max_recv_tokens,
+                            hidden=buffer.hidden, ffn=buffer.intermediate_hidden,
+                            topk=ids.shape[1], dtype="w8a8", dw_dtype=dw_str,
+                            has_shared=bool(shared), udma_replica_pull=True,
+                            quota_mode=quota_mode,
+                        )
+                    if len(buffer._host_plan_cache) >= 32:
+                        buffer._host_plan_cache.clear()
+                    buffer._host_plan_cache[cache_key] = plan
+                phys_np = remap_physical_ids_fast(plan, runtime.rank, ids_np)
+                physical = torch.from_numpy(np.ascontiguousarray(phys_np, dtype=np.int32)).to(ids.device)
+                workspace = None
             if enqueue_weights:
                 stream = buffer._weight_stream
                 stream.wait_event(before_plan)
@@ -738,8 +806,12 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                             shared_planes = _shared_weight_planes(buffer, sw1, sw2, cacheable=cache_shared)
                     weights_ready = stream.record_event()
             forward_weights = (*home_planes, weights_ready) if home_planes is not None else None
-            placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
-                                       buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
+            if use_device_planner:
+                placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
+                                           buffer.flexbal_proportional, buffer.flexbal_fixed_owner,
+                                           locality=use_locality)
+            else:
+                placement = HostRankPlan(plan, physical, ids.device, fixed_owner=buffer.flexbal_fixed_owner)
             placement.forward_weights = forward_weights
             placement.shared_blocks = shared_blocks
             placement.prepared_shared = prepared_shared
@@ -748,7 +820,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                                          buffer.flexbal_proportional, buffer.flexbal_fixed_owner)
             if shared_planes is not None:
                 placement.shared_weight_planes = (shared_planes, weights_ready)
-            if timer_capture is not None:
+            if timer_capture is not None and workspace is not None:
                 timer_capture.rank_workspace = workspace
             if placement.uses_physical:
                 ids, experts = physical, 2 * e

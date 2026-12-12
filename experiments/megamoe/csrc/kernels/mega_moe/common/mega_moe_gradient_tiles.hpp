@@ -24,6 +24,31 @@ __aicore__ inline void PublishGradientTile(__gm__ uint64_t* flags, uint64_t epoc
     DataSyncBarrier<MemDsbT::ALL>();
 }
 
+// Publish two vertically adjacent 128x256 owner reduction tiles from one 256x256 W8A8 FIX tile
+// under a single FIX_S + DSB pair (cutting synchronization overhead in half).
+__aicore__ inline void PublishGradientTilePair(__gm__ uint64_t* flags, uint64_t epoch,
+                                               uint32_t row, uint32_t col, uint32_t columns)
+{
+    if (flags == nullptr) return;
+    SetFlag<HardEvent::FIX_S>(EVENT_ID0);
+    WaitFlag<HardEvent::FIX_S>(EVENT_ID0);
+    DataSyncBarrier<MemDsbT::ALL>();
+    WriteGmByPassDCache(flags + GradientTileIndex(row, col, columns) * kEpochLineWords, epoch);
+    WriteGmByPassDCache(flags + GradientTileIndex(row + 128U, col, columns) * kEpochLineWords, epoch);
+    DataSyncBarrier<MemDsbT::ALL>();
+}
+
+// Caller has already waited on FIX_S (e.g., via 1-tile ping-pong EVENT_ID6/7).
+__aicore__ inline void WriteGradientTilePairFlags(__gm__ uint64_t* flags, uint64_t epoch,
+                                                  uint32_t row, uint32_t col, uint32_t columns)
+{
+    if (flags == nullptr) return;
+    DataSyncBarrier<MemDsbT::ALL>();
+    WriteGmByPassDCache(flags + GradientTileIndex(row, col, columns) * kEpochLineWords, epoch);
+    WriteGmByPassDCache(flags + GradientTileIndex(row + 128U, col, columns) * kEpochLineWords, epoch);
+    DataSyncBarrier<MemDsbT::ALL>();
+}
+
 struct GradientTiles {
     GM_ADDR regions[kMaxWorld]{};
     __gm__ int32_t* map = nullptr;
@@ -124,31 +149,33 @@ struct GradientTiles {
         WaitFlag<event>(EVENT_ID0);
     }
 
-    template <uint32_t Rows, typename Element>
+    template <uint32_t Rows, typename Element, bool CacheLocal = false>
     __aicore__ inline void CopyToUb(LocalTensor<Element> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         constexpr uint32_t bytes = sizeof(Element);
         GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(plane) + start);
-        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gm.SetL2CacheHint(CacheLocal ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{Rows, kGradTileN * bytes, (stride - kGradTileN) * bytes, 0, 0};
         DataCopyPadExtParams<Element> pad{false, 0, 0, 0};
         DataCopyPad(ub, gm, cp, pad);
     }
-    template <uint32_t Rows, typename Element>
+    template <uint32_t Rows, typename Element, bool CacheLocal = false>
     __aicore__ inline void Load(LocalTensor<Element> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         Fence<HardEvent::V_MTE2>();
-        CopyToUb<Rows>(ub, plane, start, stride);
+        CopyToUb<Rows, Element, CacheLocal>(ub, plane, start, stride);
         Fence<HardEvent::MTE2_V>();
     }
-    template <uint32_t Rows, typename Element>
+    template <uint32_t Rows, typename Element, bool CacheLocal = false>
     __aicore__ inline void Store(LocalTensor<Element> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
         constexpr uint32_t bytes = sizeof(Element);
         GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(plane) + start);
-        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gm.SetL2CacheHint(CacheLocal ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{Rows, kGradTileN * bytes, 0, (stride - kGradTileN) * bytes, 0};
         Fence<HardEvent::V_MTE3>();
         DataCopyPad(gm, ub, cp);
@@ -218,7 +245,7 @@ struct GradientTiles {
         for (uint32_t j = 0; j < kGradTileM; j += Rows) {
             const uint64_t start = uint64_t(row + j) * cols + col;
             if (local) {
-                Load<Rows>(value, output, start, cols);
+                Load<Rows, bfloat16_t, true>(value, output, start, cols);
                 for (uint32_t i = 0; i < n; i += vectorElements)
                     Cast(sum[i], value[i], RoundMode::CAST_NONE, vectorElements);
             } else {
@@ -250,41 +277,143 @@ struct GradientTiles {
             }
             for (uint32_t i = 0; i < n; i += vectorElements)
                 Cast(value[i], sum[i], RoundMode::CAST_RINT, vectorElements);
-            Store<Rows>(value, output, start, cols);
+            Store<Rows, bfloat16_t, true>(value, output, start, cols);
         }
         // The output belongs to this worker until the final write retires.
         Fence<HardEvent::MTE3_S>();
     }
 
-    __aicore__ inline void SumFp32Tile(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
-                                       GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
+    template <uint32_t Rows, bool Prefetch>
+    __aicore__ inline void SumFp32TileStrips(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
+                                             GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
     {
-        LocalTensor<float> sum(TPosition::VECCALC, 0, vectorElements);
-        LocalTensor<float> value(TPosition::VECCALC, vectorElements * sizeof(float), vectorElements);
-        for (uint32_t j = 0; j < kGradTileM; j += vectorRows) {
-            const uint64_t start = uint64_t(row + j) * cols + col;
-            if (local) Load<vectorRows>(sum, output, start, cols);
-            else Duplicate(sum, 0.0f, vectorElements);
-            PipeBarrier<PIPE_V>();
-            for (uint32_t i = table.offsets[e]; i < table.offsets[e + 1]; ++i) {
-                const uint32_t id = table.ids.Get(i);
-                GM_ADDR partial = Partial(id / slots, id % slots, matrix);
-                if (packedPartials) {
-                    const uint64_t block = uint64_t(row / 256) * (cols / 256) + col / 256;
-                    const uint64_t packedStart = block * 256 * 256 + (row % 256 + j) * 256;
-                    GlobalTensor<float> source;
-                    source.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial) + packedStart);
-                    source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                    Fence<HardEvent::V_MTE2>();
-                    DataCopy(value, source, vectorElements);
-                    Fence<HardEvent::MTE2_V>();
-                } else {
-                    Load<vectorRows>(value, partial, start, cols);
-                }
-                Add(sum, sum, value, vectorElements);
-                PipeBarrier<PIPE_V>();
+        constexpr uint32_t n = Rows * kGradTileN;
+        // 64-row prefetch uses 3 * 64 KiB = 192 KiB UB (matching BF16 SumTileStrips<64, true>).
+        LocalTensor<float> sum(TPosition::VECCALC, 0, n);
+        LocalTensor<float> value(TPosition::VECCALC, n * sizeof(float), n);
+        LocalTensor<float> nextValue(TPosition::VECCALC, 2 * n * sizeof(float), n);
+        const uint32_t first = table.offsets[e], end = table.offsets[e + 1];
+        const auto copyRemote = [&](LocalTensor<float> dst, uint32_t idx, uint32_t j, uint64_t start) __aicore__ {
+            const uint32_t id = table.ids.Get(idx);
+            GM_ADDR partial = Partial(id / slots, id % slots, matrix);
+            if (packedPartials) {
+                const uint64_t block = uint64_t(row / 256) * (cols / 256) + col / 256;
+                const uint64_t packedStart = block * 256 * 256 + (row % 256 + j) * 256;
+                GlobalTensor<float> source;
+                source.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial) + packedStart);
+                source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                DataCopy(dst, source, n);
+            } else {
+                CopyToUb<Rows>(dst, partial, start, cols);
             }
-            Store<vectorRows>(sum, output, start, cols);
+        };
+        const auto accumulate = [&](LocalTensor<float> input) __aicore__ {
+            for (uint32_t k = 0; k < n; k += vectorElements)
+                Add(sum[k], sum[k], input[k], vectorElements);
+            PipeBarrier<PIPE_V>();
+        };
+        // CP-SAT V2-B1 2D-UB optimal 192 KiB cross-strip pipelining for 1-contributor FP32 tiles:
+        // L2-cached local output + back-to-back Load(sum0)+Load(rem0) + overlapped Store(sum0) || Load(sum1)+Load(rem1).
+        if constexpr (Prefetch && Rows == 64U && kGradTileM == 128U) {
+            if (end - first == 1U) {
+                const uint64_t start0 = uint64_t(row) * cols + col;
+                const uint64_t start1 = uint64_t(row + 64U) * cols + col;
+                auto& sum0 = sum;
+                auto& rem = value;
+                auto& sum1 = nextValue;
+                GlobalTensor<float> out0, out1;
+                out0.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output) + start0);
+                out1.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output) + start1);
+                out0.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+                out1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+                constexpr uint32_t bytes = sizeof(float);
+                DataCopyExtParams stCp{Rows, kGradTileN * bytes, 0, (cols - kGradTileN) * bytes, 0};
+
+                Fence<HardEvent::V_MTE2>();
+                if (local) {
+                    CopyToUb<Rows, float, true>(sum0, output, start0, cols);
+                }
+                copyRemote(rem, first, 0U, start0);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                if (!local) {
+                    for (uint32_t k = 0; k < n; k += vectorElements) Duplicate(sum0[k], 0.0f, vectorElements);
+                    PipeBarrier<PIPE_V>();
+                }
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                accumulate(rem);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopyPad(out0, sum0, stCp);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                if (local) {
+                    CopyToUb<Rows, float, true>(sum1, output, start1, cols);
+                }
+                copyRemote(rem, first, 64U, start1);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+                if (!local) {
+                    for (uint32_t k = 0; k < n; k += vectorElements) Duplicate(sum1[k], 0.0f, vectorElements);
+                    PipeBarrier<PIPE_V>();
+                }
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+                for (uint32_t k = 0; k < n; k += vectorElements)
+                    Add(sum1[k], sum1[k], rem[k], vectorElements);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                DataCopyPad(out1, sum1, stCp);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+                Fence<HardEvent::MTE3_V>();
+                Fence<HardEvent::MTE3_S>();
+                return;
+            }
+        }
+        for (uint32_t j = 0; j < kGradTileM; j += Rows) {
+            const uint64_t start = uint64_t(row + j) * cols + col;
+            if (local) {
+                Load<Rows, float, true>(sum, output, start, cols);
+            } else {
+                for (uint32_t k = 0; k < n; k += vectorElements)
+                    Duplicate(sum[k], 0.0f, vectorElements);
+            }
+            PipeBarrier<PIPE_V>();
+            if constexpr (Prefetch) {
+                if (end - first > 1) {
+                    Fence<HardEvent::V_MTE2>();
+                    copyRemote(value, first, j, start);
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    for (uint32_t i = first; i < end; ++i) {
+                        const bool alternate = ((i - first) & 1U) != 0U;
+                        WaitFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID1 : EVENT_ID0);
+                        if (i + 1 < end) {
+                            if (i != first) Fence<HardEvent::V_MTE2>();
+                            copyRemote(alternate ? value : nextValue, i + 1, j, start);
+                            SetFlag<HardEvent::MTE2_V>(alternate ? EVENT_ID0 : EVENT_ID1);
+                        }
+                        // Overlap remote HCCS MTE2 read with vector Add while preserving exact summation order.
+                        accumulate(alternate ? nextValue : value);
+                    }
+                } else if (end - first == 1) {
+                    Fence<HardEvent::V_MTE2>();
+                    copyRemote(value, first, j, start);
+                    Fence<HardEvent::MTE2_V>();
+                    accumulate(value);
+                }
+            } else {
+                for (uint32_t i = first; i < end; ++i) {
+                    Fence<HardEvent::V_MTE2>();
+                    copyRemote(value, i, j, start);
+                    Fence<HardEvent::MTE2_V>();
+                    accumulate(value);
+                }
+            }
+            Store<Rows, float, true>(sum, output, start, cols);
         }
         Fence<HardEvent::MTE3_S>();
     }
@@ -294,7 +423,11 @@ struct GradientTiles {
     {
         // The Ascend 950 prefetch path uses 192 KiB of UB with 64-row transfers.
         if (fp32) {
-            SumFp32Tile(table, e, local, matrix, output, row, col, cols);
+            if (prefetchRemote) {
+                SumFp32TileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
+            } else {
+                SumFp32TileStrips<vectorRows, false>(table, e, local, matrix, output, row, col, cols);
+            }
         } else if (prefetchRemote) {
             SumTileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
         } else {
@@ -349,15 +482,79 @@ struct GradientTiles {
         drain.pending = drain.count;
     }
 
+    struct AdaptiveHandoff {
+        __gm__ int32_t* aiv1Arrived = nullptr;
+        __gm__ int32_t* aiv0Done = nullptr;
+        __gm__ int32_t* midBase = nullptr;
+        uint64_t midStrideInts = 0;
+        bool active = false;
+    };
+
+    __aicore__ inline void StartAdaptiveAssistDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers,
+                                                    GM_ADDR dw1, GM_ADDR dw2, bool dw2First,
+                                                    __gm__ int32_t* midBase, uint64_t midStrideInts) const
+    {
+        if (!sharedHomes) return;
+        auto& table = drain.table;
+        table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + workers);
+        Collect(table);
+        drain.epoch = Epoch();
+        drain.count = 0;
+        drain.next = 0;
+        uint32_t qi = 0;
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            const uint32_t m = dw2First ? 1 - pass : pass;
+            const uint32_t cols = m ? ffn : hidden;
+            const uint32_t rows = m ? hidden : 2 * ffn;
+            const uint64_t end = tileCount[m];
+            if (worker >= end) continue;
+            for (uint32_t e = 0; e < home; ++e) {
+                const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
+                if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
+                const uint64_t begin =
+                    static_cast<uint64_t>(ReadGmByPassDCache(midBase + uint64_t(qi) * midStrideInts));
+                ++qi;
+                if (begin >= end) continue;
+                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
+                drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output};
+            }
+        }
+        drain.pending = drain.count;
+    }
+
     __aicore__ inline void DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
-                                      MegaMoeTrainTimerDevice* timer) const
+                                      MegaMoeTrainTimerDevice* timer,
+                                      const AdaptiveHandoff* handoff = nullptr) const
     {
         const auto& table = drain.table;
         const auto epoch = drain.epoch;
         const uint32_t count = drain.count;
         auto& pending = drain.pending;
         auto& next = drain.next;
+        bool handedOff = false;
         while (pending != 0) {
+            if (handoff != nullptr && handoff->active && !handedOff &&
+                ReadGmByPassDCache(handoff->aiv1Arrived) >= 1) {
+                for (uint32_t qi = 0; qi < count; ++qi) {
+                    auto& q = drain.queues[qi];
+                    const uint64_t safeHead = q.head + 8ULL * workers;
+                    uint64_t mid = q.limit;
+                    if (safeHead < q.limit) {
+                        const uint64_t remRounds = (q.limit - safeHead + workers - 1ULL) / workers;
+                        const uint64_t aiv0Extra = (remRounds / 2ULL) * workers;
+                        const uint64_t splitTile = safeHead + aiv0Extra;
+                        if (splitTile < q.limit) {
+                            q.limit = splitTile;
+                            mid = splitTile;
+                        }
+                    }
+                    WriteGmByPassDCache(handoff->midBase + uint64_t(qi) * handoff->midStrideInts,
+                                        static_cast<int32_t>(mid));
+                }
+                DataSyncBarrier<MemDsbT::ALL>();
+                WriteGmByPassDCache(handoff->aiv0Done, int32_t(1));
+                handedOff = true;
+            }
             bool progressed = false;
             for (uint32_t scan = 0; scan < count; ++scan) {
                 const uint32_t index = (next + scan) % count;
@@ -393,6 +590,10 @@ struct GradientTiles {
                 const auto start = GetSystemCycle();
                 while (GetSystemCycle() - start < 100) {}
             }
+        }
+        if (handoff != nullptr && handoff->active && !handedOff) {
+            DataSyncBarrier<MemDsbT::ALL>();
+            WriteGmByPassDCache(handoff->aiv0Done, int32_t(2));
         }
     }
 };

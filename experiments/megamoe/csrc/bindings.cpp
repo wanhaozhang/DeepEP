@@ -56,11 +56,15 @@ PYBIND11_MODULE(_C, module)
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
-             py::arg("cost_ns") = std::vector<int64_t>{})
+             py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
+             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
+        .def("set_v4_options", &BalancePlan::set_v4_options,
+             py::arg("planner_mode"), py::arg("locality_quota"), py::arg("fp32_dw"), py::arg("has_shared"))
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
-             py::arg("fixed_owner") = false)
+             py::arg("fixed_owner") = false, py::arg("planner_mode") = -1,
+             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
         .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
              py::arg("s2"), py::arg("mapping"), py::arg("publication_epoch") = 0)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,

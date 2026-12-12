@@ -24,7 +24,8 @@ extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
                                int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner,
                                int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
-                               int32_t active_ns, int32_t uncertainty_ns);
+                               int32_t active_ns, int32_t uncertainty_ns, int32_t planner_mode, bool locality_quota,
+                               int32_t hidden, int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -148,9 +149,12 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
     return {destinations, copies};
 }
 
-void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns)
+void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns, int32_t planner_mode,
+                                      bool locality_quota, bool fp32_dw, bool has_shared)
 {
     CheckAlive();
+    TORCH_CHECK(cost_ns.empty() || planner_mode == 0,
+                "cost placement and v4 placement are mutually exclusive");
     std::array<int32_t, 5> cost{};
     if (!cost_ns.empty()) {
         TORCH_CHECK(config_.world == MegaMoeBalance::kMoonEpWorld &&
@@ -168,7 +172,22 @@ void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns)
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        bytes, 0, bytes));
     placement_cost_ns_ = cost;
+    v4_planner_mode_ = planner_mode;
+    v4_locality_quota_ = locality_quota;
+    v4_fp32_dw_ = fp32_dw;
+    v4_has_shared_ = has_shared;
     rank_enabled_ = true;
+}
+
+void BalancePlan::set_v4_options(int32_t planner_mode, bool locality_quota, bool fp32_dw, bool has_shared)
+{
+    CheckAlive();
+    TORCH_CHECK(!placement_cost_ns_[0] || planner_mode == 0,
+                "cost placement and v4 placement are mutually exclusive");
+    v4_planner_mode_ = planner_mode;
+    v4_locality_quota_ = locality_quota;
+    v4_fp32_dw_ = fp32_dw;
+    v4_has_shared_ = has_shared;
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_outputs(torch::Tensor ids, bool capture)
@@ -196,7 +215,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
 }
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
-                            int64_t capacity, bool proportional, bool fixed_owner)
+                            int64_t capacity, bool proportional, bool fixed_owner, int32_t planner_mode,
+                            bool locality_quota, bool fp32_dw, bool has_shared)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -209,7 +229,14 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
 #ifdef DEEPEP_MEGAMOE_TIMER
     capture = work.numel() == ws.size + MegaMoeBalance::kRankTimerInts;
 #endif
+    const bool use_stored = planner_mode < 0;
+    const int32_t eff_planner_mode = use_stored ? v4_planner_mode_ : planner_mode;
+    const bool eff_locality_quota = use_stored ? v4_locality_quota_ : locality_quota;
+    const bool eff_fp32_dw = use_stored ? v4_fp32_dw_ : fp32_dw;
+    const bool eff_has_shared = use_stored ? v4_has_shared_ : has_shared;
     TORCH_CHECK(!fixed_owner || !placement_cost_ns_[0], "fixed owner and cost placement are mutually exclusive");
+    TORCH_CHECK(!placement_cost_ns_[0] || eff_planner_mode == 0,
+                "cost placement and v4 placement are mutually exclusive");
     TORCH_CHECK(rank_enabled_ && capacity >= ids.numel() && capacity <= INT32_MAX && ids.numel() > 0 &&
                 ids.numel() <= INT32_MAX / config_.world && ids.size(1) > 0 && ids.size(1) <= 32 &&
                 ids.sizes() == physical.sizes() && (work.numel() == ws.size || capture),
@@ -222,7 +249,9 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
                    config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner,
                    placement_cost_ns_[0], placement_cost_ns_[1], placement_cost_ns_[2], placement_cost_ns_[3],
-                   placement_cost_ns_[4]);
+                   placement_cost_ns_[4], eff_planner_mode, eff_locality_quota,
+                   static_cast<int32_t>(config_.hidden), static_cast<int32_t>(config_.ffn),
+                   static_cast<int32_t>(ids.size(1)), eff_fp32_dw, eff_has_shared);
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,
