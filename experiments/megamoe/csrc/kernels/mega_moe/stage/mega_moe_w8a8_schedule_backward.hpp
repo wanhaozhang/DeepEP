@@ -386,9 +386,24 @@ __aicore__ inline void FusedTrain::ComputeOutputTiles(bool backward)
     for (uint32_t e = 0; e < a.experts; ++e) ComputeOutputExpert(backward, e);
 }
 
+__aicore__ inline uint32_t FusedTrain::FirstWeightJob200B(uint32_t e, bool dw1) const
+{
+    const uint32_t cube = GetBlockIdx();
+    if (!DEEPEP_MEGAMOE_W8A8_ROTATE_200B || e >= a.experts) return cube;
+    const uint32_t k = (Rows(e) + 63U) / 64U;
+    uint32_t order = 0;
+    for (uint32_t i = 0; i < a.experts; ++i) {
+        const uint32_t other = (Rows(i) + 63U) / 64U;
+        if (other > k || (other == k && i < e)) ++order;
+    }
+    return WeightStart200B(cube, order, dw1);
+}
+
 __aicore__ inline uint32_t FusedTrain::FirstDxDw2Job(uint32_t expert, bool dx) const
 {
     if (!a.balanceMap) return dx ? DxStart(expert) : Dw2Start(expert);
+    if (cubeSchedule200B_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B)
+        return dx ? DxStart(expert) : FirstWeightJob200B(expert, false);
     const uint32_t block = GetBlockIdx();
     if (!a.flexbalFastPath || (MegaMoeTransport::W8A8StageMask(a.udmaStages) && !UsesReplicaSchedule()) ||
         GetBlockNum() != 32 ||
@@ -453,6 +468,49 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
     ++earlyDxJobs_;
 #endif
     return true;
+}
+
+// Large shared homes return complete low row groups first. Unlike an early
+// guest tile, this path starts only after all dY readers and dZ producers
+// have retired. A boundary never carries a prefetch across projections.
+__aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows)
+{
+    WaitWorkers(DZ_DONE, e, VCores());
+    const auto params = MakeOutputParams(true, e, rows);
+    const uint32_t jobs = ((rows + 255U) / 256U) * kOwnerDxCols;
+    const uint32_t workers = GetBlockNum();
+    for (uint32_t start = FirstDxDw2Job(e, true); start < jobs; start += workers * kOwnerDxBatch) {
+        const uint32_t limit = start + workers * kOwnerDxBatch;
+        const uint32_t end = limit < jobs ? limit : jobs;
+        {
+            const uint32_t firstRow = start / kOwnerDxCols * 256U;
+            const uint32_t last = (start + (end - 1U - start) / workers * workers) / kOwnerDxCols;
+            const uint32_t rowEnd = (last + 1U) * 256U;
+            MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, firstRow,
+                (rowEnd < rows ? rowEnd : rows) - firstRow, UINT32_MAX, 256, 256, 2 * a.ffn, a.hidden, 0x4238);
+            for (uint32_t job = start; job < end; job += workers) {
+                cubeGemm->Run(params, job, job / kOwnerDxCols, job % kOwnerDxCols, 0xffffffffU, false, false, true);
+                const uint32_t next = job + workers;
+                if (next < end)
+                    cubeGemm->PrefetchNext(params, next, next / kOwnerDxCols, next % kOwnerDxCols, false, true, true);
+            }
+            SetFlag<HardEvent::FIX_S>(7);
+            WaitFlag<HardEvent::FIX_S>(7);
+            for (uint32_t job = start; job < end; job += workers) {
+                auto* counters = reinterpret_cast<__gm__ int32_t*>(
+                    FlagAddress(DISPATCH_ROW_READY, e, job / kOwnerDxCols));
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+                const uint32_t row = job / kOwnerDxCols * 256U;
+                MegaMoeTrainTimerPassiveScope ready(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, row,
+                    rows - row < 256 ? rows - row : 256, job % kOwnerDxCols * 256U, 256, 256, 0, 256, 0x4239);
+#endif
+                AscendC::AtomicAdd(counters + 1, int32_t(1));
+            }
+        }
+        // At most one ready priority tile per batch. Resume the same cursor
+        // in the next input wait or final drain if this Cube ends first.
+        if (priorityDw1_ && CanRunReadyDw1Tile() && priorityDw1_) RunReadyDw1Tile(false);
+    }
 }
 
 __aicore__ inline void FusedTrain::ComputeOutputExpert(bool backward, uint32_t e)
@@ -965,7 +1023,7 @@ __aicore__ inline void FusedTrain::SelectDw1Expert()
         if (dw1Expert_ == a.experts) {
             if (!priorityDw1_) return;
             priorityDw1_ = false;
-            dw1Expert_ = 0;
+            dw1Expert_ = localDw1_.expert;
         }
         const bool shared = dw1Expert_ >= a.experts / 2 || gradientTiles_.SharedHome(dw1Expert_);
         if (shared == priorityDw1_) return;
@@ -976,6 +1034,10 @@ __aicore__ inline void FusedTrain::SelectDw1Expert()
 __aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
 {
     if (!a.balanceMap) return Dw1Start(dw1Expert_);
+    if (cubeSchedule200B_) {
+        const uint32_t first = FirstWeightJob200B(dw1Expert_, true);
+        return priorityDw1_ ? first : localDw1_.Resume(dw1Expert_, first);
+    }
     const uint32_t block = GetBlockIdx();
     const uint32_t tiles = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
     if (!a.balanceMap || !a.flexbalFastPath || priorityDw1_ || dw1Expert_ >= a.experts / 2 ||
@@ -1043,7 +1105,38 @@ __aicore__ inline Gemm::Params FusedTrain::MakeDw1Params(uint32_t expert, uint32
                       GradientOutput(expert, 0), 2 * a.ffn, a.hidden, k);
 }
 
-__aicore__ inline void FusedTrain::RunReadyDw1Tile()
+// Borrow exactly one local tile while the priority queue is blocked. X and
+// token dZ are immutable once their producers publish. No owner reads this
+// output, so its FIX retirement can use the final DW_DONE fence.
+__aicore__ inline bool FusedTrain::TryRunLocalDw1()
+{
+    auto& local = localDw1_;
+    while (local.expert < a.experts / 2) {
+        const uint32_t e = local.expert, rows = Rows(e);
+        if (!rows || gradientTiles_.SharedHome(e)) {
+            local.NextExpert();
+            continue;
+        }
+        if (local.job == UINT32_MAX) local.job = FirstWeightJob200B(e, true);
+        const uint32_t k = (rows + 63U) / 64U * 64U;
+        const auto coord = WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, local.job);
+        if (ReadGmByPassDCache(DzStripeReady(e, coord.m() % DzStripes())) < static_cast<int32_t>(rows))
+            return false;
+        while (local.xReady < GetBlockNum()) {
+            auto* flag = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, local.xReady));
+            if (ReadGmByPassDCache(flag) < 1) return false;
+            ++local.xReady;
+        }
+        MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, coord.m() * 256, 256,
+                                            coord.n() * 256, 256, 256, k, 256, 0x4237);
+        RunGradientJob(MakeDw1Params(e, k), local.job, e, 0);
+        local.RetireTile();
+        return true;
+    }
+    return false;
+}
+
+__aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch)
 {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerRestoreTask restoreBorrower(timer_);
@@ -1070,7 +1163,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
     }
     const uint32_t nextDw1Job = dw1Job_ + GetBlockNum();
     const uint32_t dw1TotalJobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
-    if (!a.transposeWeightGrad && nextDw1Job < dw1TotalJobs) {
+    if (prefetch && !a.transposeWeightGrad && nextDw1Job < dw1TotalJobs) {
         bool nextReady = true;
         if (DzStripes()) {
             const uint32_t nextStripe = WeightBlockCoord(
@@ -1100,6 +1193,9 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
                     borrowDx = false;
                     RunReadyDw1Tile();
                 } else if (!borrowDx || !TryRunEarlyGuestDx(e, rows, weightsReady)) {
+                    if (DEEPEP_MEGAMOE_W8A8_LOCAL_DW1 && cubeSchedule200B_ && priorityDw1_ &&
+                        !lines.Reached(ReadGmByPassDCache(ptr)) && TryRunLocalDw1())
+                        continue;
                     const uint64_t begin = GetSystemCycle();
                     while (GetSystemCycle() - begin < 64) {
                     }
@@ -1148,6 +1244,11 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                     for (uint32_t job = first; job < jobs; job += GetBlockNum()) RunGradientJob(params, job, e, 1);
                 }
             }
+        }
+        if (DEEPEP_MEGAMOE_W8A8_OWNER_DX && cubeSchedule200B_ && rows >= 4096U && e < a.experts / 2 &&
+            gradientTiles_.SharedHome(e)) {
+            ComputeOwnerDx(e, rows);
+            continue;
         }
         // Publishing dW2 alone leaves the owner waiting for dW1 behind every
         // local dX. Service ready replica or shared-home dW1 jobs using the
@@ -1635,6 +1736,10 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // Same scheduler/owner for recompute and dB; the dB sequence proves
         // the matching saved Gate/Up tile is already complete for save=none.
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
+        cubeSchedule200B_ = a.balanceMap && a.flexbalFastPath && a.hidden == 3584 && a.ffn == 1792 &&
+                            a.world == 32 && a.experts == 16 && GetBlockNum() == 32 && !a.fp32WeightGrad &&
+                            a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+                            UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves();
         dw1Expert_ = 0;
         priorityDw1_ = bool(a.balanceMap);
         SelectDw1Expert();

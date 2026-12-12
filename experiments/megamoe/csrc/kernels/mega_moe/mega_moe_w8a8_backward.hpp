@@ -9,6 +9,7 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
+#include "common/mega_moe_w8a8_cube_schedule.hpp"
 #include "common/mega_moe_w8a8_dz_ready.hpp"
 #include "common/mega_moe_w8a8_early_dx.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
@@ -148,6 +149,11 @@ private:
                                         uint32_t column, uint32_t rows, uint32_t columns);
     // Per-Cube cursor, initialized at backward entry before any use.
     bool priorityDw1_;
+    bool cubeSchedule200B_ = false;
+    LocalDw1Cursor localDw1_;
+    __aicore__ inline uint32_t FirstWeightJob200B(uint32_t e, bool dw1) const;
+    __aicore__ inline bool TryRunLocalDw1();
+    __aicore__ inline void ComputeOwnerDx(uint32_t e, uint32_t rows);
     __aicore__ inline void SelectDw1Expert();
     __aicore__ inline uint32_t FirstDw1Job() const;
     uint32_t dw1Expert_, dw1Job_, dw1GradReady_, dw1XReady_;
@@ -186,7 +192,7 @@ private:
     }
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
-    __aicore__ inline void RunReadyDw1Tile();
+    __aicore__ inline void RunReadyDw1Tile(bool prefetch = true);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
     __aicore__ inline uint32_t WeightBytes() const
     {
