@@ -12,6 +12,7 @@
 #include "common/mega_moe_w8a8_cube_schedule.hpp"
 #include "common/mega_moe_w8a8_dz_ready.hpp"
 #include "common/mega_moe_w8a8_early_dx.hpp"
+#include "common/mega_moe_w8a8_vector_pipeline.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
 #include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
@@ -365,7 +366,12 @@ private:
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
     __aicore__ inline void TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q, uint64_t scale,
                                         uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
-                                        uint32_t cols);
+                                        uint32_t cols, bool paired128);
+    __aicore__ inline bool UsesEp32VectorPath() const
+    {
+        return a.world == 32 && a.hidden == 3584 && a.ffn == 1792 && a.balanceMap && a.flexbalFastPath &&
+               a.saveMode == kSaveMxFp8 && a.shared.f && a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
+    }
     __aicore__ inline bool UsesWholeDxRows() const
     {
         // FlexBal MTE can return completed columns while other Cubes finish a row group.
@@ -405,9 +411,10 @@ private:
 #endif
     __aicore__ inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col, uint32_t columns,
                                      bool drain);
-    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers);
-    __aicore__ inline void SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot = 0U,
-                                      uint32_t ubShift = 0U);
+    __aicore__ inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit = nullptr,
+                                     uint32_t* dxSequence = nullptr);
+    __aicore__ inline void LoadDpMaps(uint32_t start, uint32_t rows, uint32_t ubShift);
+    __aicore__ inline void SendDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot, uint32_t ubShift);
     __aicore__ inline uint32_t RowFlagCount() const
     {
         return a.experts * ((a.capacity + 255) / 256);

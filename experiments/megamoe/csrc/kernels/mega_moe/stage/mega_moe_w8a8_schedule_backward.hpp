@@ -90,8 +90,8 @@ __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uin
     for (uint32_t line = 0; line < lines.count; ++line) WaitFlagValue(section, e, line, lines.required);
 }
 
-// Owner AIV0 lanes produce both dX and dP in the fused MTE path. Publish the
-// same phase-1 signal as RankFence after all of those writes retire. AIV1 can
+// The dX lane also returns dP for early owners. Publish the same phase-1
+// signal as RankFence only after all of those writes retire. Its sister can
 // continue owner SUM and joins all peers at the final storage-reuse fence.
 __aicore__ inline void FusedTrain::FenceReturnedDxDp()
 {
@@ -824,12 +824,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
     if (!rows) return;
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128);
     GradientTile(e, row, col, rows, columns);
-    // GradientTile already drained MTE3_V(EVENT_ID4/5); dGate/dUp in [0,128K) are untouched by Store.
-    // Final MTE3_S below retires both feature and token stores before DzStripeReady/DZ_DONE.
-    LocalTensor<bfloat16_t> dGate{TPosition::VECIN, 0, 32768};
-    LocalTensor<bfloat16_t> dUp{TPosition::VECIN, 65536, 32768};
-    TokenQuantUb(dGate, columns, a.zt, a.szt, 2 * a.ffn, e, row, col, rows, columns);
-    TokenQuantUb(dUp, columns, a.zt, a.szt, 2 * a.ffn, e, row, col + a.ffn, rows, columns);
+    // Retire the feature and token stores before any scalar publication.
     SyncFunc<HardEvent::MTE3_S>();
     if (DzStripes()) AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
     if (publishEarlyDx) {
@@ -1610,12 +1605,19 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             // Return to dP and the rank handshake as soon as every queue stalls.
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_);
         }
-        if (OwnsDxCombine()) {
+        const bool overlapDp = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && earlyOwner && OwnsDxCombine() && UsesEp32VectorPath();
+        const auto drainDx = [&]() __aicore__ {
             while (SendNextDx(combineExpert, combineSequence, true)) {
             }
 #ifdef DEEPEP_MEGAMOE_UDMA
             RetireDxPut();
 #endif
+        };
+        if (overlapDp) {
+            // Return the contiguous FIX-ready prefix before using gaps for dP.
+            while (SendNextDx(combineExpert, combineSequence, false)) {}
+        } else if (OwnsDxCombine()) {
+            drainDx();
         }
         // Each Vector lane publishes DZ_DONE in expert order. The final
         // publication proves every dHp tile is available for the existing
@@ -1624,9 +1626,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
             WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
             MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DP_REDUCE);
-            // The other AIV can reduce and return dP while the sending lane drains dX.
-            ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores());
+            // On early owners this fixed interval includes any dX bursts
+            // scheduled between dP batches. Per-send dX intervals remain visible.
+            ComputeDp(splitDxAndDp ? VCore() / 2 : VCore(), splitDxAndDp ? GetBlockNum() : VCores(),
+                      overlapDp ? &combineExpert : nullptr, overlapDp ? &combineSequence : nullptr);
         }
+        if (overlapDp) drainDx();
 
         for (uint32_t e = 0; e < a.experts; ++e)
             // A replicated empty home is initialized by SumTile from zero.

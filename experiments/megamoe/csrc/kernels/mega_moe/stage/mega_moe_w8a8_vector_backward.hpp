@@ -47,21 +47,33 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         // intact through the two quantizers. Keep these feature-direction
         // representations independent of the token-direction wgrad work.
         const uint64_t dzOffset = uint64_t(row) * (2 * a.ffn) + col;
+        const bool paired128 = aggressivePipe && FullDzTokenTile(batch, cols) && UsesEp32VectorPath();
         if (aggressivePipe) {
             SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
             quant.QuantizeTileSlot(0U, first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
             quant.QuantizeTileSlot(1U, second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+            if (!paired128) {
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+            }
         } else {
             quant.QuantizeTile(first, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset, true);
             quant.QuantizeTile(second, Addr(a.dzq), Addr(a.sz), batch, cols, 2 * a.ffn, dzOffset + a.ffn, true);
         }
+        // Full tiles carry the two feature-store credits through both token
+        // planes. Each 128-column band waits for its own output slot only.
+        TokenQuantUb(first, cols, a.zt, a.szt, 2 * a.ffn, e, localRow + base, col, batch, cols, paired128);
+        TokenQuantUb(second, cols, a.zt, a.szt, 2 * a.ffn, e, localRow + base, col + a.ffn, batch, cols, paired128);
+        if (paired128) {
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
+        }
     }
 }
 
-__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
+__aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
+                                            uint32_t* dxSequence)
 {
     const uint32_t rows = Total();
     if (rows == 0) {
@@ -73,11 +85,11 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     // The recompute path needs the Gate tile at 64 KiB. Cached FP32 products
     // can use that space and leave 32 KiB for grouped reduction before the
     // return maps at 128 KiB. Both paths preserve the column reduction order.
-    constexpr uint32_t kProductsOffset = 4096;
-    constexpr uint32_t kGateOffset = 65536;
-    constexpr uint32_t kCachedReductionOffset = 96U * 1024U;
-    constexpr uint32_t kPipelineSendShift = 64U * 1024U;
-    constexpr uint32_t kMaxBatchRows = 8;
+    static_assert(DpUb::end <= Catlass::Arch::Ascend950::UB_SIZE);
+    constexpr uint32_t kProductsOffset = DpUb::products;
+    constexpr uint32_t kGateOffset = DpUb::gate;
+    constexpr uint32_t kCachedReductionOffset = DpUb::alternate;
+    constexpr uint32_t kMaxBatchRows = DpUb::batch;
     constexpr uint32_t kFloatBytes = sizeof(float);
     const bool compressed = a.saveMode == kSaveMxFp8;
     const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
@@ -91,10 +103,14 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
     // Whole-row ReduceSum uses each input bank as scratch. The grouped
     // reduction instead needs its original scratch layout at 96 KiB.
-    const bool pipeline = cachedProductsFit && plan.width == f && a.flexbalFastPath && UsesReplicaSchedule();
-    const uint32_t sendShift = pipeline ? kPipelineSendShift : 0;
+    // F1792 already fits below Gate. Leave that bank and the grouped-plan
+    // scratch untouched, and interleave a second bank only for whole rows.
+    const bool pipeline1792 = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && plan.width == f && UsesEp32VectorPath();
+    const bool pipeline = pipeline1792 ||
+                          (cachedProductsFit && plan.width == f && a.flexbalFastPath && UsesReplicaSchedule());
+    const uint32_t sendShift = pipeline ? DpUb::sendShift : 0;
     LocalTensor<float> alternate{TPosition::VECCALC, kCachedReductionOffset, productsBytes / kFloatBytes};
-    LocalTensor<float> sums{TPosition::VECCALC, 134144 + sendShift, kMaxBatchRows};
+    LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + sendShift, kMaxBatchRows};
     BwdSwi swi;
     BwdSwi::Arguments args;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
@@ -128,6 +144,10 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
         DataCopyPad(destination[kHalfTile], hi[off], copy, pad);
     };
     const uint32_t first = worker * batch, stride = workers * batch;
+    if (dxVisit) {
+        SyncFunc<HardEvent::MTE3_MTE2>();
+        SyncFunc<HardEvent::S_MTE2>();
+    }
     if (pipeline && first < rows) {
         loadCached(products, first, rows - first < batch ? rows - first : batch);
     }
@@ -135,13 +155,21 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
     SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
     uint32_t dpSlot = 0U;
+    DpWindow window;
     for (uint32_t row = first; row < rows; row += stride, dpSlot ^= 1U) {
         const uint32_t take = rows - row < batch ? rows - row : batch;
+        const uint32_t next = row + stride;
+        const bool pollDx = dxVisit && *dxVisit < a.experts && window.PollAfterBatch(next < rows);
         auto current = second ? alternate : products;
         if (pipeline) {
             SyncFunc<HardEvent::MTE2_V>();
-            const uint32_t next = row + stride;
-            if (next < rows) {
+            // Queue this batch's small map before the next product load.
+            // Scalar can scatter the sums without waiting for that load.
+            if (pipeline1792) {
+                LoadDpMaps(row, take, sendShift);
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID4);
+            }
+            if (next < rows && !pollDx) {
                 loadCached(second ? products : alternate, next, rows - next < batch ? rows - next : batch);
             }
             second = !second;
@@ -184,7 +212,25 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers)
             }
         }
         SyncFunc<HardEvent::V_S>();
-        SendDpRows(row, take, sums, dpSlot, sendShift);
+        if (pipeline1792) {
+            WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
+        } else {
+            LoadDpMaps(row, take, sendShift);
+            SyncFunc<HardEvent::MTE2_S>();
+        }
+        SendDpRows(take, sums, dpSlot, sendShift);
+        if (pollDx) {
+            // Release both MTE3_S credits, including event 3 used for UDMA
+            // submissions. The dX payload stays in GM until the final quiet.
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
+            while (SendNextDx(*dxVisit, *dxSequence, false)) {}
+            SyncFunc<HardEvent::MTE3_MTE2>();
+            SyncFunc<HardEvent::S_MTE2>();
+            if (pipeline) loadCached(second ? alternate : products, next, rows - next < batch ? rows - next : batch);
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
+        }
     }
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
@@ -270,23 +316,26 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
 
 __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q,
                                                 uint64_t scale, uint32_t width, uint32_t e, uint32_t localRow,
-                                                uint32_t feature, uint32_t rows, uint32_t cols)
+                                                uint32_t feature, uint32_t rows, uint32_t cols, bool paired128)
 {
-    constexpr uint32_t bytes = 64 * 128 * sizeof(bfloat16_t);
-    constexpr uint32_t scratch = Catlass::Arch::Ascend950::UB_SIZE - bytes;
-    static_assert(scratch >= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::totalBytesWithClipMasks,
-                  "Token transpose must not overlap quant scratch or derivative sources");
-    static_assert(scratch % 32 == 0, "Token transpose must be DMA aligned");
-    LocalTensor<uint16_t> transposed{TPosition::VECCALC, scratch, 64 * 128};
+    // QuantizeTileSlot reads no clip masks. The saved-mask decoder and Hp
+    // consumer have retired before feature quantization starts. Both source
+    // planes and all live quantizer scratch remain below this transpose.
+    constexpr uint32_t ubEnd = Catlass::Arch::Ascend950::UB_SIZE;
+    static_assert(ubEnd >= SavedGateUpQuantUbLayout::totalBytes + 128 * 128 * sizeof(uint16_t));
+    static_assert(ubEnd >= SavedGateUpQuantUbLayout::totalBytesWithClipMasks + 64 * 128 * sizeof(uint16_t));
+    static_assert(ubEnd % 32 == 0);
+    const uint32_t depth = paired128 ? 128U : 64U;
+    LocalTensor<uint16_t> transposed{TPosition::VECCALC, ubEnd - depth * 128U * 2U, depth * 128U};
     const uint32_t pad = (Rows(e) + 63) / 64 * 64, before = PadBegin(e);
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
-    if (aggressivePipe) {
+    if (aggressivePipe && !paired128) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
     }
     uint32_t qSlot = 0U;
-    for (uint32_t token = 0; token < rows; token += 64) {
-        const uint32_t validRows = rows - token < 64 ? rows - token : 64;
+    for (uint32_t token = 0; token < rows; token += depth) {
+        const uint32_t validRows = rows - token < depth ? rows - token : depth;
         for (uint32_t band = 0; band < cols; band += 128, qSlot ^= 1U) {
             const uint32_t columns = cols - band < 128 ? cols - band : 128;
             PipeBarrier<PIPE_V>();
@@ -294,20 +343,20 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
                 reinterpret_cast<uint64_t>(source.GetPhyAddr()) + uint64_t(token * stride + band) * 2;
             const uint64_t dstBase = reinterpret_cast<uint64_t>(transposed.GetPhyAddr());
             uint64_t dstList[16], srcList[16];
-            for (uint32_t block = 0; block < 4; ++block) {
+            for (uint32_t block = 0; block < depth / 16U; ++block) {
                 for (uint32_t i = 0; i < 16; ++i) {
                     srcList[i] = srcBase + uint64_t(block * 16 + i) * stride * 2;
-                    dstList[i] = dstBase + (i * 64 + block * 16) * 2;
+                    dstList[i] = dstBase + (i * depth + block * 16) * 2;
                 }
                 TransDataTo5HD<uint16_t>(dstList, srcList,
-                                         TransDataTo5HDParams{false, false, uint8_t(columns / 16), 64, 1});
+                                         TransDataTo5HDParams{false, false, uint8_t(columns / 16), uint16_t(depth), 1});
             }
             PipeBarrier<PIPE_V>();
-            ZeroTokenTail(transposed, columns, validRows);
+            if (!paired128) ZeroTokenTail(transposed, columns, validRows);
             if (aggressivePipe) {
                 quant.QuantizeTileSlot(qSlot, transposed.ReinterpretCast<bfloat16_t>(),
                                        Addr(q + uint64_t(before) * width),
-                                       Addr(scale + uint64_t(before / 32) * width), columns, 64, pad,
+                                       Addr(scale + uint64_t(before / 32) * width), columns, depth, pad,
                                        uint64_t(feature + band) * pad + localRow + token, true);
             } else {
                 quant.QuantizeTile(transposed.ReinterpretCast<bfloat16_t>(), Addr(q + uint64_t(before) * width),
@@ -316,7 +365,7 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
             }
         }
     }
-    if (aggressivePipe) {
+    if (aggressivePipe && !paired128) {
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID4);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID5);
     }

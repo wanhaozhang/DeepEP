@@ -231,22 +231,25 @@ __aicore__ inline void FusedTrain::SendTile(uint32_t e, uint32_t localRow, uint3
     SyncFunc<HardEvent::MTE3_S>();
 }
 
-__aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot,
-                                            uint32_t ubShift)
+__aicore__ inline void FusedTrain::LoadDpMaps(uint32_t start, uint32_t rows, uint32_t ubShift)
 {
-    const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
-    const uint32_t paddedAddr = 135680U + ubShift + dpSlot * 512U;
-    LocalTensor<int32_t> maps{TPosition::VECIN, 131072U + ubShift, 8 * 8};
-    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + ubShift, 32};
-    LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
+    LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     GlobalTensor<int32_t> mapSource;
     mapSource.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(a.maps) + uint64_t(start) * a.mapStride);
     mapSource.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     SyncFunc<HardEvent::S_MTE2>();
     DataCopyPad(maps, mapSource, DataCopyExtParams{1, rows * a.mapStride * 4U, 0, 0, 0},
                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-    SyncFunc<HardEvent::MTE2_S>();
+}
 
+__aicore__ inline void FusedTrain::SendDpRows(uint32_t rows, LocalTensor<float> sums, uint32_t dpSlot,
+                                              uint32_t ubShift)
+{
+    const auto dpEv = dpSlot ? EVENT_ID3 : EVENT_ID2;
+    const uint32_t paddedAddr = DpUb::padded + ubShift + dpSlot * DpUb::slot;
+    LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
+    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + ubShift, 32};
+    LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
     if (a.topkWeightType) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
