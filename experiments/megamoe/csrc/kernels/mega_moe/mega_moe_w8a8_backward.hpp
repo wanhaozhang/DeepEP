@@ -10,7 +10,7 @@
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
 #include "common/mega_moe_w8a8_cube_schedule.hpp"
-#include "common/mega_moe_w8a8_dz_ready.hpp"
+#include "common/mega_moe_w8a8_dw2_ready.hpp"
 #include "common/mega_moe_w8a8_early_dx.hpp"
 #include "common/mega_moe_w8a8_vector_pipeline.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
@@ -426,6 +426,10 @@ private:
     __aicore__ inline bool AggregatesDzDone() const
     {
         return MegaMoeTrainW8A8::AggregatesDzDone(a.flexbalFastPath, DzStripes());
+    }
+    __aicore__ inline ProducerReadyLines Dw2DzInputs(uint32_t expert) const
+    {
+        return Dw2CubeDzLines(a, expert, VCores(), UsesEp32VectorPath(), AggregatesDzDone());
     }
     __aicore__ inline __gm__ int32_t* DzStripeReady(uint32_t expert, uint32_t stripe) const
     {

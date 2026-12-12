@@ -664,7 +664,7 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t visit)
     while (dw2DonorVisit_ < visit) {
         const uint32_t donor = BackwardExpert(dw2DonorVisit_);
         if (dw2Job_ < jobs) {
-            const auto dz = Dw2DzDoneLines(donor, AggregatesDzDone(), VCores());
+            const auto dz = Dw2DzInputs(donor);
             const uint32_t dependencies = workers + dz.count;
             while (dw2Producers_ < dependencies) {
                 const bool needDz = dw2Producers_ >= workers;
@@ -1004,8 +1004,9 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
         TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
     else
         RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true);
-    // The split path lets this lane continue while the Cube checks both producer sets.
-    if (!WaitDzAtCube(e)) WaitWorkers(DZ_DONE, e, VCores());
+    // Each replay lane has retired its own dY stores at publication. When
+    // Cube checks Hp/dZ independently, other lanes can still be producing it.
+    if (!Dw2DzInputs(e).count) WaitWorkers(DZ_DONE, e, VCores());
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
 
@@ -1199,7 +1200,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
         }
     };
     waitProducers(D_WGRAD_READY, Dw2DyReadyLines(GetBlockNum()));
-    waitProducers(DZ_DONE, Dw2DzDoneLines(e, AggregatesDzDone(), VCores()));
+    waitProducers(DZ_DONE, Dw2DzInputs(e));
 #ifdef DEEPEP_MEGAMOE_TIMER
     if (earlyDxJobs_ && UsesEarlyGuestDx(e, rows)) {
         MegaMoeTrainTimerPassiveScope done(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, 0, earlyDxJobs_, UINT32_MAX,
