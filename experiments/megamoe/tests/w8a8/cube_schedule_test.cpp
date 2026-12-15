@@ -11,6 +11,33 @@
 namespace {
 using namespace MegaMoeTrainW8A8;
 
+// Speculative probes may lose to newly ready dY. Consume only issued tiles.
+void CheckPriorityHandoff()
+{
+    for (uint32_t window : {1U, 2U, 4U, 8U}) {
+        std::array<std::array<int, kDw1Tiles200B>, 16> hits{};
+        for (uint32_t cube = 0; cube < 32; ++cube) {
+            PriorityDw1Prefixes prefixes;
+            for (uint32_t head = 0; head < 16; ++head) {
+                for (uint32_t pass = 0; pass < 9; ++pass) {
+                    for (uint32_t e = head + 1; e < std::min(16U, head + window); ++e) {
+                        const auto first = WeightStart200B(cube, e, true);
+                        const auto job = prefixes.Resume(e, first);
+                        if (job >= kDw1Tiles200B || (pass + e + cube) % 3U == 0) continue;
+                        assert(++hits[e][job] == 1);
+                        prefixes.Retire(e);
+                        break;
+                    }
+                }
+                const auto start = prefixes.Resume(head, WeightStart200B(cube, head, true));
+                for (uint32_t j = start; j < kDw1Tiles200B; j += 32) assert(++hits[head][j] == 1);
+            }
+            assert(prefixes.Resume(16, cube) == cube);
+        }
+        for (auto& plane : hits) for (int n : plane) assert(n == 1);
+    }
+}
+
 void CheckWeightRotation()
 {
     std::array<int, 32> heavyRemainders{};
@@ -83,6 +110,7 @@ void CheckOwnerRows(uint32_t rows, uint32_t offset)
 
 int main()
 {
+    CheckPriorityHandoff();
     CheckWeightRotation();
     for (uint32_t skip = 0; skip < 256; ++skip) CheckHandoff(skip);
     for (uint32_t rows : {4096U, 4097U, 15477U, 32768U, 78080U})

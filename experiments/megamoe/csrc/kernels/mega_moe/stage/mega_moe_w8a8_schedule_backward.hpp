@@ -874,7 +874,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, ui
                 if (CanBorrowDw2(visit)) break;
                 runShared = CanBorrowSharedGradient();
                 if (runShared) break;
-                if (flex && CanRunReadyDw1Tile()) {
+                if (flex && CanRunReadyDw1Tile(true)) {
                     runDw1 = true;
                     break;
                 }
@@ -1397,7 +1397,7 @@ __aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
     if (!a.balanceMap) return Dw1Start(dw1Expert_);
     if (cubeSchedule200B_) {
         const uint32_t first = FirstWeightJob200B(dw1Expert_, true);
-        return priorityDw1_ ? first : localDw1_.Resume(dw1Expert_, first);
+        return priorityDw1_ ? priorityPrefixes_.Resume(dw1Expert_, first) : localDw1_.Resume(dw1Expert_, first);
     }
     const uint32_t block = GetBlockIdx();
     const uint32_t tiles = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
@@ -1416,10 +1416,34 @@ __aicore__ inline uint32_t FusedTrain::FirstDw1Job() const
     return extraK[0] > extraK[1] ? (block ^ 16U) : block;
 }
 
+// Only look past a blocked priority head. Local-only work has its own
+// cursor; an out-of-order priority tile must publish the normal FIX flags.
+__aicore__ inline bool FusedTrain::FindReadyPriorityDw1()
+{
+    if (!cubeSchedule200B_ || !priorityDw1_ || !FlexPipeline(MegaMoeTransport::kFlexGrad)) return false;
+    for (uint32_t e = dw1Expert_ + 1U; e < a.experts && e < dw1Expert_ + 4U; ++e) {
+        if (e < a.experts / 2 && !gradientTiles_.SharedHome(e)) continue;
+        const uint32_t rows = Rows(e);
+        if (!rows) continue;
+        auto* xReady = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, e, 0));
+        if (ReadGmByPassDCache(xReady) < static_cast<int32_t>(GetBlockNum())) continue;
+        const uint32_t job = priorityPrefixes_.Resume(e, FirstWeightJob200B(e, true));
+        if (job >= kDw1Tiles200B) continue;
+        const uint32_t k = (rows + 63U) / 64U * 64U;
+        const auto stripe = WeightBlockCoord(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, job).m() % DzStripes();
+        if (ReadGmByPassDCache(DzStripeReady(e, stripe)) < static_cast<int32_t>(rows)) continue;
+        donorExpert_ = e;
+        donorJob_ = job;
+        return true;
+    }
+    return false;
+}
+
 // Cursor state is private to each Cube. Ready flags are immutable until the
 // invocation drains; remember validated producers rather than rescanning them.
-__aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
+__aicore__ inline bool FusedTrain::CanRunReadyDw1Tile(bool lookAhead)
 {
+    donorExpert_ = UINT32_MAX;
     while (dw1Expert_ < a.experts) {
         const uint32_t rows = Rows(dw1Expert_);
         if (rows) {
@@ -1431,7 +1455,7 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                         WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64}, dw1Job_).m() %
                         DzStripes();
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
-                        return false;
+                        return lookAhead && FindReadyPriorityDw1();
                 } else {
                     if (!dw1GradReady_) {
                         if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
@@ -1441,7 +1465,8 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                 }
                 if (!dw1XReady_) {
                     if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
-                            FlagAddress(WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum())) return false;
+                            FlagAddress(WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum()))
+                        return lookAhead && FindReadyPriorityDw1();
                     dw1XReady_ = GetBlockNum();
                 }
                 return true;
@@ -1501,11 +1526,13 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     MegaMoeTrainTimerRestoreTask restoreBorrower(timer_);
 #endif
-    const uint32_t e = dw1Expert_, k = (Rows(e) + 63) / 64 * 64;
+    const bool donor = donorExpert_ != UINT32_MAX;
+    const uint32_t e = donor ? donorExpert_ : dw1Expert_, k = (Rows(e) + 63) / 64 * 64;
+    const uint32_t job = donor ? donorJob_ : dw1Job_;
     uint32_t row = 0, column = 0, rows = 0, columns = 0;
     if (timer_ != nullptr) {
         Scheduler scheduler(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
-        const auto coord = WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, dw1Job_);
+        const auto coord = WeightBlockCoord(Catlass::GemmCoord{2 * a.ffn, a.hidden, k}, job);
         const auto shape = scheduler.GetActualBlockShape(coord);
         row = coord.m() * 256;
         column = coord.n() * 256;
@@ -1513,10 +1540,15 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed)
         columns = shape.n();
     }
     MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, row, rows, column, 256, 256, k,
-                                        columns, borrowed ? 0x4268 : 0U);
+                                        columns, (borrowed || donor) ? 0x4268 : 0U);
 
     const auto dw1Params = MakeDw1Params(e, k);
-    RunGradientJob(dw1Params, dw1Job_, e, 0);
+    RunGradientJob(dw1Params, job, e, 0);
+    if (donor) {
+        priorityPrefixes_.Retire(e);
+        donorExpert_ = UINT32_MAX;
+        return;
+    }
     const uint32_t nextDw1Job = dw1Job_ + GetBlockNum();
     const uint32_t dw1TotalJobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
     if (prefetch && !a.transposeWeightGrad && nextDw1Job < dw1TotalJobs) {
@@ -1549,7 +1581,7 @@ __aicore__ inline void FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             while (!lines.Reached(ReadGmByPassDCache(ptr))) {
                 if (flex) poll.Start(timer_, MegaMoeTrainTimer::AIC_BW_DW2_WAIT, e, 0, rows,
                                      flag == DZ_DONE ? 0x4266 : 0x4267);
-                if (CanRunReadyDw1Tile()) {
+                if (CanRunReadyDw1Tile(flex)) {
                     poll.Stop();
                     // A borrowed tile cannot leave a prefetch claim on a
                     // different projection when dX resumes after this wait.

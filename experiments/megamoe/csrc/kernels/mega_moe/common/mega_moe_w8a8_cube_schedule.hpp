@@ -29,6 +29,24 @@ static_assert(kOwnerDxBatch == 2 || kOwnerDxBatch == 4 || kOwnerDxBatch == 8);
 constexpr uint32_t kOwnerDxCols = 3584 / 256;
 constexpr uint32_t kDw1Tiles200B = (2 * 1792 / 256) * kOwnerDxCols;
 
+// A Cube owns at most seven dW1 tiles per physical expert on P2 Small.
+// Keep one prefix per expert. Probing is side-effect free: a dispatch row
+// can become ready between picking a donor and actually running its tile.
+struct PriorityDw1Prefixes {
+    static_assert((kDw1Tiles200B + 31U) / 32U <= 7U);
+    uint64_t retired = 0;
+
+    MEGAMOE_CUBE_HD constexpr uint32_t Resume(uint32_t e, uint32_t first) const
+    {
+        return e < 16U ? first + 32U * uint32_t((retired >> (3U * e)) & 7U) : first;
+    }
+
+    MEGAMOE_CUBE_HD constexpr void Retire(uint32_t e)
+    {
+        retired += uint64_t(1) << (3U * e);
+    }
+};
+
 // Each Cube has a single monotonically increasing local prefix. When priority
 // work drains, the regular dW1 queue takes over at this exact expert and tile.
 struct LocalDw1Cursor {
