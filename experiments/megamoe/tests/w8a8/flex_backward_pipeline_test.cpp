@@ -125,8 +125,38 @@ void CheckHandoff()
 }
 }  // namespace
 
+static void CheckOwnerRotation()
+{
+    using namespace MegaMoeBalance;
+    constexpr uint32_t dw1 = GradientTilesPerPlane(3584, 3584);
+    constexpr uint32_t dw2 = GradientTilesPerPlane(3584, 1792);
+    static_assert(dw1 == 392 && dw2 == 196);
+    for (uint32_t active = 1; active <= 8; ++active) {
+        for (uint32_t first : {dw1, dw2}) {
+            uint32_t lanes[32], loads[32]{};
+            for (uint32_t w = 0; w < 32; ++w) lanes[w] = w;
+            for (uint32_t tiles : {first, dw1 + dw2 - first}) {
+                for (uint32_t e = 0; e < active; ++e) {
+                    unsigned hits[dw1]{};
+                    for (uint32_t w = 0; w < 32; ++w) {
+                        for (uint32_t j = lanes[w]; j < tiles; j += 32) {
+                            ++hits[j];
+                            ++loads[w];
+                        }
+                        lanes[w] = NextOwnerLane32(lanes[w], tiles);
+                    }
+                    for (uint32_t j = 0; j < tiles; ++j) assert(hits[j] == 1);
+                }
+            }
+            const auto total = active * (dw1 + dw2);
+            for (auto load : loads) assert(load == total / 32 || load == (total + 31) / 32);
+        }
+    }
+}
+
 int main()
 {
+    CheckOwnerRotation();
     CheckDxAliasing();
     CheckDxWindow();
     CheckDpPages();

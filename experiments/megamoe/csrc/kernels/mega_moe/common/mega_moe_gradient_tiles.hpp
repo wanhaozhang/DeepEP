@@ -516,6 +516,11 @@ struct GradientTiles {
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
         Collect(table);
         drain.epoch = Epoch();
+        // Both planes cover all workers. The helper resumes the published
+        // suffix directly and must not apply this rotation again.
+        const bool rotate = part == DrainPart::All && !fp32 &&
+                            world == 32U && workers == 32U && home == 8U && hidden == 3584U && ffn == 1792U;
+        uint32_t lane = worker;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
             const uint32_t cols = m ? ffn : hidden;
@@ -530,7 +535,8 @@ struct GradientTiles {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
-                drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output};
+                drain.queues[drain.count++] = {e, m, cols, rotate ? lane : begin, end, 0, local, output};
+                if (rotate) lane = NextOwnerLane32(lane, end);
             }
         }
         // Retain static tile ownership and the exact contributor summation order.
