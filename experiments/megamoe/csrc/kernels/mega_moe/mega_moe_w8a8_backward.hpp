@@ -167,6 +167,9 @@ private:
     bool priorityDw1_;
     bool cubeSchedule200B_ = false;
     LocalDw1Cursor localDw1_;
+    PriorityDw1Prefixes priorityPrefixes_;
+    uint32_t donorExpert_ = UINT32_MAX, donorJob_ = 0;
+    __aicore__ inline bool FindReadyPriorityDw1();
     __aicore__ inline uint32_t FirstWeightJob200B(uint32_t e, bool dw1) const;
     __aicore__ inline bool TryRunLocalDw1(MegaMoeBalance::GradientPoll& poll);
     __aicore__ inline void ComputeOwnerDx(uint32_t e, uint32_t rows);
@@ -206,7 +209,7 @@ private:
         }
         return RotatedStart(tiles);
     }
-    __aicore__ inline bool CanRunReadyDw1Tile();
+    __aicore__ inline bool CanRunReadyDw1Tile(bool lookAhead = false);
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ inline void RunReadyDw1Tile(bool prefetch = true, bool borrowed = false);
     __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
