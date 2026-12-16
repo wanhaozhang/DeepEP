@@ -92,7 +92,7 @@ def test_forward_save_batch(tmp_path):
     stage = (device / "stage/mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
     head = encoder[encoder.index("namespace MegaMoeBF16Impl"):encoder.index("    __aicore__ inline void ComputeClipMasks")]
     store = encoder[encoder.index("    __aicore__ inline void Store("):encoder.index("    __aicore__ inline void Quantize(")]
-    entry = stage[stage.index("__aicore__ inline void SaveCanonicalGateUp("):]
+    entry = stage[stage.index("__aicore__ inline bool SaveCanonicalGateUp("):]
     stub = """
     void ComputeClipMasks(LocalTensor<int16_t> g, LocalTensor<int16_t> u, uint16_t rows, uint16_t cols, float limit) {
         Masks(g, u, gateHigh_, upLow_, upHigh_, rows, cols, limit);

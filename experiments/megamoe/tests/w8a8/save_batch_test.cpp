@@ -16,7 +16,8 @@ using fp8_e4m3fn_t = int8_t;
 using GM_ADDR = int8_t*;
 
 namespace AscendC {
-enum class HardEvent {V_S, V_MTE3, MTE3_V};
+enum class HardEvent {V_S, V_MTE3, MTE3_V, MTE2_MTE3};
+constexpr uint32_t ONE_BLK_SIZE = 32;
 enum class TPosition {VECCALC, VECOUT};
 enum class CacheMode {CACHE_MODE_DISABLE};
 constexpr int SYNC_EVENT_ID5 = 5;
@@ -30,7 +31,10 @@ template <HardEvent Event> void SetFlag(int slot) {
 template <HardEvent Event> void WaitFlag(int slot) {
     assert(slot == SYNC_EVENT_ID5 && pending == int(Event));
     pending = -1;
-    if constexpr (Event == HardEvent::V_S) {
+    if constexpr (Event == HardEvent::MTE2_MTE3) {
+        assert(step == 0);
+        step = 4;
+    } else if constexpr (Event == HardEvent::V_S) {
         assert(step == 2 && ctrl == 0);
         ++encoded;
         step = 3;
@@ -38,7 +42,7 @@ template <HardEvent Event> void WaitFlag(int slot) {
         assert(step == 3 && ctrl == expected);
         step = 4;
     } else {
-        assert(step == 5);
+        assert(step == 5 || (step == 4 && writes == 0));
         step = 0;
     }
 }
@@ -59,6 +63,7 @@ template <typename T> struct LocalTensor {
 template <typename T> struct GlobalTensor {
     T* data;
     void SetGlobalBuffer(T* p) { data=p; }
+    GlobalTensor operator[](uint64_t i) const { return {data+i}; }
     void SetL2CacheHint(CacheMode) {}
 };
 struct DataCopyExtParams { uint32_t count, length, srcGap, dstGap, reserved; };
@@ -72,6 +77,19 @@ void DataCopyPad(GlobalTensor<int8_t> out, LocalTensor<int8_t> in, DataCopyExtPa
         if (r+1<p.count) out.data+=p.length+p.dstGap;
     }
     step=5;
+    ++writes;
+}
+void DataCopyPad(GlobalTensor<bfloat16_t> out, LocalTensor<bfloat16_t> in, DataCopyExtParams p) {
+    assert((step == 4 || step == 5) && p.count && !p.reserved);
+    auto* dst = reinterpret_cast<GM_ADDR>(out.data);
+    const uint32_t pitch = p.length + p.srcGap * ONE_BLK_SIZE;
+    assert(pitch == 256 * sizeof(bfloat16_t));
+    for (uint32_t r = 0; r < p.count; ++r) {
+        assert(r * pitch + p.length <= in.count * sizeof(bfloat16_t) && dst >= gm && dst + p.length <= limit);
+        std::memcpy(dst, reinterpret_cast<GM_ADDR>(in.data) + r * pitch, p.length);
+        if (r + 1 < p.count) dst += p.length + p.dstGap;
+    }
+    step = 5;
     ++writes;
 }
 // Deliberately saturating integer test payloads. These stand in for the
@@ -110,6 +128,7 @@ struct GMMAddrInfo {
     GM_ADDR savedGateUp;
     uint32_t savedPlaneRows;
     float savedClampLimit;
+    bool saveGateUpBf16;
 };
 #include "save_batch_device.hpp"
 
@@ -143,7 +162,7 @@ int main() {
             std::vector<int8_t> out(plane*2+plane/16+plane*3/8, int8_t(0xa7));
             gm=out.data(); limit=gm+out.size(); encoded=writes=0;
             std::memset(ub+160*1024, trial+mode/65536, sizeof(ub)-160*1024);
-            SaveCanonicalGateUp({mode,gm,slots,clip},meta,rows,columns,n,width);
+            assert(!SaveCanonicalGateUp({mode,gm,slots,clip,false},meta,rows,columns,n,width));
             assert(std::equal(original.begin(),original.end(),ub));
             assert(step==0 && pending==-1 && ctrl==expected);
             bool batched=columns==256 && (mode&kFlexDirectRows) && (mode&kFlexSaveBatch);
@@ -156,5 +175,23 @@ int main() {
         auto originalGm=execute(kFlexDirectRows);
         assert(execute(kFlexDirectRows|kFlexSaveBatch)==originalGm);
         assert(execute(kFlexSaveBatch)==originalGm);
+
+        // The BF16 path writes two unquantized planes and defers the final
+        // MTE3 fence to the caller so the activation can start immediately.
+        std::vector<bfloat16_t> raw(2 * plane, -17), reference(raw);
+        gm = reinterpret_cast<GM_ADDR>(raw.data());
+        limit = gm + raw.size() * sizeof(bfloat16_t);
+        encoded = writes = 0;
+        assert(SaveCanonicalGateUp({kFlexDirectRows | kFlexSaveBatch,gm,slots,clip,true},
+                                   meta,rows,columns,n,width));
+        WaitFlag<HardEvent::MTE3_V>(SYNC_EVENT_ID5);
+        assert(step == 0 && pending == -1 && ctrl == expected && encoded == 0 && writes == int(2 * runs));
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint32_t saved = meta.GetValue(row * 8 + 4);
+            for (uint32_t side = 0; side < 2; ++side)
+                std::copy_n(in + (side * 128 + row) * 256, columns,
+                            reference.begin() + side * plane + saved * width + n);
+        }
+        assert(raw == reference && std::equal(original.begin(),original.end(),ub));
     }
 }

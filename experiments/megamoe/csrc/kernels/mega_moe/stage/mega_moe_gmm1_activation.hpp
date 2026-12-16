@@ -607,7 +607,7 @@ __aicore__ inline bool SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<
         encoder.SaveBatched<INT32_PER_256B, SAVED_ROW_INDEX, SAVED_RUN_LENGTH_INDEX>(
             gate, up, metadata, g, u, gs, us, clip ? masks : nullptr, clip ? masks + plane / 8 : nullptr,
             clip ? masks + plane / 4 : nullptr, addr.savedClampLimit, rows, ffn, nLoc);
-        return;
+        return false;  // SaveBatched has already drained its MTE3 stores.
     }
     for (uint32_t first = 0; first < rows;) {
         const uint32_t saved = metadata.GetValue(first * INT32_PER_256B + SAVED_ROW_INDEX);
