@@ -61,6 +61,8 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 
 ## 路由权重与 `prepared_weights`
 
+如果框架已有 AllGather 后的量化权重，或需要同时支持 Canonical 与 Megatron，先看[两种权重布局接入方案](w8a8-weight-layout-adaptation.md)。其中列出了单向和双向数据所需的转置、共享 Gate/Up 的拼拆轴与 dW 回传方式。
+
 | 输入 | 框架怎么传 | 用途 |
 | --- | --- | --- |
 | 路由权重位置参数 `w1/w2` | 省略 `prepared_weights` 时传连续 BF16 原权重。使用 `prepared_weights` 时可传 BF16 或 FP32 原权重，也可由框架传同形占位 Tensor 并接管路由 dW。 | 提供 autograd 输入，并确定 dW 的形状和布局。 |
