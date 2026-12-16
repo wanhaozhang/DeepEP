@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, Lu Lu
 
-"""Check BF16 training with a fused shared expert against independent NPU small ops."""
+"""Compare fused or framework BF16 shared forward with independent NPU small ops."""
 
 import argparse
-from importlib import import_module
 import os
 from pathlib import Path
 
@@ -20,50 +19,35 @@ def parse_args():
     parser.add_argument("--routing-mode", choices=("balanced", "random"), default="balanced")
     parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--shared-gmm1-save-type", choices=("bf16", "mxfp8", "none"))
+    parser.add_argument("--shared-forward", choices=("fused", "framework"), default="fused")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--swiglu-limit", type=float, default=10.0)
     parser.set_defaults(
         data_profile="random", inference=False, topk_weight_dtype="bf16", topk_weight_values="bf16-rounded",
-        routed_scaling_factor=1.5, swiglu_limit=10.0,
+        routed_scaling_factor=1.5,
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.shared_gmm1_save_type is None:
+        args.shared_gmm1_save_type = "bf16" if args.save_shared_gate_up else "none"
+    elif not args.save_shared_gate_up and args.shared_gmm1_save_type != "none":
+        parser.error("--no-save-shared-gate-up conflicts with saving shared GMM1")
+    args.save_shared_gate_up = args.shared_gmm1_save_type != "none"
+    return args
 
 
 def run_check(args, group, report_group, device):
     import torch
-    from cann_ops_nn import clipped_swiglu, clipped_swiglu_grad
     from deep_ep_experimental.megamoe import SymmBuffer, bf16_mega_moe
 
     from accuracy import combine_baseline
-    from npu_baseline import run_baseline, run_shared_bf16_reference
+    from npu_baseline import run_baseline, run_shared_bf16_reference, shared_bf16_activation
     from precision_metrics import compare_bits
     from test_mega_moe import make_inputs
 
-    swiglu_args = dict(
-        group_index=None, dim=-1, alpha=1.0, limit=args.swiglu_limit, bias=0.0, interleaved=False, clamp_mode=0
-    )
-
-    class ClippedSwiGLU(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, gate_up):
-            ctx.save_for_backward(gate_up)
-            return clipped_swiglu(gate_up, **swiglu_args)
-
-        @staticmethod
-        def backward(ctx, grad):
-            (gate_up,) = ctx.saved_tensors
-            grad = grad.contiguous()
-            try:
-                return clipped_swiglu_grad(grad, gate_up, **swiglu_args)
-            except TypeError as error:
-                if "_clipped_swiglu_grad() takes 2 positional arguments" not in str(error):
-                    raise
-                # Some CANN wheels expose keyword-only attributes through the implementation.
-                op = import_module("cann_ops_nn.ops.activation.clipped_swiglu_grad.clipped_swiglu_grad")
-                return op._clipped_swiglu_grad(grad, gate_up, **swiglu_args)
-
     def activate(gate, up):
-        return ClippedSwiGLU.apply(torch.cat((gate, up), dim=-1))
+        return shared_bf16_activation(gate, up, args.swiglu_limit)
 
     rank, world = group.rank(), group.size()
     inputs = make_inputs(args, rank, world)
@@ -84,7 +68,9 @@ def run_check(args, group, report_group, device):
     for tensor in leaves:
         tensor.requires_grad_()
 
-    sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(x, shared_w1, shared_w2, dy, activate)
+    sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
+        x, shared_w1, shared_w2, dy, activate, save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
+    )
     reference["y"] = (reference["y"].float() + sy.cpu().float()).bfloat16()
     reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
     reference.update(shared_dw1=sdw1.cpu(), shared_dw2=sdw2.cpu())
@@ -92,10 +78,35 @@ def run_check(args, group, report_group, device):
     buffer = SymmBuffer(
         group, args.expert_per_rank * world, args.seq, args.topk, args.hidden, args.ffn,
         mma_type="bf16xbf16", need_grad=True, max_recv_tokens=capacity, num_shared_experts=1,
-        gmm1_save_type=args.save_gmm1_output, save_shared_gate_up=args.save_shared_gate_up,
+        gmm1_save_type=args.save_gmm1_output, shared_gmm1_save_type=args.shared_gmm1_save_type,
         save_dispatched_x=args.save_dispatched_x, ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
     )
     buffer.x, buffer.topk_idx, buffer.topk_weights = x, ids, p
+    if args.shared_forward == "framework":
+        stream = torch.npu.Stream()
+
+        def shared_forward(source, a, down, save, *, limit):
+            caller = torch.npu.current_stream(source.device)
+            stream.wait_stream(caller)
+            with torch.npu.stream(stream):
+                for tensor in (source, a, down):
+                    tensor.record_stream(stream)
+                gate, up = (torch.nn.functional.linear(source, w) for w in a[0].chunk(2))
+                hp = shared_bf16_activation(gate.float(), up.float(), limit).bfloat16()
+                output = torch.nn.functional.linear(hp, down[0])
+                raw = torch.stack((gate, up)) if save else None
+                ready = stream.record_event()
+
+            def finish():
+                caller.wait_event(ready)
+                output.record_stream(caller)
+                if raw is not None:
+                    raw.record_stream(caller)
+                return output, raw
+
+            return finish
+
+        buffer.shared_forward = shared_forward
     y = torch.empty_like(x)
     counts = torch.zeros(args.expert_per_rank, dtype=torch.int32, device=device)
     bf16_mega_moe(

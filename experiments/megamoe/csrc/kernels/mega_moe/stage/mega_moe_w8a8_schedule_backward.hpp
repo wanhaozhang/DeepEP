@@ -136,7 +136,7 @@ __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
 {
 #ifdef DEEPEP_MEGAMOE_UDMA
     const uint32_t stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch;
-    return a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+    return a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
            a.world <= 128 && (a.udmaStages & stages) == stages;
 #else
     return false;
@@ -273,7 +273,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     for (uint32_t visit = 0; visit < a.experts; ++visit) {
         const uint32_t e = BackwardExpert(visit);
         const uint32_t m = Rows(e);
-        if (a.saveMode == kSaveMxFp8) {
+        if (HasSavedGateUp(a.saveMode)) {
             if (!m) continue;
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t base = Begin(e);
@@ -466,7 +466,7 @@ __aicore__ inline bool FusedTrain::UsesEarlyGuestDx(uint32_t e, uint32_t rows) c
     if (FlexPipeline(MegaMoeTransport::kFlexGrad) && rows)
         return splitDy_.Contains(e) || e == hotExpert_ || EarlyDxAliasFree(rows, a.hidden, (rows - 1U) / kEarlyDxRow, a.dyRowBytes);
     return e == firstBackwardExpert_ && rows && a.balanceMap && replica_.IsReplicaSlot(e) && a.flexbalFastPath &&
-           a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+           a.shared.mxDy.data && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
            UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves() &&
            EarlyDxAliasFree(rows, a.hidden, (rows - 1) / kEarlyDxRow, a.dyRowBytes);
 }
@@ -998,7 +998,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                                        Addr(DgradExpert(e, 3, a.s2b, stride / 32)),
                                        Addr(a.db + uint64_t(Begin(e)) * a.ffn * 2), m, a.ffn, a.hidden, a.dyRowBytes);
         uint32_t sequence = 0;
-        if (a.saveMode == kSaveMxFp8) {
+        if (HasSavedGateUp(a.saveMode)) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             const uint32_t start = uint64_t(precedingTiles) * cols % workers;
@@ -1382,7 +1382,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
             }
 #endif
         };
-        if (a.saveMode == kSaveMxFp8 && m) {
+        if (HasSavedGateUp(a.saveMode) && m) {
             const auto plan = LoadWavePlan(e, m, precedingTiles);
             const uint32_t cols = (a.ffn + 255) / 256;
             plan.ForEachDhpRow(worker, cols, uint64_t(precedingTiles) * cols % workers,
@@ -1982,7 +1982,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
         // local dX. Service ready replica or shared-home dW1 jobs using the
         // same cursor as the opportunistic borrower and final weight phase
         // (applies to both BF16 and MXFP8 shared experts).
-        if (a.balanceMap && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+        if (a.balanceMap && HasSavedGateUp(a.saveMode) && a.replaySourceX &&
             rows && (e >= a.experts / 2 || gradientTiles_.SharedHome(e))) {
             while (priorityDw1_) {
                 if (!CanRunReadyDw1Tile(true) || !priorityDw1_) break;
@@ -2180,9 +2180,11 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
         const auto dz1 = MegaMoeSharedBF16::Offset(s.mxDz, uint64_t(s.m) * s.f);
         const auto wt1 = MegaMoeSharedBF16::Offset(s.mxW1T, uint64_t(s.h) * s.f);
         const auto p1 = MakeParams(Addr(dz1.data), Addr(wt1.data), Addr(dz1.scale), Addr(wt1.scale),
-                                   Addr(s.dxUp), s.m, s.h, s.f);
+                                   Addr(kMergeSharedMxDx ? s.dxGate : s.dxUp), s.m, s.h, s.f);
         const uint32_t sideTiles = groups * columns;
-        const uint32_t totalDxTiles = 2U * sideTiles;
+        // A ready row includes both feature-axis dZ planes and their scales.
+        // The merged path assigns both K segments to the same core and L0C tile.
+        const uint32_t totalDxTiles = kMergeSharedMxDx ? sideTiles : 2U * sideTiles;
         const bool swizzleSide1 = groups >= 4U;
         auto mapDx = [&](uint32_t side, uint32_t rem) __aicore__ -> WeightTileCoord {
             if (side && swizzleSide1) {
@@ -2208,7 +2210,15 @@ __aicore__ inline void FusedTrain::ComputeStreamedSharedGradients(KernelGemm* sh
             const uint32_t left = s.m - row * 256, rows = left < 256 ? left : 256;
             MegaMoeTrainTimerPassiveScope group(timer_, MegaMoeTrainTimer::AIC_BW_DX, 0, row * 256, rows, col,
                                                 256, 256, 0, 0, 0x4110 + side);
-            sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+            if constexpr (kMergeSharedMxDx) {
+                // [2,M,F] and [2,H,F] are separate planes, not rows of width 2F.
+                for (uint32_t plane = 0; plane < 2U; ++plane) {
+                    sharedGemm->Run(plane ? p1 : p0, rem, row, col, 0xffffffffU, false, false, true,
+                                    plane ? MxKSegment::Last : MxKSegment::First);
+                }
+            } else {
+                sharedGemm->Run(cur, rem, row, col, 0xffffffffU, false, false, true);
+            }
             const uint32_t next = job + workers;
             if (next < totalDxTiles) {
                 const uint32_t nside = next >= sideTiles ? 1U : 0U;
@@ -2387,7 +2397,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             DataSyncBarrier<MemDsbT::ALL>();
         }
         SyncAll<false>();
-        const bool prefetchOwner = a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX &&
+        const bool prefetchOwner = a.shared.mxDy.data && HasSavedGateUp(a.saveMode) && a.replaySourceX &&
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
@@ -2403,7 +2413,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
     }
     const bool shared = a.shared.f != 0;
-    const bool replayByExpert = shared && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+    const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
     if (a.balanceMap && replayByExpert && Begin(a.experts / 2) < Total()) firstBackwardExpert_ = a.experts / 2;
     // Physical FlexBal slots use the legacy recompute replay handshake.
     const bool replayBeforeDispatch = a.saveMode == kSaveNone && a.replaySourceX && !a.balanceMap;
@@ -2462,7 +2472,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // - W1.T (matrix=0, 2x larger) offloads to AIV0 spare-QP async UDMA GET right after
         //   PrepareSharedGradientInputs (after DispatchTiles), hidden behind SwiGLU_grad until DZ_DONE.
         if (a.balanceMap && VCore() % 2) pullWeights(splitReplicaWeights ? 1 : 2);
-        if (a.saveMode == kSaveMxFp8) PrepareWavePlans();
+        if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
         if (VCore() % 2) {
             if (replayBeforeDispatch) {
@@ -2503,6 +2513,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (!shared && !replayBeforeDispatch && VCore() % 2) DispatchTiles();
         if (shared && replayAfterDispatch && !replayByExpert)
             WaitWorkers(REPLAY_READY, 0, GetBlockNum());
+        // A lane with no gradient tile bypasses the dHp wait but still
+        // requantizes X for dW1. In recompute mode all replay producers
+        // finish before dY dispatch starts. Observe those same local cursors
+        // once, including on lanes that will not consume a single dHp tile.
+        if (replayBeforeDispatch && VCore() % 2U == 0U) {
+            WaitWorkers(REPLAY_READY, 0, GetBlockNum(), a.experts);
+        }
         uint32_t combineExpert = 0, combineSequence = 0;
         MegaMoeBalance::GradientTiles::OwnerDrain drain;
         const bool ownerPair = FlexPipeline(MegaMoeTransport::kFlexOwner) && replayByExpert &&
@@ -2564,7 +2581,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             gradientTiles_.DrainReady(drain, GetBlockNum(), earlyOwner, timer_, assistOwner ? &handoff : nullptr);
         }
         if (!a.balanceMap) {
-            const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+            const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
             const bool dxLane = OwnsDxCombine();
             constexpr uint32_t batch = 8U;
             const uint32_t workers = GetBlockNum();
@@ -2624,7 +2641,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             // Each Vector lane publishes DZ_DONE in expert order. The final
             // publication proves every dHp tile is available for the existing
             // reduction, while a different lane can still be sending dX.
-            const bool splitDxAndDp = a.saveMode == kSaveMxFp8;
+            const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
             if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
                 {
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -2771,7 +2788,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         borrowShared_ = shared && replayByExpert && a.shared.mxDy.data && a.balanceMap &&
                         !a.shared.transposeWeightGrad && UsesReplicaSchedule();
         const bool sharedUsesPersistentGemm =
-            shared && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8;
+            shared && a.shared.mxDy.data && !a.shared.recompute && HasSavedGateUp(a.saveMode);
         if (shared && !sharedUsesPersistentGemm) {
             ComputeSharedDhp();
             if (a.shared.mxDy.data) {
@@ -2833,7 +2850,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         if (a.saveMode == kSaveNone) RecomputeGateUp(replayBeforeDispatch);
         cubeSchedule200B_ = a.balanceMap && a.flexbalFastPath && a.hidden == 3584 && a.ffn == 1792 &&
                             a.world == 32 && a.experts == 16 && GetBlockNum() == 32 && !a.fp32WeightGrad &&
-                            a.shared.mxDy.data && a.saveMode == kSaveMxFp8 && a.replaySourceX && !a.dispatchBf16 &&
+                            a.shared.mxDy.data && HasSavedGateUp(a.saveMode) && a.replaySourceX && !a.dispatchBf16 &&
                             UsesReplicaSchedule() && UsesWholeDxRows() && !UsesUdmaDxHalves();
         guestPipe_ = cubeSchedule200B_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
         if (guestPipe_) {

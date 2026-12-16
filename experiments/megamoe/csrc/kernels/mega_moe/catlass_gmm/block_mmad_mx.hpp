@@ -25,6 +25,10 @@
 
 namespace Catlass::Gemm::Block {
 
+// Adjacent segments of a single output tile can use separate GM strides.
+// First owns L0C until Last issues the only FIX for this tile.
+enum class MxKSegment : uint8_t { Complete, First, Last };
+
 #if (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 
 // CATLASS MX pipeline using non-owning MegaMoE scratch buffers.
@@ -389,7 +393,8 @@ public:
               class TensorMxScaleB = EmptyClass, class TensorBias = EmptyClass>
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorB& tensorB, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
-                                   TensorBias const& tensorBias = {})
+                                   TensorBias const& tensorBias = {},
+                                   MxKSegment segment = MxKSegment::Complete)
     {
         bool weightPrimed = false;
         bool fullTilePrimed = false;
@@ -557,7 +562,9 @@ public:
         }
 
         if constexpr (!ENABLE_UNIT_FLAG) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[l0CListId]);
+            if (segment != MxKSegment::Last) {
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[l0CListId]);
+            }
         }
 
         // main loop
@@ -823,7 +830,7 @@ public:
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
                 }
 
-                bool initC = ((kL1Idx == 0) && (kL0Idx == 0));
+                bool initC = segment != MxKSegment::Last && kL1Idx == 0 && kL0Idx == 0;
                 if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
                     if (initC) {
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
@@ -844,7 +851,7 @@ public:
                 // If the unit flag is enabled, the unit flag is set according to the calculation progress
                 uint8_t unitFlag = 0b00;
                 if constexpr (ENABLE_UNIT_FLAG) {
-                    if ((kL1Idx == kL1Loop - 1) && (kL0Idx == kL0Loop - 1)) {
+                    if (segment != MxKSegment::First && kL1Idx == kL1Loop - 1 && kL0Idx == kL0Loop - 1) {
                         unitFlag = 0b11;
                     } else {
                         unitFlag = 0b10;
@@ -882,6 +889,9 @@ public:
             }
         }
 
+        // Both data and scale stages have retired. Keep the same accumulator
+        // for the next K segment, including when the F tile has a short tail.
+        if (segment == MxKSegment::First) return;
         // copy block out
         if constexpr (!ENABLE_UNIT_FLAG) {
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);

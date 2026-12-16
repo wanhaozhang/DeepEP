@@ -129,7 +129,16 @@ if(api_header)
     list(APPEND megamoe_device_flags "-DASCENDC_API_VERSION=${api_version}")
 endif()
 
-file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
+# Reconfigure only invalidates an entry if its actual options changed.
+function(megamoe_device_object object source)
+    set(launcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_device.py")
+    file(GENERATE OUTPUT "${object}.flags" CONTENT "${BISHENG}\n${ARGN}\n")
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${Python_EXECUTABLE}" "${launcher}" "${object}" "${source}" "${BISHENG}" ${ARGN}
+        DEPENDS "${source}" "${launcher}" "${BISHENG}" "${object}.flags"
+        DEPFILE "${object}.d" VERBATIM)
+endfunction()
+
 # Only the two W8A8 training entries use these policies. Inference and BF16
 # still compile with their existing matrix and pipeline policies.
 set(baseline_device_flags ${megamoe_device_flags})
@@ -149,18 +158,14 @@ foreach(entry IN LISTS megamoe_entries)
     endif()
     set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/${entry}.cpp")
     set(object "${CMAKE_CURRENT_BINARY_DIR}/${entry}.o")
-    add_custom_command(OUTPUT "${object}"
-        COMMAND "${BISHENG}" ${entry_flags} -c "${entry_source}" -o "${object}"
-        DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
+    megamoe_device_object("${object}" "${entry_source}" ${entry_flags})
     list(APPEND megamoe_objects "${object}")
 endforeach()
 
 set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
 set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
-add_custom_command(OUTPUT "${optimized_object}"
-    COMMAND "${BISHENG}" ${baseline_device_flags}
-        -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
-    DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+megamoe_device_object("${optimized_object}" "${optimized_entry}"
+    ${baseline_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1)
 list(APPEND megamoe_objects "${optimized_object}")
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")

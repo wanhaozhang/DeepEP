@@ -6,11 +6,17 @@
 #include "catlass_gmm/mega_moe_bf16_catlass_impl.hpp"
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
+#include "stage/mega_moe_shared_saved_gate_up.hpp"
 
 namespace MegaMoeSharedBF16 {
 using namespace AscendC;
 using MegaMoeImpl::SharedBF16Args;
 using MegaMoeImpl::SharedMXPair;
+#if defined(DEEPEP_MEGAMOE_LEGACY_SHARED_HP)
+using SharedHpQuant = MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<MegaMoeTrainW8A8::SavedGateUpQuantUbLayout, true, false>;
+#else
+using SharedHpQuant = MegaMoeTrainW8A8Vec::TrainMxQuant;
+#endif
 using Row = Catlass::layout::RowMajor;
 using Col = Catlass::layout::ColumnMajor;
 using Arch = Catlass::Arch::Ascend950;
@@ -241,6 +247,9 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
     using QuantLayout = MegaMoeTrainW8A8::SavedGateUpQuantUbLayout;
     static_assert(6 * planeBytes <= QuantLayout::gateData);
     static_assert(block <= QuantLayout::kElements && block % QuantLayout::kColumns == 0);
+    using PackedTile = SavedGateUpTile<block, 6 * planeBytes>;
+    static_assert(6 * planeBytes + PackedTile::kBytes <= QuantLayout::gateData);
+    const bool packed = Backward && s.savedGateUp != 0;
     const uint64_t size = uint64_t(s.m) * s.f;
     const uint64_t stop = end < size ? end : size;
     LocalTensor<bfloat16_t> gate{TPosition::VECIN, 0, block}, up{TPosition::VECIN, planeBytes, block},
@@ -259,10 +268,19 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
         const uint16_t vectors = count / 64;  // F is an aligned BF16 GEMM width.
         MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
         MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_V, EVENT_ID0>();
-        DataCopy(gate, Plane(s.gateUp)[i], count);
-        DataCopy(up, Plane(s.gateUp)[size + i], count);
+        if (packed) {
+            PackedTile().Load(s, i, count);
+        } else {
+            DataCopy(gate, Plane(s.gateUp)[i], count);
+            DataCopy(up, Plane(s.gateUp)[size + i], count);
+        }
         if constexpr (Backward) DataCopy(grad, Plane(s.dh)[i], count);
         MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+        if constexpr (Backward) {
+            if (packed) PackedTile().Decode(gate, up, count, clipped);
+        } else {
+            if (s.savedGateUp) SavedGateUp(s).Save(gate, up, i, count, s.limit);
+        }
         __VEC_SCOPE__
         {
             for (uint16_t j = 0; j < vectors; ++j) {
@@ -323,14 +341,16 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                         Reg::Mul(gradG, gradG, sig, mask);
                         Reg::Mul(gradG, gradG, t, mask);
                     }
-                    Reg::MaskReg active;
-                    Reg::Duplicate(zero, 0.0f, mask);
-                    Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
-                    Reg::Select(gradG, gradG, zero, active);
-                    Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
-                    Reg::Select(gradU, gradU, zero, active);
-                    Reg::Compare<float, CMPMODE::GE>(active, rawU, lo, mask);
-                    Reg::Select(gradU, gradU, zero, active);
+                    if (!packed) {
+                        Reg::MaskReg active;
+                        Reg::Duplicate(zero, 0.0f, mask);
+                        Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
+                        Reg::Select(gradG, gradG, zero, active);
+                        Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
+                        Reg::Select(gradU, gradU, zero, active);
+                        Reg::Compare<float, CMPMODE::GE>(active, rawU, lo, mask);
+                        Reg::Select(gradU, gradU, zero, active);
+                    }
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, gradG, mask);
                     Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzg + off, tmp, mask);
                     Reg::Cast<bfloat16_t, float, toBF>(tmp, gradU, mask);
@@ -338,10 +358,12 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
                 }
             }
         }
+        // Only the original BF16 clipping decision can suppress a decoded gradient.
+        if (packed && clipped) PackedTile().MaskGradients(dg, du, count);
         MegaMoeImpl::SyncFuncStatic<HardEvent::V_MTE3, EVENT_ID0>();
         if constexpr (!Backward) {
             if (s.mxActivation.data) {
-                MegaMoeTrainW8A8Vec::TrainMxQuant quant;
+                SharedHpQuant quant;
                 // The tile is contiguous. Each 32-value MX group stays within one activation row.
                 quant.QuantizeOne(act, reinterpret_cast<GM_ADDR>(s.mxActivation.data),
                                   reinterpret_cast<GM_ADDR>(s.mxActivation.scale), count, count, i, true);
@@ -377,13 +399,17 @@ __aicore__ inline void Activation(const SharedBF16Args& s, uint32_t worker = Get
 
 // Two BF16 slots below the MX scratch. Keep each chunk a whole number
 // of 1024-element producer blocks so the row/scale layout stays unchanged.
-__aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, uint64_t ownBegin, uint64_t ownEnd)
+template <bool Packed>
+__aicore__ inline void ActivationBackwardAndQuantizeImpl(const SharedBF16Args& s, uint64_t ownBegin, uint64_t ownEnd)
 {
     constexpr uint32_t available = MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData;
     constexpr uint32_t block = available / (2U * 6U * sizeof(bfloat16_t) * 1024U) * 1024U;
     constexpr uint32_t slotBytes = 6U * block * sizeof(bfloat16_t);
     static_assert(block > 0 && block <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kElements);
     static_assert(2U * slotBytes <= MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::gateData);
+    // QuantizeTileSlot uses [available,totalBytes). Stage the two compressed
+    // input slots beyond that range so the original BF16 slots do not shrink.
+    using PackedTile = SavedGateUpTile<block, MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::totalBytes + 256, 2>;
     const uint64_t size = uint64_t(s.m) * s.f;
     const uint64_t stop = ownEnd < size ? ownEnd : size;
     if (ownBegin >= stop) return;
@@ -403,8 +429,12 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
         LocalTensor<bfloat16_t> up{TPosition::VECIN, base + block * 2U, block};
         LocalTensor<bfloat16_t> grad{TPosition::VECIN, base + block * 4U, block};
         WaitFlag<HardEvent::V_MTE2>(ev);
-        DataCopy(gate, Plane(s.gateUp)[pos], count);
-        DataCopy(up, Plane(s.gateUp)[size + pos], count);
+        if constexpr (Packed) {
+            PackedTile(slot).Load(s, pos, count);
+        } else {
+            DataCopy(gate, Plane(s.gateUp)[pos], count);
+            DataCopy(up, Plane(s.gateUp)[size + pos], count);
+        }
         DataCopy(grad, Plane(s.dh)[pos], count);
         SetFlag<HardEvent::MTE2_V>(ev);
     };
@@ -438,6 +468,7 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
 
         WaitFlag<HardEvent::MTE2_V>(ev);
         WaitFlag<HardEvent::MTE3_V>(ev);
+        if constexpr (Packed) PackedTile(slot).Decode(gate, up, count, clipped);
         __VEC_SCOPE__
         {
             auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -489,18 +520,25 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
                     Reg::Mul(gradG, gradG, uf, mask);
                     Reg::Mul(gradU, gradU, gf, mask);
                 }
-                Reg::MaskReg active;
-                Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
-                Reg::Select(gradG, gradG, zero, active);
-                Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
-                Reg::Select(gradU, gradU, zero, active);
-                Reg::Compare<float, CMPMODE::GE>(active, rawU, lo, mask);
-                Reg::Select(gradU, gradU, zero, active);
+                if constexpr (!Packed) {
+                    Reg::MaskReg active;
+                    Reg::Duplicate(zero, 0.0f, mask);
+                    Reg::Compare<float, CMPMODE::LE>(active, rawG, hi, mask);
+                    Reg::Select(gradG, gradG, zero, active);
+                    Reg::Compare<float, CMPMODE::LE>(active, rawU, hi, mask);
+                    Reg::Select(gradU, gradU, zero, active);
+                    Reg::Compare<float, CMPMODE::GE>(active, rawU, lo, mask);
+                    Reg::Select(gradU, gradU, zero, active);
+                }
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, gradG, mask);
                 Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzg + off, tmp, mask);
                 Reg::Cast<bfloat16_t, float, toBF>(tmp, gradU, mask);
                 Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dzu + off, tmp, mask);
             }
+        }
+        // Finish reading this slot's masks before releasing it for prefetch.
+        if constexpr (Packed) {
+            if (clipped) PackedTile(slot).MaskGradients(dg, du, count);
         }
         SetFlag<HardEvent::V_MTE2>(ev);
         if (i + 2U * block < stop) issueLoad(i + 2U * block, slot);
@@ -524,6 +562,17 @@ __aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, ui
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID3);
     SyncFunc<HardEvent::MTE3_S>();
+}
+
+// Select the saved layout once per producer slice. Keeping this uniform
+// choice outside the VF avoids a branch on each 64-element vector.
+__aicore__ inline void ActivationBackwardAndQuantize(const SharedBF16Args& s, uint64_t ownBegin, uint64_t ownEnd)
+{
+    if (s.savedGateUp) {
+        ActivationBackwardAndQuantizeImpl<true>(s, ownBegin, ownEnd);
+    } else {
+        ActivationBackwardAndQuantizeImpl<false>(s, ownBegin, ownEnd);
+    }
 }
 
 // Shared activation may reuse UB only between completed routed epilogues.
@@ -557,6 +606,7 @@ struct ActivationCursor {
             DataCopy(gate, Plane(s.gateUp)[pos], count);
             DataCopy(up, Plane(s.gateUp)[size + pos], count);
             MegaMoeImpl::SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+            if (s.savedGateUp) SavedGateUp(s).Save(gate, up, pos, count, s.limit);
             __VEC_SCOPE__
             {
                 auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
@@ -588,7 +638,7 @@ struct ActivationCursor {
                     Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(z + off, tmp, mask);
                 }
             }
-            MegaMoeTrainW8A8Vec::TrainMxQuant quant;
+            SharedHpQuant quant;
             quant.QuantizeTile(act, reinterpret_cast<GM_ADDR>(s.mxActivation.data),
                                reinterpret_cast<GM_ADDR>(s.mxActivation.scale),
                                static_cast<uint16_t>(count / 256U), 256U, 256U, pos, true);

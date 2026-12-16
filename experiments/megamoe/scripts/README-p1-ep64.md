@@ -2,6 +2,8 @@
 
 用 8 台 Ascend 950、每台 8 张卡。脚本固定 P1（1T）均衡输入，每卡 `M4096/H7168/F2560/TopK8`，8 个路由专家加 1 个共享专家，前反向融合共享专家，权重用 2D MXFP8，反向由算子重传 X。此脚本默认使用 mask 31，五段远端通信均用 UDMA。W8A8 训练在支持的双 CLOS 端口组上按端口数分配 QP。可用 `P1_UDMA_MASK` 覆盖，例如传 `12` 可复现前向全 MTE 的基线。
 
+本脚本保留上述 F2560 历史形状。路由和共享 GMM1 均保存 BF16，默认启用 `DEEPEP_MEGAMOE_W8A8_UDMA_TUNING=1` 和 `DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE=1`。同一 EP 组的所有节点使用相同设置。
+
 ## 1. 在节点 0 放好已编译的 wheel
 
 八台都进入对应的 Torch/torch_npu 环境并加载 CANN。源码使用包含 `run_p1_ep64.sh` 的同一个 `train-w8a8` 提交。下面假设源码目录和结果目录在八台可访问的 Share 上。

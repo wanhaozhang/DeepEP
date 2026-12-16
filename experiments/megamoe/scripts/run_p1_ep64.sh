@@ -104,6 +104,8 @@ export HCCL_IF_IP="$local_ip" GLOO_SOCKET_IFNAME="$iface"
 unset HCCL_SOCKET_IFNAME
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-300}"
 export SHMEM_UDMA_CONNECT_TIMEOUT_MS="${SHMEM_UDMA_CONNECT_TIMEOUT_MS:-300000}"
+export DEEPEP_MEGAMOE_W8A8_UDMA_TUNING="${DEEPEP_MEGAMOE_W8A8_UDMA_TUNING:-1}"
+export DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE="${DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE:-1}"
 export TORCH_GLOO_LAZY_INIT="${TORCH_GLOO_LAZY_INIT:-1}"
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export P1_DEEPEP_REPO="$repo"
@@ -155,7 +157,7 @@ PY
 args=(
     --seq 4096 --hidden 7168 --ffn 2560 --topk 8 --expert-per-rank 8 --seed 20260825
     --routing-mode balanced --data-profile random --max-recv-tokens 32768
-    --weight-quant 2d --save-gmm1-output mxfp8 --no-save-dispatched-x
+    --weight-quant 2d --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --no-save-dispatched-x
     --shared-expert fused --shared-backward fused --shared-precision mxfp8
     --shared-activation fsdpturbo-clipped --save-shared-gate-up
     --topk-weight-dtype bf16 --topk-weight-values bf16-rounded

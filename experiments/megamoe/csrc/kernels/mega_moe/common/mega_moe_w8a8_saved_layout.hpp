@@ -1,9 +1,22 @@
 #pragma once
 #include <cstdint>
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+#include <kernel_operator.h>
+#endif
 
 namespace MegaMoeTrainW8A8 {
 // Frozen W8A8 saved-state and UB contract. No BF16 operator dependency.
-constexpr uint32_t kSaveNone = 1, kSaveMxFp8 = 3;
+constexpr uint32_t kSaveNone = 1, kSaveBf16 = 2, kSaveMxFp8 = 3;
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#elif defined(__CCE__)
+__host__ __aicore__
+#endif
+constexpr bool HasSavedGateUp(uint32_t mode)
+{
+    return mode == kSaveBf16 || mode == kSaveMxFp8;
+}
+
 constexpr uint32_t BACKWARD_DP_PARTIAL_TILE_N = 256U;
 constexpr uint32_t SWIGLU_N_HALF = 2U;
 constexpr float kMegaMoeSwigluLimitDisabled = 3.402823466e+38F;

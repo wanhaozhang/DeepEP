@@ -35,6 +35,7 @@ def buffer(monkeypatch):
             self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True, shared=()
         ):
             calls.append((p.dtype, mode, self.before, limit))
+            self.fused_forward = bool(shared)
             if shared:
                 shared[3].fill_(7)
             out.copy_(x)
@@ -67,8 +68,9 @@ def buffer(monkeypatch):
         ):
             assert mode == self.spec[-2]
             self.replay_source = dispatch if source_replay else None
+            self.shared_state = (shared[3], recompute_shared) if shared else None
             if shared:
-                if not recompute_shared:
+                if self.fused_forward and not recompute_shared:
                     assert shared[3].eq(7).all()
                 shared[4].fill_(5)
                 shared[5].fill_(6)
@@ -93,6 +95,7 @@ def buffer(monkeypatch):
     b.num_experts = 4
     b.num_shared_experts = 0
     b.save_shared_gate_up = True
+    b.shared_gmm1_save_type = "bf16"
     b.shared_backward = None
     b.num_max_tokens_per_rank = 3
     b.num_topk = 2
@@ -135,11 +138,12 @@ def call(b, w1, w2, **kwargs):
     return y
 
 
-@pytest.mark.parametrize("save_gate_up", [False, True])
-def test_shared_weights_receive_gradients(buffer, save_gate_up):
+@pytest.mark.parametrize("shared_save_type", ["none", "bf16", "mxfp8"])
+def test_shared_weights_receive_gradients(buffer, shared_save_type):
     b, _, _ = buffer
     b.num_shared_experts = 1
-    b.save_shared_gate_up = save_gate_up
+    b.shared_gmm1_save_type = shared_save_type
+    b.save_shared_gate_up = shared_save_type != "none"
     w1, w2 = inputs(b)[-2:]
     a = torch.ones(1, 128, b.hidden, dtype=torch.bfloat16, requires_grad=True)
     down = torch.ones(1, b.hidden, 64, dtype=torch.bfloat16, requires_grad=True)
@@ -147,6 +151,132 @@ def test_shared_weights_receive_gradients(buffer, save_gate_up):
     api.bf16_mega_moe(y, w1, w2, b, a, down)
     da, db = torch.autograd.grad(y.sum(), (a, down))
     assert da.eq(5).all() and db.eq(6).all()
+
+
+@pytest.mark.parametrize("clamp, expected", [(None, 0.0), (0, 0.0), (0.5, 0.5), (10.0, 10.0)])
+def test_fused_forward_and_framework_shared_backward_use_same_clamp(buffer, clamp, expected):
+    b, calls, _ = buffer
+    b.num_shared_experts = 1
+    x, _, w1, w2 = inputs(b)
+    sw1 = torch.ones(1, 128, b.hidden, dtype=torch.bfloat16, requires_grad=True)
+    sw2 = torch.ones(1, b.hidden, 64, dtype=torch.bfloat16, requires_grad=True)
+    limits = []
+
+    def shared_backward(source, gate_up_weight, down_weight, saved, dy, limit):
+        limits.append(limit)
+        # The plan double writes 7 before clamp, even when the limit is smaller.
+        assert saved.dtype == torch.bfloat16 and saved.eq(7).all()
+        return lambda: (torch.zeros_like(source), torch.ones_like(gate_up_weight), torch.ones_like(down_weight))
+
+    b.shared_backward = shared_backward
+    y = call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2, activation_clamp=clamp)
+    b.shared_backward = None
+    torch.autograd.grad(y.sum(), (x, sw1, sw2))
+    assert calls[-1][-1] == expected
+    assert limits == [expected]
+
+
+@pytest.mark.parametrize("mode", ["bf16", "mxfp8", "none"])
+@pytest.mark.parametrize("framework_backward", [False, True])
+def test_framework_shared_forward(buffer, monkeypatch, mode, framework_backward):
+    from deep_ep_experimental.megamoe import _w8a8
+
+    def quantize(raw):
+        return raw.to(torch.float8_e4m3fn), torch.full((2, 3, 2), 127, dtype=torch.uint8)
+
+    monkeypatch.setattr(_w8a8, "_quantize", quantize)
+    b, calls, plans = buffer
+    b.num_shared_experts = 1
+    b.shared_gmm1_save_type = mode
+    b.save_shared_gate_up = mode != "none"
+    b.save_dispatched_x = False
+    x, _, w1, w2 = inputs(b)
+    sw1 = torch.ones(1, 128, b.hidden, dtype=torch.bfloat16, requires_grad=True)
+    sw2 = torch.ones(1, b.hidden, 64, dtype=torch.bfloat16, requires_grad=True)
+    raw = torch.full((2, 64, 3), 0.5, dtype=torch.bfloat16).transpose(1, 2)
+    raw[0, 0, 0], raw[1, 0, 0] = 7, -7
+    events = []
+
+    def forward(source, a, down, save, *, limit=10):
+        assert not calls and save == (mode != "none")
+        events.append(("start", limit))
+
+        def finish():
+            assert len(calls) == 1 and not plans[-1].fused_forward
+            events.append(("join", limit))
+            return torch.full_like(source, 2), raw if save else None
+
+        return finish
+
+    def backward(source, a, down, saved, dy, limit):
+        events.append(("backward", limit))
+        if mode == "none":
+            assert saved is None
+        elif mode == "bf16":
+            assert saved.is_contiguous() and torch.equal(saved, raw)
+        else:
+            assert saved[0, 0, 0] == float("inf") and saved[1, 0, 0] == -float("inf")
+            assert saved[0, 0, 1] == 0.5
+        return lambda: (dy, torch.full_like(a, 5), torch.full_like(down, 6))
+
+    b.shared_forward = forward
+    b.shared_backward = backward if framework_backward else None
+    counts = torch.zeros(2, dtype=torch.int32)
+    y = call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2,
+             cumulative_local_expert_recv_stats=counts, activation_clamp=0.5)
+    assert y.eq(3).all() and counts.tolist() == [7, 7]
+    b.shared_forward = b.shared_backward = None  # The graph retains this microbatch's providers.
+    dx, da, db = torch.autograd.grad(y.sum(), (x, sw1, sw2))
+    assert dx.eq(2 if framework_backward else 1).all() and da.eq(5).all() and db.eq(6).all()
+    assert plans[-1].replay_source.data_ptr() == x.data_ptr()
+    assert events == [("start", 0.5), ("join", 0.5)] + ([("backward", 0.5)] if framework_backward else [])
+    if framework_backward:
+        assert plans[-1].shared_state is None
+    else:
+        state, recompute = plans[-1].shared_state
+        assert recompute == (mode == "none") and state.is_contiguous()
+        if mode == "mxfp8":
+            assert state.dtype == torch.uint8 and state.numel() == 6 * 78
+        elif mode == "bf16":
+            assert torch.equal(state, raw)
+        else:
+            assert state.shape == raw.shape and state.dtype == raw.dtype
+
+
+@pytest.mark.parametrize("training", [False, True])
+def test_framework_shared_forward_no_grad(buffer, training):
+    b, _, plans = buffer
+    b.need_grad, b.num_shared_experts = training, 1
+    x, _, w1, w2 = inputs(b, grad=False)
+    sw1 = x.new_ones((1, 128, b.hidden))
+    sw2 = x.new_ones((1, b.hidden, 64))
+
+    def provider(source, a, down, save, limit=10):
+        assert not save and limit == 0
+        return lambda: (source, None)
+
+    b.shared_forward = provider
+    with torch.no_grad():
+        y = call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2)
+    assert y.eq(2).all() and not plans[-1].fused_forward
+
+
+def test_framework_shared_forward_rejects_invalid_results(buffer):
+    b, calls, _ = buffer
+    b.num_shared_experts = 1
+    x, _, w1, w2 = inputs(b)
+    shared = dict(shared_l1_weights=x.new_ones((1, 128, b.hidden)),
+                  shared_l2_weights=x.new_ones((1, b.hidden, 64)))
+    b.shared_forward = lambda *args: None
+    with pytest.raises(TypeError, match="callable"):
+        call(b, w1, w2, **shared)
+    assert not calls
+    b.shared_forward = lambda *args: lambda: (x[:1], None)
+    with pytest.raises(ValueError, match="output"):
+        call(b, w1, w2, **shared)
+    b.shared_forward = lambda *args: lambda: (x, None)
+    with pytest.raises(ValueError, match="pre-clamp"):
+        call(b, w1, w2, **shared)
 
 
 def test_public_signature_and_export():

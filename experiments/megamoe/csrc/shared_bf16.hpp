@@ -105,7 +105,20 @@ struct SharedBF16Launch {
             args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
             args.w2 = input(2, {1, h, f}, "shared_l2_weights");
         }
-        args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
+        const auto& saved = tensors[3];
+        if (saved.defined() && saved.scalar_type() == torch::kUInt8) {
+            CheckTensor(saved, 1, "shared MXFP8 Gate/Up");
+            const int64_t elements = m * f;
+            const int64_t bytes = 2 * elements + 2 * (elements / 32) + (limit > 0 ? 3 * (elements / 8) : 0);
+            TORCH_CHECK(!recompute && saved.device() == like.device() && saved.numel() == bytes,
+                        "Invalid shared MXFP8 Gate/Up state for the current shape, clamp or recompute mode");
+            inputs.RecordIfForeign(saved);
+            args.savedGateUp = reinterpret_cast<uint64_t>(saved.data_ptr());
+            // The forward projections and activation still consume BF16. Backward decodes straight into UB.
+            if (!backward) args.gateUp = temp({2, m, f});
+        } else {
+            args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
+        }
         if (!mx || backward) args.activation = temp({m, f});
         if (backward) {
             args.dy = reinterpret_cast<uint64_t>(like.data_ptr());

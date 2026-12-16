@@ -39,11 +39,6 @@ static constexpr AscendC::Reg::CastTrait kBackwardCastFP32ToBF16 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
     AscendC::RoundMode::CAST_RINT};
 
-// Amplifier for the clamp range indicator: |raw - clamped| is exactly zero
-// for unclamped elements, so multiplying by this scale saturates any nonzero
-// difference before min(1, .) turns it into a clean 0/1 mask.
-static constexpr float kClampMaskScale = 1.0e30F;
-
 // Decode rows of E4M3FN with one E8M0 scale per 32 features. Short GM
 // scale rows are padded to the 32-byte DMA alignment in UB.
 __aicore__ inline void DecodeMxFp8Rows(AscendC::LocalTensor<int8_t> dataTile, AscendC::LocalTensor<int8_t> scaleTile,
@@ -126,7 +121,6 @@ public:
         uint32_t savedGateUpMode{MegaMoeTrainW8A8::kSaveNone};
         uint32_t topkWeightType{0};
         bool aggressivePipe{true};
-        bool fuseUnclippedDp{false};
     };
 
     using Params = Arguments;
@@ -235,40 +229,49 @@ public:
         // other two work tiles. In save=none they come from current-backward
         // recompute GM; saved modes read forward-persistent GM instead.
         SyncFunc<AscendC::HardEvent::V_MTE2>();
-        // Load gate/up while dHp remains in the Fixpipe-produced first tile.
-        LoadGateUpTiles(rowBase_ + mLoc, nLoc, singleM, singleN, l0cOutUbSecond_, extraA_);
+        const bool fusedDp = HpConsumer::enabled && !StoreGradZ && params_.dpLow != nullptr &&
+                             rowStrideInPlane == singleN && singleN % 64U == 0 &&
+                             (params_.savedGateUpMode != MegaMoeTrainW8A8::kSaveNone || singleN == 256U);
+        // dHp stays in tile 0. The streamed path loads the first Gate/Up stripe
+        // here and fills the remaining (disjoint) rows during dP computation.
+        const bool streamRaw = fusedDp && params_.aggressivePipe && singleM > kDecodeRows &&
+                               params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveBf16;
+        LoadGateUpTiles(rowBase_ + mLoc, nLoc, streamRaw ? kDecodeRows : singleM, singleN,
+                        l0cOutUbSecond_, extraA_);
 
         if constexpr (HpConsumer::enabled && !StoreGradZ) {
-            const bool clipped = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
-            const bool fusedDp = params_.dpLow != nullptr && params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 &&
-                                 (clipped || params_.fuseUnclippedDp) && rowStrideInPlane == singleN &&
-                                 singleN % 64U == 0;
             if (fusedDp) {
-                if (clipped) {
+                if (params_.swigluLimit == kMegaMoeSwigluLimitDisabled) {
+                    // Reuse the unweighted activation for dP even without a clip mask.
+                    SaveDpProducts<true, false, false>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane,
+                                                       streamRaw);
+                } else if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8) {
                     SaveDpProducts<true>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
                     AscendC::PipeBarrier<PIPE_V>();
                     ApplySavedClipGradientMask(singleM, singleN, rowStrideInPlane);
                 } else {
-                    // Keep the unrounded h in registers for dHp*h, then round
-                    // only Hp=h*p. Never read the absent saved clip masks.
-                    SaveDpProducts<true, false>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
+                    SaveDpProducts<true, true>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane, streamRaw);
                 }
                 SyncFunc<AscendC::HardEvent::V_MTE2>();
                 SyncFunc<AscendC::HardEvent::V_MTE3>();
                 consumeHp.template operator()<true>(extraA_, singleM, singleN, rowStrideInPlane);
                 return;
             }
-            if (params_.dpLow != nullptr) {
+            if (params_.dpLow != nullptr && params_.savedGateUpMode != MegaMoeTrainW8A8::kSaveNone) {
                 SaveDpProducts(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
             }
 
-            if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 && rowStrideInPlane == singleN &&
+            if (MegaMoeTrainW8A8::HasSavedGateUp(params_.savedGateUpMode) && rowStrideInPlane == singleN &&
                 singleN % 64U == 0) {
-                // Keep Hp, dGate and dUp in separate UB planes. Consume the clip masks before Hp reuses their scratch.
+                // Keep Hp, dGate and dUp in separate UB planes until token quantization.
                 if (params_.swigluLimit == kMegaMoeSwigluLimitDisabled) {
                     ComputeContiguousGrad<true>(singleM, singleN);
-                } else {
+                } else if (params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8) {
                     ComputeSwigluGradImpl<true, true>(singleM, singleN, rowStrideInPlane);
+                } else {
+                    // Saved BF16 contains the raw projection. Derive the gradient
+                    // mask from it before overwriting Gate/Up with dUp/Hp.
+                    ComputeSwigluGradImpl<false, true>(singleM, singleN, rowStrideInPlane);
                 }
                 SyncFunc<AscendC::HardEvent::V_MTE2>();
                 SyncFunc<AscendC::HardEvent::V_MTE3>();
@@ -455,7 +458,9 @@ private:
             return;
         }
         const int64_t index = static_cast<int64_t>(rowStart) * outputF_ + nLoc;
-        CopyPlaneTileToUb(gatePlaneGm_, index, singleM, singleN, outputF_, gateDst);
+        // Gate and Up occupy disjoint tiles. Issue both on MTE2 before
+        // waiting for the pair, keeping the caller's V -> MTE2 reuse fence.
+        CopyPlaneTileToUb<false>(gatePlaneGm_, index, singleM, singleN, outputF_, gateDst);
         CopyPlaneTileToUb(upPlaneGm_, index, singleM, singleN, outputF_, upDst);
     }
 
@@ -556,6 +561,7 @@ private:
         }
     }
 
+    template <bool WaitForVector = true>
     __aicore__ inline void CopyPlaneTileToUb(const AscendC::GlobalTensor<bfloat16_t>& srcPlane, int64_t index,
                                              uint32_t singleM, uint32_t singleN, uint32_t planeWidth,
                                              AscendC::LocalTensor<bfloat16_t>& dstUb)
@@ -565,12 +571,14 @@ private:
                                               static_cast<uint32_t>((planeWidth - singleN) * sizeof(bfloat16_t)), 0, 0};
         AscendC::DataCopyPadExtParams<bfloat16_t> padParams{false, 0U, 0U, 0U};
         AscendC::DataCopyPad(dstUb, srcPlane[index], copyParams, padParams);
-        SyncFunc<AscendC::HardEvent::MTE2_V>();
+        if constexpr (WaitForVector) {
+            SyncFunc<AscendC::HardEvent::MTE2_V>();
+        }
     }
 
-    template <bool WithGrad = false, bool Clip = true>
+    template <bool WithGrad = false, bool RawGateUp = false, bool Clip = true>
     __aicore__ inline void SaveDpProducts(uint32_t rowStart, uint32_t nLoc, uint32_t singleM, uint32_t singleN,
-                                          uint32_t rowStrideInPlane)
+                                          uint32_t rowStrideInPlane, bool streamRaw = false)
     {
         AscendC::GlobalTensor<float> low, high;
         low.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params_.dpLow));
@@ -582,7 +590,7 @@ private:
             if (!params_.aggressivePipe) {
                 for (uint32_t r = 0; r < singleM; r += kDecodeRows) {
                     const uint16_t take = singleM - r < kDecodeRows ? singleM - r : kDecodeRows;
-                    ComputeContiguousGrad<true, true, Clip>(take, singleN, r, 0);
+                    ComputeContiguousGrad<true, true, RawGateUp, Clip>(take, singleN, r, 0);
                     SyncFunc<AscendC::HardEvent::V_MTE3>();
                     AscendC::DataCopyExtParams p{take, half * 4, half / 8, (outputF_ / 2 - half) * 4, 0};
                     const uint64_t off = ((uint64_t(rowStart + r) * outputF_) + nLoc) / 2;
@@ -600,11 +608,25 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
             uint32_t slot = 0U;
             for (uint32_t r = 0U; r < singleM; r += kDpRows, slot ^= 1U) {
+                if (streamRaw && slot == 0U) {
+                    // One 32-row load covers two 16-row dP slots. Wait only at
+                    // the first consumer, then prefetch into untouched rows.
+                    if (r != 0U) SyncFunc<AscendC::HardEvent::MTE2_V>();
+                    const uint32_t next = r + kDecodeRows;
+                    if (next < singleM) {
+                        const uint32_t rows = singleM - next < kDecodeRows ? singleM - next : kDecodeRows;
+                        const int64_t index = int64_t(rowStart + next) * outputF_ + nLoc;
+                        auto gate = l0cOutUbSecond_[next * singleN];
+                        auto up = extraA_[next * singleN];
+                        CopyPlaneTileToUb<false>(gatePlaneGm_, index, rows, singleN, outputF_, gate);
+                        CopyPlaneTileToUb<false>(upPlaneGm_, index, rows, singleN, outputF_, up);
+                    }
+                }
                 const uint16_t take = static_cast<uint16_t>(singleM - r < kDpRows ? singleM - r : kDpRows);
                 const auto ev = slot ? EVENT_ID3 : EVENT_ID2;
                 const uint32_t elemOff = slot * kDpSlotElems;
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
-                ComputeContiguousGrad<true, true, Clip>(take, singleN, r, elemOff);
+                ComputeContiguousGrad<true, true, RawGateUp, Clip>(take, singleN, r, elemOff);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
                 AscendC::DataCopyExtParams p{take, half * 4U, half / 8U, (outputF_ / 2U - half) * 4U, 0U};
@@ -703,9 +725,9 @@ private:
         }
     }
 
-    // Each register covers 64 consecutive columns. Emit dP products in
-    // their original column order, before multiplying by p.
-    template <bool ComputeHp = false, bool EmitDp = false, bool Clip = false>
+    // Each register covers 64 consecutive columns. Saved tiles can also
+    // emit dP products in their original column order, before multiplying by p.
+    template <bool ComputeHp = false, bool EmitDp = false, bool RawGateUp = false, bool Clip = false>
     __aicore__ inline void ComputeContiguousGrad(uint16_t mSize, uint16_t nSize, uint32_t firstRow = 0,
                                                  uint32_t dpOffset = 0)
     {
@@ -752,6 +774,7 @@ private:
                     // sigmoid(gate) = 1 / (1 + exp(-gate)).  Reg::Div only
                     // takes tensor operands, so materialize a constant 1.
                     AscendC::Reg::Duplicate(oneFp, kOne, mask);
+                    AscendC::Reg::MaskReg gateInside, upInside;
                     if constexpr (Clip) {
                         AscendC::Reg::RegTensor<float> upper, lower;
                         AscendC::Reg::Duplicate(upper, limit, mask);
@@ -759,6 +782,11 @@ private:
                         AscendC::Reg::Min(gateC, gateFp, upper, mask);
                         AscendC::Reg::Max(upC, upFp, lower, mask);
                         AscendC::Reg::Min(upC, upC, upper, mask);
+                        if constexpr (RawGateUp) {
+                            // Retain just predicates across exp/div, not the raw FP32 registers.
+                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(gateInside, gateFp, gateC, mask);
+                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(upInside, upFp, upC, mask);
+                        }
                     } else {
                         gateC = gateFp;
                         upC = upFp;
@@ -798,6 +826,15 @@ private:
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwishRounded, term, mask);
 
+                    if constexpr (RawGateUp) {
+                        // Test the pre-clamp values before reusing their UB tiles.
+                        // Exact boundary values keep their gradients. dP and Hp
+                        // above use the clipped activation, never the gradient mask.
+                        AscendC::Reg::RegTensor<float> zero;
+                        AscendC::Reg::Duplicate(zero, 0.0F, mask);
+                        AscendC::Reg::Select(dGateFp, dGateFp, zero, gateInside);
+                        AscendC::Reg::Select(dUpFp, dUpFp, zero, upInside);
+                    }
                     AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dUpOut, dUpFp, mask);
                     AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(dGateOut, dGateFp, mask);
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(dUp + offset, dUpOut,
@@ -902,7 +939,7 @@ private:
                         AscendC::Reg::RegTensor<float> oneMinusS, inner, term;
                         AscendC::Reg::RegTensor<float> dUpFp, dGateFp;
                         AscendC::Reg::RegTensor<bfloat16_t> siluBf16, gradSwishBf16;
-                        AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd, diff;
+                        AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd;
                         AscendC::Reg::RegTensor<float> limitReg, negLimitReg;
                         AscendC::Reg::RegTensor<bfloat16_t> dUpOut, dGateOut;
                         // sigmoid(gate) = 1 / (1 + exp(-gate)).  Reg::Div only
@@ -926,16 +963,13 @@ private:
                             } else {
                                 // Range indicators (1 = inside, 0 = clamped):
                                 // BF16/none use the exact raw GMM1 value.
-                                AscendC::Reg::Sub(diff, gateFp, gateC, mask);
-                                AscendC::Reg::Abs(diff, diff, mask);
-                                AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                                AscendC::Reg::Min(diff, diff, oneFp, mask);
-                                AscendC::Reg::Sub(gateInd, oneFp, diff, mask);
-                                AscendC::Reg::Sub(diff, upFp, upC, mask);
-                                AscendC::Reg::Abs(diff, diff, mask);
-                                AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                                AscendC::Reg::Min(diff, diff, oneFp, mask);
-                                AscendC::Reg::Sub(upInd, oneFp, diff, mask);
+                                AscendC::Reg::MaskReg active;
+                                AscendC::Reg::RegTensor<float> zeroInd;
+                                AscendC::Reg::Duplicate(zeroInd, 0.0F, mask);
+                                AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, gateFp, gateC, mask);
+                                AscendC::Reg::Select(gateInd, oneFp, zeroInd, active);
+                                AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, upFp, upC, mask);
+                                AscendC::Reg::Select(upInd, oneFp, zeroInd, active);
                             }
                         } else {
                             // No limit: the clamp is the identity, so alias

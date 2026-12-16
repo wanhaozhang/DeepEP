@@ -7,6 +7,11 @@
 // Modified by xixing 2026
 // Modified by guofanfeng 2026
 
+// This entry owns ordinary W8A8 inference. Keep its shared activation
+// and inline ActivationCursor separate from the W8A8 training entries.
+#define MegaMoeSharedBF16 MegaMoeBaseSharedBF16
+#define DEEPEP_MEGAMOE_LEGACY_SHARED_HP 1
+
 #if __has_include("version/asc_devkit_version.h")
 #include "version/asc_devkit_version.h"
 #endif

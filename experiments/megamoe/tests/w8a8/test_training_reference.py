@@ -45,7 +45,7 @@ def make_inputs(p_dtype):
     )
 
 
-@pytest.mark.parametrize("save_mode", ["mxfp8", "none"])
+@pytest.mark.parametrize("save_mode", ["mxfp8", "bf16", "none"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("weight_mode", ["1d", "2d"])
 def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight_mode):
@@ -108,7 +108,7 @@ def test_routed_forward_swiglu_bf16_rounding(limit):
     assert torch.equal(hp, torch.tensor([[2.640625], [-2.640625]], dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize("save_mode", ["mxfp8", "none"])
+@pytest.mark.parametrize("save_mode", ["mxfp8", "bf16", "none"])
 @pytest.mark.parametrize("weight_mode", ["1d", "2d"])
 def test_npu_training_reference(save_mode, weight_mode):
     pytest.importorskip("torch_npu")
@@ -203,17 +203,18 @@ def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
         assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
-@pytest.mark.parametrize("route_mode", ["mxfp8", "none"])
-@pytest.mark.parametrize("save_shared", [True, False])
+@pytest.mark.parametrize("route_mode", ["mxfp8", "bf16", "none"])
+@pytest.mark.parametrize("shared_save_type", ["bf16", "none", "mxfp8"])
 @pytest.mark.parametrize("framework_backward", [True, False])
 @pytest.mark.parametrize("use_prepared", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("physical", [False, True])
 def test_autograd_shared_save_and_native_replay(
-    monkeypatch, route_mode, save_shared, framework_backward, use_prepared, legacy, physical
+    monkeypatch, route_mode, shared_save_type, framework_backward, use_prepared, legacy, physical
 ):
     """The backward plan receives source X, forward routes and the matching shared state."""
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
+    save_shared = shared_save_type != "none"
     m = 3
     h = f = 64
     x = torch.ones(m, h, dtype=torch.bfloat16, requires_grad=True)
@@ -241,7 +242,7 @@ def test_autograd_shared_save_and_native_replay(
 
     def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, plan, prepared):
         assert plan is placement
-        assert save_z == (route_mode == "mxfp8") and not save_dispatch
+        assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
         routes[:, 3] = prob.detach().flatten()[route_order].float().view(torch.int32)
@@ -251,7 +252,8 @@ def test_autograd_shared_save_and_native_replay(
             counts=torch.tensor([m], dtype=torch.int32),
             offsets=torch.tensor([0, m], dtype=torch.int32),
             routes=routes,
-            gate_up=torch.zeros(m, 2 * f + 2 * (f // 32), dtype=torch.uint8),
+            gate_up=(torch.arange(2 * (m + 2) * f).view(2, m + 2, f).bfloat16() if route_mode == "bf16"
+                     else torch.zeros(m, 2 * f + 2 * (f // 32), dtype=torch.uint8)),
         )
         return state, (prepared[0].forward_pair if use_prepared else (w1, w1)), allocations
 
@@ -310,12 +312,18 @@ def test_autograd_shared_save_and_native_replay(
             assert [w.data_ptr() for w in weights] == [w.data_ptr() for w in expected]
         else:
             assert [tuple(w.shape) for w in weights[:4]] == [(1, h, 2 * f)] * 2 + [(1, f, h)] * 2
-        assert bool(z) == (route_mode == "mxfp8")
+        assert len(z) == {"mxfp8": 1, "bf16": 2, "none": 0}[route_mode]
+        if route_mode == "bf16":
+            assert all(t.dtype == torch.bfloat16 and t.shape == (m, f) and t.is_contiguous() for t in z)
+            assert z[1][0, 0] == (m + 2) * f
         if framework_backward:
             assert not shared
         else:
             assert recompute == (not save_shared) and shared[0].data_ptr() == x.data_ptr()
-            assert tuple(shared[3].shape) == (2, m, f)
+            if shared_save_type == "mxfp8":
+                assert shared[3].dtype == torch.uint8 and shared[3].shape == (2 * m * f + m * f // 16,)
+            else:
+                assert tuple(shared[3].shape) == (2, m, f)
             if save_shared:
                 assert (shared[3] == 42).all()
             assert shared[4].dtype == shared[5].dtype == dw_dtype
@@ -340,7 +348,9 @@ def test_autograd_shared_save_and_native_replay(
     def start_external(source, w1, w2, z, dy, limit):
         assert source.data_ptr() == x.data_ptr()
         assert (z is not None) == save_shared
-        if save_shared:
+        if shared_save_type == "mxfp8":
+            assert z.shape == (2, m, f) and z.dtype == torch.bfloat16
+        elif save_shared:
             assert (z == 42).all()
         return lambda: (torch.ones_like(source), torch.full_like(w1, 4), torch.full_like(w2, 5))
 
@@ -357,6 +367,8 @@ def test_autograd_shared_save_and_native_replay(
         _udma_stages=0,
         _gradient_epoch=0,
         _balance_offset=128,
+        _p1_udma_replica_pipeline=False,
+        shared_gmm1_save_type=shared_save_type,
         dispatch_rebuilder=None,
         save_shared_gate_up=save_shared,
         shared_precision="bf16",
@@ -407,16 +419,17 @@ def test_autograd_shared_save_and_native_replay(
 
 
 
-@pytest.mark.parametrize("route_mode", ["mxfp8", "none"])
-@pytest.mark.parametrize("save_shared", [True, False])
+@pytest.mark.parametrize("route_mode", ["mxfp8", "bf16", "none"])
+@pytest.mark.parametrize("shared_save_type", ["bf16", "none", "mxfp8"])
 @pytest.mark.parametrize("shared_mode", ["callback", "bf16", "mxfp8", "prepared"])
 @pytest.mark.parametrize("use_prepared", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_native_autograd_shared_save_and_native_replay(
-    monkeypatch, route_mode, save_shared, shared_mode, use_prepared, legacy
+    monkeypatch, route_mode, shared_save_type, shared_mode, use_prepared, legacy
 ):
     """The backward plan receives source X, forward routes and the matching shared state."""
     op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    save_shared = shared_save_type != "none"
     framework_backward = shared_mode == "callback"
     prepared_shared = None
     shared_block_inputs = []
@@ -436,7 +449,7 @@ def test_native_autograd_shared_save_and_native_replay(
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
     def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared):
-        assert save_z == (route_mode == "mxfp8") and not save_dispatch
+        assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
         routes[:, 3] = prob.detach().flatten()[route_order].float().view(torch.int32)
@@ -447,7 +460,8 @@ def test_native_autograd_shared_save_and_native_replay(
         state = SimpleNamespace(
             counts=torch.tensor([m], dtype=torch.int32),
             routes=routes,
-            gate_up=torch.zeros(m, 2 * f + 2 * (f // 32), dtype=torch.uint8),
+            gate_up=(torch.arange(2 * (m + 2) * f).view(2, m + 2, f).bfloat16() if route_mode == "bf16"
+                     else torch.zeros(m, 2 * f + 2 * (f // 32), dtype=torch.uint8)),
         )
         return state, (prepared[0].forward_pair if use_prepared else (w1, w1)), allocations
 
@@ -493,12 +507,18 @@ def test_native_autograd_shared_save_and_native_replay(
             assert [w.data_ptr() for w in weights] == [w.data_ptr() for w in expected]
         else:
             assert [tuple(w.shape) for w in weights[:4]] == [(1, h, 2 * f)] * 2 + [(1, f, h)] * 2
-        assert bool(z) == (route_mode == "mxfp8")
+        assert len(z) == {"mxfp8": 4, "bf16": 2, "none": 0}[route_mode]
+        if route_mode == "bf16":
+            assert all(t.dtype == torch.bfloat16 and t.shape == (m, f) and t.is_contiguous() for t in z)
+            assert z[1][0, 0] == (m + 2) * f
         if framework_backward:
             assert not shared
         else:
             assert recompute == (not save_shared) and shared[0].data_ptr() == x.data_ptr()
-            assert tuple(shared[3].shape) == (2, m, f)
+            if shared_save_type == "mxfp8":
+                assert shared[3].dtype == torch.uint8 and shared[3].shape == (2 * m * f + m * f // 16,)
+            else:
+                assert tuple(shared[3].shape) == (2, m, f)
             if save_shared:
                 assert (shared[3] == 42).all()
             if prepared_shared is not None:
@@ -577,7 +597,9 @@ def test_native_autograd_shared_save_and_native_replay(
     def start_external(source, w1, w2, z, dy, limit):
         assert source.data_ptr() == x.data_ptr()
         assert (z is not None) == save_shared
-        if save_shared:
+        if shared_save_type == "mxfp8":
+            assert z.shape == (2, m, f) and z.dtype == torch.bfloat16
+        elif save_shared:
             assert (z == 42).all()
         return lambda: (torch.ones_like(source), torch.full_like(w1, 4), torch.full_like(w2, 5))
 
@@ -594,6 +616,7 @@ def test_native_autograd_shared_save_and_native_replay(
         _udma_stages=0,
         dispatch_rebuilder=None,
         save_shared_gate_up=save_shared,
+        shared_gmm1_save_type=shared_save_type,
         shared_precision="mxfp8" if shared_mode in ("mxfp8", "prepared") else "bf16",
         shared_backward=start_external if framework_backward else None,
         gmm1_save_type=route_mode,

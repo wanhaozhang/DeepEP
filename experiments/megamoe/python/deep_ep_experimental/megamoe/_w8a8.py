@@ -3,14 +3,14 @@
 
 """Autograd and per-call state for the W8A8 training path."""
 
-import math
 from typing import NamedTuple
 
 import torch
 from torch.autograd.function import once_differentiable
 
 from .api import _extension, _routed_weight_layout
-from .validation import resolve_weight_grad_dtype, validate_weight_grad_out as _validate_weight_grad_out
+from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
+from .validation import resolve_weight_grad_dtype, training_clamp, validate_weight_grad_out as _validate_weight_grad_out
 
 
 def _quantize(value):
@@ -282,6 +282,8 @@ def shared_expert_backward(x, w1, w2, gate_up, dy, activation):
         up = up.detach().requires_grad_()
         hp = activation(gate.float(), up.float()).bfloat16()
         dg, du = torch.autograd.grad(hp, (gate, up), dh)
+        # A compressed callback state with a non-BF16 clamp uses FP32 boundary values.
+        dg, du = dg.bfloat16(), du.bfloat16()
     dw2 = _shared_matmul(_token_operand(dy), _token_operand(hp.detach()))
     xt = _token_operand(x)
     dw1 = torch.cat([_shared_matmul(_token_operand(dz), xt) for dz in (dg, du)])
@@ -373,6 +375,8 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
 
 def _saved_gate_up_planes(raw, rows, ffn, limit):
     # Planes are capacity-strided; autograd keeps their active row prefix.
+    if raw.dtype == torch.bfloat16:
+        return raw[0, :rows], raw[1, :rows]
     capacity = raw.shape[0]
     widths = (ffn, ffn, ffn // 32, ffn // 32) + ((ffn // 8,) * 3 if limit else ())
     pieces = raw.view(-1).split([capacity * width for width in widths])
@@ -509,8 +513,10 @@ class W8A8Function(torch.autograd.Function):
         external_forward = getattr(owner, "shared_forward", None)
         finish_forward = None
         if sw1 is not None and external_forward is not None:
-            finish_forward = external_forward(x, sw1, sw2, owner.save_shared_gate_up)
-        shared = () if finish_forward is not None else _shared_forward_inputs(x, sw1, sw2, owner, prepared_shared)
+            finish_forward = start_shared_forward(external_forward, x, sw1, sw2, owner.save_shared_gate_up, limit)
+        shared = () if sw1 is None or finish_forward is not None else _shared_forward_inputs(
+            x, sw1, sw2, owner, prepared_shared, owner.shared_gmm1_save_type, limit
+        )
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
@@ -523,15 +529,16 @@ class W8A8Function(torch.autograd.Function):
             w2,
             out,
             limit,
-            not recompute,
+            owner.gmm1_save_type,
             owner.save_dispatched_x,
             capture is not None,
             shared,
             prepared,
         )
         if finish_forward is not None:
-            sy, shared_z = finish_forward()
-            out.copy_((out.float() + sy.float()).to(out.dtype))
+            shared_z = finish_shared_forward(
+                finish_forward, out, sw2.numel() // x.shape[-1], owner.shared_gmm1_save_type, limit
+            )
         if capture is not None:
             capture.forward = state.timer
         offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
@@ -604,7 +611,8 @@ class W8A8Function(torch.autograd.Function):
         source = dispatch if shared_x is None else shared_x
         finish_shared = None
         if sw1 is not None and ctx.shared_backward is not None:
-            finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
+            external_z = callback_gate_up(shared_z, source.shape[0], ctx.limit)
+            finish_shared = ctx.shared_backward(source, sw1, sw2, external_z, dy, ctx.limit)
         capture = ctx.capture
         runtime = owner._runtime
         destinations = ctx.weight_grad_out
@@ -739,10 +747,10 @@ def validate_inputs(buffer, bs, x, ids, p):
     return match
 
 
-def _shared_forward_inputs(x, w1, w2, owner, prepared_shared):
+def _shared_forward_inputs(x, w1, w2, owner, prepared_shared, save_type="none", limit=0.0):
     if w1 is None:
         return ()
-    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.numel() // x.shape[-1])))
+    state = (x, w1, w2, shared_buffer(x, w2.numel() // x.shape[-1], save_type, limit))
     if prepared_shared is not None:
         caller = torch.npu.current_stream(x.device)
         if caller != prepared_shared.stream:
@@ -784,9 +792,7 @@ def validate_shared(buffer, sw1, sw2, match, prepared_shared):
 
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
         weight_grad_dtype=None, weight_grad_out=None, prepared_shared=None, backward_weights_provider=None):
-    limit = 0.0 if activation_clamp is None else float(activation_clamp)
-    if not math.isfinite(limit) or not 0 <= limit <= torch.finfo(torch.float32).max:
-        raise ValueError("activation_clamp must be a finite, nonnegative FP32 value")
+    limit = training_clamp(activation_clamp)
     bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
     runtime = buffer._runtime
     e = buffer.num_experts // runtime.world_size
@@ -858,15 +864,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
-            finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
+            finish = None
+            if sw1 is not None and provider is not None:
+                finish = start_shared_forward(provider, x, sw1, sw2, False, limit)
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, prepared_shared)
             state, _, _ = _launch_forward(
-                buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, prepared
+                buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, prepared
             )
             counts = state.counts
             if finish is not None:
-                sy, _ = finish()
-                y.copy_((y.float() + sy.float()).to(y.dtype))
+                finish_shared_forward(finish, y, sw2.numel() // x.shape[-1], "none", limit)
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)

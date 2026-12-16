@@ -81,7 +81,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     // DispatchTiles assigns a single source per band when every peer has a dedicated lane.
     // Match the X prefetch limit. Keep the original segmentation on mixed-peer teams.
     const bool wideDy = paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
-                        !a.dispatchBf16 && a.saveMode == kSaveMxFp8 && !a.dispatchQpPlan && a.world <= GetBlockNum();
+                        !a.dispatchBf16 && HasSavedGateUp(a.saveMode) && !a.dispatchQpPlan && a.world <= GetBlockNum();
     const uint32_t mapBatch = (wideDy ? kDispatchMapElements : 768U) / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
@@ -162,7 +162,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             // Both input slots end before the quantization scratch at 128 KiB.
             constexpr uint32_t secondSlot = 68 * 1024;
             constexpr uint32_t slotElements = (128 * 1024 - secondSlot) / sizeof(bfloat16_t);
-            const bool prefetch = a.saveMode == kSaveMxFp8 && a.hidden <= slotElements;
+            const bool prefetch = HasSavedGateUp(a.saveMode) && a.hidden <= slotElements;
             const uint32_t batchLimit = (prefetch ? slotElements : 32768) / a.hidden;
             const uint32_t prefetchRows = remote ? (batchLimit + 1U) / 2U : batchLimit;
             const auto loadRows = [&](LocalTensor<bfloat16_t> input, uint32_t row, uint32_t batch) __aicore__ {

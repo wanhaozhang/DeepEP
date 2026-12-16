@@ -39,7 +39,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 15:
+    if getattr(extension, "api_protocol", None) != 16:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -153,6 +153,7 @@ class SymmBuffer:
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
         save_shared_gate_up: bool = True,
+        shared_gmm1_save_type: str | None = None,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
         shared_weight_quant: Literal["1d", "2d"] = "1d",
@@ -199,10 +200,18 @@ class SymmBuffer:
         qp_weights = ()
         auto_qps = 0
         if gmm1_save_type is None:
-            gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
+            gmm1_save_type = "bf16"
         error = None
         placement_cost = None
         try:
+            if shared_gmm1_save_type is None:
+                shared_gmm1_save_type = "bf16" if save_shared_gate_up else "none"
+            elif shared_gmm1_save_type not in ("bf16", "mxfp8", "none"):
+                raise ValueError("shared_gmm1_save_type must be bf16, mxfp8 or none")
+            elif not (bf16_training or w8a8_training):
+                raise ValueError("shared_gmm1_save_type requires BF16 or W8A8 training")
+            elif not save_shared_gate_up and shared_gmm1_save_type != "none":
+                raise ValueError("save_shared_gate_up=False conflicts with saving shared GMM1")
             stage_transport = bf16 or mma_type == "fp8xfp8"
             udma_available = stage_transport and hasattr(_extension(), "training_udma_qps")
             if need_grad and udma_available:
@@ -312,8 +321,6 @@ class SymmBuffer:
                     )
                 integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
             elif w8a8_training:
-                if gmm1_save_type not in {"mxfp8", "none"}:
-                    raise ValueError("W8A8 training supports gmm1_save_type=mxfp8 or none")
                 if max_recv_tokens is not None:
                     integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
             elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
@@ -321,14 +328,14 @@ class SymmBuffer:
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
             qp_weight_path = (w8a8_training and udma_stages & (1 << 3) and
-                              gmm1_save_type == "mxfp8" and not dispatch_bf16)
+                              gmm1_save_type != "none" and not dispatch_bf16)
             if isinstance(backward_dispatch_qp_weights, str) and backward_dispatch_qp_weights == "auto":
                 if qp_weight_path and 0 < ranks_per_node < size:
                     qp_count = _extension().training_udma_qps()
                     auto_qps = qp_count if size > qp_count else 0
             elif backward_dispatch_qp_weights is not None:
                 if not qp_weight_path:
-                    raise ValueError("QP weights require MXFP8 Wave training with UDMA dY Dispatch")
+                    raise ValueError("QP weights require saved Gate/Up and UDMA dY Dispatch with MXFP8 transport")
                 if not 0 < ranks_per_node < size:
                     raise ValueError("QP weights require a multi-node EP group with explicit ranks_per_node")
                 qp_count = _extension().training_udma_qps()
@@ -356,7 +363,7 @@ class SymmBuffer:
             max_recv_tokens,
             debug_collectives,
             save_dispatched_x,
-            save_shared_gate_up,
+            shared_gmm1_save_type,
             dispatch_bf16,
             shared_precision,
             udma_stages,
@@ -421,7 +428,8 @@ class SymmBuffer:
         self.route_weight_before_quant = route_weight_before_quant
         self.variable_token_counts = variable_token_counts
         self.ranks_per_node = ranks_per_node
-        self.save_shared_gate_up = save_shared_gate_up
+        self.shared_gmm1_save_type = shared_gmm1_save_type
+        self.save_shared_gate_up = shared_gmm1_save_type != "none"
         self.shared_precision = "bf16" if bf16 else shared_precision
         # Bound per forward so interleaved microbatches keep their own shared backward provider.
         self.shared_backward = None
@@ -446,7 +454,7 @@ class SymmBuffer:
             self._p1_udma_replica_pipeline = (
                 udma_stages == 31 and fuse_shared_and_redispatch and not flexbal_owner_push
                 and num_shared_experts == 1 and shared_precision == "mxfp8"
-                and save_shared_gate_up and gmm1_save_type == "mxfp8"
+                and self.save_shared_gate_up and gmm1_save_type == "mxfp8"
                 and not save_dispatched_x and not dispatch_bf16
             )
             self._mx_shared_weight_planes = {}
@@ -1614,6 +1622,9 @@ def bf16_mega_moe(
 ) -> None:
     """Write BF16 y in place. Native dW defaults to FP32.
 
+    Optional sym_buffer.shared_forward(x, sw1, sw2, save, limit) returns a
+    callable yielding (shared_y, pre_clamp_gate_up). A framework forward may
+    use native shared backward or a separate sym_buffer.shared_backward.
     With autograd, weight_grad_out may supply the routed dW pair and the
     optional fused shared dW pair. PyTorch .grad keeps the parameter dtype.
     """

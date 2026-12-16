@@ -3,7 +3,8 @@
 #pragma once
 
 // One lane per hidden column. Keep the reference FP32 left fold (including
-// +0 on the first route) and both BF16 round trips before the final add.
+// +0 on the first route). Merged MX has already rounded the shared sum once.
+template <bool Merged>
 __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
                                            uint32_t hidden, uint32_t topk)
 {
@@ -28,12 +29,16 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
         Reg::Cast<bfloat16_t, float, toBf16>(routedBf, acc, mask);
         Reg::Cast<float, bfloat16_t, toFloat>(routed, routedBf, mask);
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(gateBf, src + topk * hidden + col);
-        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(upBf, src + (topk + 1U) * hidden + col);
-        Reg::Cast<float, bfloat16_t, toFloat>(gate, gateBf, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(up, upBf, mask);
-        Reg::Add(combined, gate, up, mask);
-        Reg::Cast<bfloat16_t, float, toBf16>(sharedBf, combined, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(shared, sharedBf, mask);
+        if constexpr (Merged) {
+            Reg::Cast<float, bfloat16_t, toFloat>(shared, gateBf, mask);
+        } else {
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(upBf, src + (topk + 1U) * hidden + col);
+            Reg::Cast<float, bfloat16_t, toFloat>(gate, gateBf, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(up, upBf, mask);
+            Reg::Add(combined, gate, up, mask);
+            Reg::Cast<bfloat16_t, float, toBf16>(sharedBf, combined, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(shared, sharedBf, mask);
+        }
         Reg::Add(result, routed, shared, mask);
         Reg::Cast<bfloat16_t, float, toBf16>(outBf, result, mask);
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, outBf, mask);
@@ -43,33 +48,37 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
 __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t worker, uint32_t workers)
 {
     // Fit two complete tokens in the original 240 KiB UB. Each slot holds
-    // [K routed rows][shared gate][shared up][output], all contiguous BF16.
+    // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
+    const bool merged = kMergeSharedMxDx && a.shared.f && a.shared.mxDy.data;
+    const uint32_t sharedRows = merged ? 1U : 2U;
     constexpr uint32_t kTokenBytes = 120U * 1024U;
     const uint32_t h = a.hidden;
     const uint32_t k = a.topk;
     if (backward && a.shared.f && k && h && h <= 8192U && h % 64U == 0U &&
-        (uint64_t(k) + 3U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
+        (uint64_t(k) + sharedRows + 1U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
         GlobalTensor<bfloat16_t> source, gate, up, dst;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(Peer(a.rank, peer.result)));
         gate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate));
-        up.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp));
+        if (!merged) {
+            up.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp));
+            up.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output));
         source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         gate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        up.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
         const uint32_t routed = k * h;
-        const uint32_t inputs = routed + 2U * h;
+        const uint32_t inputs = routed + sharedRows * h;
         auto issue = [&](uint32_t slot, uint64_t token) __aicore__ {
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kTokenBytes, inputs};
             WaitFlag<HardEvent::V_MTE2>(id);
             DataCopy(input, source[token * routed], routed);
             DataCopy(input[routed], gate[token * h], h);
-            DataCopy(input[routed + h], up[token * h], h);
+            if (!merged) DataCopy(input[routed + h], up[token * h], h);
             SetFlag<HardEvent::MTE2_V>(id);
         };
         const uint32_t stride = workers;
@@ -85,7 +94,11 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             WaitFlag<HardEvent::MTE3_V>(id);
             auto* inPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
             auto* outPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            __VEC_SCOPE__ { ReduceSharedDxToken(outPtr, inPtr, h, k); }
+            if (merged) {
+                __VEC_SCOPE__ { ReduceSharedDxToken<true>(outPtr, inPtr, h, k); }
+            } else {
+                __VEC_SCOPE__ { ReduceSharedDxToken<false>(outPtr, inPtr, h, k); }
+            }
             SetFlag<HardEvent::V_MTE2>(id);
             SetFlag<HardEvent::V_MTE3>(id);
             WaitFlag<HardEvent::V_MTE3>(id);
@@ -122,14 +135,16 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             const uint64_t offset = (uint64_t(token) * a.hidden + col) * sizeof(bfloat16_t);
             GlobalTensor<bfloat16_t> gGate, gUp;
             gGate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate + offset));
-            gUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp + offset));
             gGate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            gUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
             DataCopyPad(sharedGateBuf, gGate, DataCopyExtParams{1, n * 2, 0, 0, 0},
                         DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-            DataCopyPad(sharedUpBuf, gUp, DataCopyExtParams{1, n * 2, 0, 0, 0},
-                        DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            if (!merged) {
+                gUp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp + offset));
+                gUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                DataCopyPad(sharedUpBuf, gUp, DataCopyExtParams{1, n * 2, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            }
             SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
         }
         const bool contiguous = (tiles == 1U) && (n == a.hidden) && ((n * 2U) % 32U == 0U);
@@ -175,37 +190,48 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
         if (backward && a.shared.f) {
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             PipeBarrier<PIPE_V>();
-            __VEC_SCOPE__
-            {
-                static constexpr AscendC::Reg::CastTrait toFloat = {
-                    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
-                    AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
-                static constexpr AscendC::Reg::CastTrait toBf16 = {
-                    AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
-                    AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
-                auto* sPtr = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
-                auto* gPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(sharedGateBuf.GetPhyAddr());
-                auto* uPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(sharedUpBuf.GetPhyAddr());
-                auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
-                uint32_t remaining = n;
-                for (uint16_t i = 0; i < (n + 63U) / 64U; ++i) {
-                    auto mask = AscendC::Reg::UpdateMask<float>(remaining);
-                    AscendC::Reg::RegTensor<float> s, rf, gf, uf, shF, shRf, outF;
-                    AscendC::Reg::RegTensor<bfloat16_t> rBf, gBf, uBf, shBf, outBf;
-                    AscendC::Reg::DataCopy(s, sPtr + i * 64U);
-                    AscendC::Reg::Cast<bfloat16_t, float, toBf16>(rBf, s, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, toFloat>(rf, rBf, mask);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(gBf, gPtr + i * 64U);
-                    AscendC::Reg::Cast<float, bfloat16_t, toFloat>(gf, gBf, mask);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(uBf, uPtr + i * 64U);
-                    AscendC::Reg::Cast<float, bfloat16_t, toFloat>(uf, uBf, mask);
-                    AscendC::Reg::Add(shF, gf, uf, mask);
-                    AscendC::Reg::Cast<bfloat16_t, float, toBf16>(shBf, shF, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, toFloat>(shRf, shBf, mask);
-                    AscendC::Reg::Add(outF, rf, shRf, mask);
-                    AscendC::Reg::Cast<bfloat16_t, float, toBf16>(outBf, outF, mask);
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(dstPtr + i * 64U, outBf,
-                                                                                               mask);
+            if (merged) {
+                Cast(result, sum, RoundMode::CAST_RINT, n);
+                PipeBarrier<PIPE_V>();
+                Cast(sum, result, RoundMode::CAST_NONE, n);
+                Cast(temp, sharedGateBuf, RoundMode::CAST_NONE, n);
+                PipeBarrier<PIPE_V>();
+                Add(sum, sum, temp, n);
+                PipeBarrier<PIPE_V>();
+                Cast(result, sum, RoundMode::CAST_RINT, n);
+            } else {
+                __VEC_SCOPE__
+                {
+                    static constexpr AscendC::Reg::CastTrait toFloat = {
+                        AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
+                        AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
+                    static constexpr AscendC::Reg::CastTrait toBf16 = {
+                        AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
+                        AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
+                    auto* sPtr = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
+                    auto* gPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(sharedGateBuf.GetPhyAddr());
+                    auto* uPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(sharedUpBuf.GetPhyAddr());
+                    auto* dstPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
+                    uint32_t remaining = n;
+                    for (uint16_t i = 0; i < (n + 63U) / 64U; ++i) {
+                        auto mask = AscendC::Reg::UpdateMask<float>(remaining);
+                        AscendC::Reg::RegTensor<float> s, rf, gf, uf, shF, shRf, outF;
+                        AscendC::Reg::RegTensor<bfloat16_t> rBf, gBf, uBf, shBf, outBf;
+                        AscendC::Reg::DataCopy(s, sPtr + i * 64U);
+                        AscendC::Reg::Cast<bfloat16_t, float, toBf16>(rBf, s, mask);
+                        AscendC::Reg::Cast<float, bfloat16_t, toFloat>(rf, rBf, mask);
+                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(gBf, gPtr + i * 64U);
+                        AscendC::Reg::Cast<float, bfloat16_t, toFloat>(gf, gBf, mask);
+                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(uBf, uPtr + i * 64U);
+                        AscendC::Reg::Cast<float, bfloat16_t, toFloat>(uf, uBf, mask);
+                        AscendC::Reg::Add(shF, gf, uf, mask);
+                        AscendC::Reg::Cast<bfloat16_t, float, toBf16>(shBf, shF, mask);
+                        AscendC::Reg::Cast<float, bfloat16_t, toFloat>(shRf, shBf, mask);
+                        AscendC::Reg::Add(outF, rf, shRf, mask);
+                        AscendC::Reg::Cast<bfloat16_t, float, toBf16>(outBf, outF, mask);
+                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(dstPtr + i * 64U, outBf,
+                                                                                                   mask);
+                    }
                 }
             }
             PipeBarrier<PIPE_V>();

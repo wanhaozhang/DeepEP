@@ -134,7 +134,9 @@ public:
         params_.workspaceInfo.savedDispatchScalePtr = scales;
         params_.workspaceInfo.savedRoutesPtr = routes;
         params_.workspaceInfo.savedGateUpPtr = gateUp;
-        params_.workspaceInfo.savedPlaneRows = (uint64_t(params_.tilingData->maxOutputSize) + 31) / 32 * 32;
+        const uint64_t capacity = params_.tilingData->maxOutputSize;
+        params_.workspaceInfo.saveGateUpBf16 = params_.tilingData->saveGateUpBf16;
+        params_.workspaceInfo.savedPlaneRows = params_.tilingData->saveGateUpBf16 ? capacity : (capacity + 31) / 32 * 32;
         params_.workspaceInfo.savedClampLimit =
             params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
 #ifdef DEEPEP_MEGAMOE_UDMA

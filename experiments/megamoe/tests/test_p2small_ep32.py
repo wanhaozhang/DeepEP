@@ -1,0 +1,103 @@
+"""Offline coverage of the four-host launcher and its statistics."""
+
+import json
+import sys
+
+import pytest
+
+from experiments.megamoe.scripts import run_p2small_ep32 as launch
+from experiments.megamoe.tests.w8a8 import run_training
+
+
+NODES = ["10.0.0.4", "10.0.0.2", "10.0.0.1", "10.0.0.3"]
+
+
+def options(tmp_path, *extra):
+    return launch.arguments(["--nodes", *NODES, "--output", str(tmp_path),
+                             "--perf-wheel", "perf.whl", "--timer-wheel", "timer.whl", *extra])
+
+
+def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
+    phases = launch.plan(options(tmp_path, "--check", "--event", "--trace-ranks", "0,8,16,24"))
+    assert list(phases) == ["kernel", "event", "capture"]
+    for phase, args in phases.items():
+        monkeypatch.setattr(sys, "argv", ["run_training.py", *args, "--output", str(tmp_path)])
+        config = run_training.arguments()
+        assert (config.seq, config.hidden, config.ffn, config.topk, config.expert_per_rank) == (4096, 3584, 1792, 8, 8)
+        assert config.save_gmm1_output == config.shared_gmm1_save_type == "bf16"
+        assert config.shared_expert == config.shared_backward == "fused"
+        assert config.weight_grad_dtype == "fp32" and config.weight_grad_out and not config.save_dispatched_x
+        assert config.swiglu_limit == 10 and config.routed_scaling_factor == 2.5
+        assert all(getattr(config, stage.replace("-", "_")) == "udma" for stage in launch.STAGES)
+        assert config.timer == (phase == "capture")
+        assert config.skip == ("precision" if phase == "event" else None)
+
+
+def test_topology_and_ports(tmp_path, monkeypatch):
+    a = options(tmp_path, "--event", "--save-gmm1-output", "mxfp8", "--swiglu-limit", "0")
+    monkeypatch.setattr(launch.subprocess, "check_output", lambda *args, **kw: "2: eth2@if0 inet 10.0.0.1/24")
+    node, iface = launch.local_node(a.nodes)
+    assert (node, iface) == (2, "eth2")
+    for i, (phase, args) in enumerate(launch.plan(a).items()):
+        def probe(cmd, env, **kw):
+            assert "--node-rank=2" in cmd and "--nnodes=4" in cmd
+            assert f"--master-port={29571 + 2*i}" in cmd
+            assert env["DEEPEP_SHMEM_ENDPOINT"] == f"tcp://10.0.0.4:{29572 + 2*i}"
+            assert env["DEEPEP_MEGAMOE_LAUNCH_BARRIER"] == ("0" if phase == "event" else "1")
+            assert env["HCCL_IF_IP"] == a.nodes[2] and env["GLOO_SOCKET_IFNAME"] == iface
+            assert cmd[cmd.index("--save-gmm1-output") + 1] == "mxfp8"
+            assert float(cmd[cmd.index("--swiglu-limit") + 1]) == 0
+        monkeypatch.setattr(launch.subprocess, "run", probe)
+        launch.launch(a, phase, args, node, iface, tmp_path, tmp_path / "worker.py", {})
+
+
+def test_same_rank_pairing_and_event_boundaries():
+    rows = [
+        {"rank": 0, "kernel_ms": {"forward": [3, 2], "backward": [1, 2]}},
+        {"rank": 1, "kernel_ms": {"forward": [1, 1], "backward": [4, 2]}},
+    ]
+    for row in rows:
+        row["event_ms"] = dict(row["kernel_ms"], complete=[6, 7])
+    stats = launch.metrics(rows, "kernel_ms", 2)
+    assert stats["paired"]["p50_ms"] == 4.5
+    assert stats["paired"]["mfu_pct"] == pytest.approx(100 * 4.932501504 / 4.5)
+    assert launch.metrics(rows, "event_ms", 2)["paired"]["p50_ms"] == 6.5
+    with pytest.raises(ValueError):
+        launch.metrics(rows, "kernel_ms", 3)
+
+
+def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
+    a = options(tmp_path, "--check", "--warmup", "0", "--loops", "1")
+    phases = launch.plan(a)
+    for phase in phases:
+        path = tmp_path / phase
+        (path / "timer").mkdir(parents=True)
+        rows = []
+        for rank in range(32):
+            row = dict(rank=rank, udma_stages=31, timer_exact=True,
+                       kernel_ms={"forward": [2], "backward": [4.1 if rank == 9 else 4]},
+                       bitwise_equal=dict.fromkeys(launch.OUTPUTS, True),
+                       output_sha256=dict.fromkeys(launch.OUTPUTS, "aa"),
+                       weight_grad_dtypes={k: "torch.float32" for k in launch.OUTPUTS if "dw" in k})
+            rows.append(row)
+            events = []
+            for _ in range(2 if phase == "capture" else 1):
+                for direction, name in (("forward", "mega_moe_w8a8_training_forward"),
+                                        ("backward", "mega_moe_w8a8_backward")):
+                    (path / "timer" / f"rank_{rank}_{direction}_time.bin").write_bytes(b"data")
+                    for kernel, duration in (("barrier_on_stream_kernel", 5), (name, row["kernel_ms"][direction][0]*1000)):
+                        events.append(dict(ph="X", args={"Task Type": "KERNEL"}, name=kernel,
+                                           ts=len(events)*5000, dur=duration))
+            (path / f"rank_{rank}_profiler.json").write_text(json.dumps(events))
+        report = dict(passed=True, ep=32, ranks=rows[::-1])
+        (path / "report.json").write_text(json.dumps(report))
+    summary = launch.summarize(a, phases, {})
+    assert summary["trace_ranks"] == "0,9" and summary["reference_checks"] == 256
+    assert summary["kernel"]["paired"]["p50_ms"] == 6.1
+    rows[1]["output_sha256"]["dw1"] = "bb"
+    (path / "report.json").write_text(json.dumps(report))
+    with pytest.raises(RuntimeError, match="output hashes"):
+        launch.summarize(a, phases, {})
+    (path / "rank_4_profiler.json").write_text(json.dumps(events[1:]))
+    with pytest.raises(RuntimeError, match="rank 4.*device barrier"):
+        launch.summarize(a, phases, {})

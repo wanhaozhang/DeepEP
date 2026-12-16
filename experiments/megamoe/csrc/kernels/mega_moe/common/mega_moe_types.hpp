@@ -131,6 +131,7 @@ struct GMMAddrInfo {
     GM_ADDR savedGateUp = nullptr;
     uint64_t savedPlaneRows = 0;
     float savedClampLimit = 0;
+    bool saveGateUpBf16 = false;
     void* routedA8W4Pipeline = nullptr;
     bool eagerPublish = false;
     ForwardFixCarry* fixCarry = nullptr;  // Only persistent W8A8 AIC contexts can defer a FIX_S batch.

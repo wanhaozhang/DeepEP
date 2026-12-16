@@ -4,13 +4,12 @@
 
 """BF16 validation, collective execution and per-call autograd state."""
 
-from ctypes import c_float
 from dataclasses import dataclass
-import math
 
 import torch
 from ._autograd import BF16Function
-from .validation import resolve_weight_grad_dtype, validate_weight_grad_out
+from ._gate_up import finish_shared_forward, start_shared_forward
+from .validation import resolve_weight_grad_dtype, training_clamp, validate_weight_grad_out
 
 from deep_ep._native import require_native
 from deep_ep._runtime import integer
@@ -122,9 +121,7 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
         raise ValueError("Set num_shared_experts=1 when providing shared weights")
     if activation != "swiglu" or fast_math is not True:
         raise NotImplementedError("BF16 supports SwiGLU and the default math configuration")
-    limit = 0.0 if clamp is None else float(clamp)
-    if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
-        raise ValueError("activation_clamp must be a finite nonnegative float or None")
+    limit = training_clamp(clamp)
     if not isinstance(y, torch.Tensor) or y.ndim != 2 or y.dtype != torch.bfloat16 or y.device != b._device:
         raise ValueError("y must be BF16 [M,H] on the buffer device")
     bs = y.shape[0]
@@ -180,10 +177,14 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
             capture = getattr(b, "_timer_capture", None)
             if capture is not None:
                 capture.claim()
-            extra = ([x, *shared, x.new_empty((2, bs, f_shared))],) if shared else ()
+            provider = getattr(b, "shared_forward", None) if shared else None
+            finish = start_shared_forward(provider, x, *shared, False, limit) if provider is not None else None
+            extra = ([x, *shared, x.new_empty((2, bs, f_shared))],) if shared and finish is None else ()
             result = plan.forward(
                 y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, *extra
             )
+            if finish is not None:
+                finish_shared_forward(finish, y, f_shared, "none", limit)
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts

@@ -37,7 +37,7 @@ def arguments():
     parser.add_argument("--weight-grad-out", action="store_true", help="Write into a reusable framework gradient slab")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
-    parser.add_argument("--save-gmm1-output", choices=("mxfp8", "none"), default="mxfp8")
+    parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     for stage in (
@@ -57,12 +57,22 @@ def arguments():
     parser.add_argument("--shared-precision", choices=("mxfp8", "bf16"), default="mxfp8")
     parser.add_argument("--shared-backward", choices=("fused", "framework"), default="framework")
     parser.add_argument(
+        "--shared-dx-reference", choices=("split", "merged"), default=argparse.SUPPRESS,
+        help="Compare both MXFP8 shared dX oracles and require bitwise agreement with the selected one. "
+             "Only affects precision checks, never the kernel.",
+    )
+    parser.add_argument(
+        "--zero-routed-w2", action="store_true", default=argparse.SUPPRESS,
+        help="Zero only routed W2 before quantization to isolate shared dX. Requires --skip performance.",
+    )
+    parser.add_argument(
         "--shared-activation",
         choices=("swiglu", "fsdpturbo-clipped"),
         default="swiglu",
         help="Shared small-op reference for the model's use_fused_clipped_swiglu setting",
     )
     parser.add_argument("--save-shared-gate-up", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--shared-gmm1-save-type", choices=("bf16", "mxfp8", "none"))
     parser.add_argument(
         "--framework-rebuild",
         action="store_true",
@@ -70,6 +80,7 @@ def arguments():
     )
     parser.add_argument("--swiglu-limit", type=float, default=0.0)
     parser.add_argument("--max-recv-tokens", type=int)
+    parser.add_argument("--runtime-timeout", type=int, default=120, help="SymmBuffer bootstrap timeout in seconds")
     parser.add_argument("--topk-weight-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
@@ -87,6 +98,21 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if getattr(args, "zero_routed_w2", False):
+        if args.skip != "performance" or args.timer or args.shared_expert == "off":
+            parser.error("--zero-routed-w2 requires --skip performance, a shared expert and no --timer")
+    if hasattr(args, "shared_dx_reference"):
+        if args.shared_expert == "off" or args.shared_precision != "mxfp8" or args.shared_backward != "fused":
+            parser.error("--shared-dx-reference requires MXFP8 shared experts and fused backward")
+        if args.skip == "precision":
+            parser.error("--shared-dx-reference requires precision validation")
+    if args.shared_gmm1_save_type is None:
+        args.shared_gmm1_save_type = "bf16" if args.save_shared_gate_up else "none"
+    elif not args.save_shared_gate_up and args.shared_gmm1_save_type != "none":
+        parser.error("--no-save-shared-gate-up conflicts with saving shared GMM1")
+    args.save_shared_gate_up = args.shared_gmm1_save_type != "none"
+    if args.shared_expert == "separate" and args.shared_backward == "framework" and args.shared_gmm1_save_type == "mxfp8":
+        parser.error("Use an operator-managed shared forward or backward to test shared MXFP8 saving")
     if args.kernel_benchmark and args.microbatches:
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
     if args.timer and not args.microbatches and not args.kernel_benchmark:
@@ -104,6 +130,63 @@ def arguments():
     if min(args.loops, args.seq, args.topk, args.expert_per_rank) < 1 or args.warmup < 0:
         parser.error("Shape and sample counts must be positive; warmup may be zero")
     return args
+
+
+def native_shared_dx_mode():
+    """Match the in-tree MX block. Source builds use the release default."""
+    from importlib.util import find_spec
+
+    spec = find_spec("deep_ep")
+    if spec and spec.origin:
+        info = Path(spec.origin).with_name("_build_info.json")
+        if info.is_file():
+            build = json.loads(info.read_text(encoding="utf-8"))
+            tuning = build["megamoe"].get("w8a8_tuning", {})
+            if not int(tuning.get("INDEPENDENT_SCALE", 1)):
+                return "split"
+    return "merged"
+
+
+def dx_error_summary(actual, split):
+    """Compare final BF16 dX against the split oracle, counting raw BF16 bit differences."""
+    import math
+    import torch
+
+    if actual.shape != split.shape or actual.dtype != torch.bfloat16 or split.dtype != torch.bfloat16:
+        raise ValueError("Expected two matching BF16 input gradients")
+    a, b = (x.detach().contiguous().cpu().view(-1) for x in (actual, split))
+    changed = int((a.view(torch.int16) != b.view(torch.int16)).sum())
+    if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+        raise ValueError("Nonfinite final dX in shared projection comparison")
+    sum_abs = sum_sq = ref_sq = max_abs = max_rel = 0.0
+    zero_changes = 0
+    for x, y in zip(a.split(1 << 20), b.split(1 << 20)):
+        ref = y.double().abs()
+        err = (x.double() - y.double()).abs()
+        nz = ref != 0
+        zero_changes += int(((~nz) & (err != 0)).sum())
+        sum_abs += err.sum().item()
+        sum_sq += err.square().sum().item()
+        ref_sq += ref.square().sum().item()
+        max_abs = max(max_abs, err.max().item())
+        max_rel = max(max_rel, torch.where(nz, err / ref, 0.0).max().item())
+    return dict(
+        numel=a.numel(), different_elements=changed, different_fraction=changed / a.numel(),
+        max_abs=max_abs, mean_abs=sum_abs / a.numel(), rmse=math.sqrt(sum_sq / a.numel()),
+        max_rel_nonzero=max_rel, changed_from_zero=zero_changes,
+        relative_l2=math.sqrt(sum_sq / ref_sq) if ref_sq else None,
+        sum_abs=sum_abs, sum_sq_error=sum_sq, sum_sq_reference=ref_sq,
+    )
+
+
+def clip_shared_inputs(gate, up, limit):
+    """Only strict overflows block derivatives, including for rounded MXFP8 input."""
+    import torch
+
+    if limit > 0:
+        gate = torch.where(gate > limit, limit, gate)
+        up = torch.where(up > limit, limit, torch.where(up < -limit, -limit, up))
+    return gate, up
 
 
 def kernel_samples(step, warmup, loops, path, microbatches=1):
@@ -187,7 +270,7 @@ def main():
     from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe, prepare_w8a8_weights
     from experiments.megamoe.tests.bf16.test_mega_moe import make_inputs
     from experiments.megamoe.tests.bf16.accuracy import combine_baseline
-    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference
+    from experiments.megamoe.tests.bf16.npu_baseline import run_shared_bf16_reference, shared_bf16_activation
     from experiments.megamoe.tests.bf16.perf_compare import event_stats
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest, make_rebuilder
     from experiments.megamoe.tests.w8a8.training_reference import (
@@ -212,6 +295,8 @@ def main():
         routing_mode = args.routing_mode
         if regression_routing: args.routing_mode = 'balanced'
         inputs = make_inputs(args, rank, world, global_tokens=precision)
+        if getattr(args, "zero_routed_w2", False):
+            inputs["w2"].zero_()
         args.routing_mode = routing_mode
         if regression_routing:
             if not precision: raise ValueError('Rank-balanced regression requires precision mode')
@@ -266,10 +351,11 @@ def main():
             args.ffn,
             mma_type="fp8xfp8",
             ranks_per_node=int(os.environ.get("LOCAL_WORLD_SIZE", "8")),
+            timeout=args.runtime_timeout,
             need_grad=True,
             num_shared_experts=int(operator_shared),
             shared_precision=args.shared_precision,
-            save_shared_gate_up=args.save_shared_gate_up,
+            shared_gmm1_save_type=args.shared_gmm1_save_type,
             max_recv_tokens=args.max_recv_tokens,
             gmm1_save_type=args.save_gmm1_output,
             save_dispatched_x=args.save_dispatched_x,
@@ -286,16 +372,14 @@ def main():
             replay_stream = torch.npu.Stream()
             rebuild, _ = make_rebuilder(group, x, ids, p, args.expert_per_rank, dispatch_bf16=args.dispatch_bf16)
 
-        def activate(gate, up):
+        def activate(gate, up, limit=args.swiglu_limit):
             import torch_npu
 
-            if args.shared_activation == "fsdpturbo-clipped" and args.swiglu_limit > 0:
+            if args.shared_activation == "fsdpturbo-clipped" and limit > 0:
                 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 
-                return clipped_swiglu(torch.cat((gate, up), dim=-1), args.swiglu_limit)
-            if args.swiglu_limit > 0:
-                gate = gate.clamp(max=args.swiglu_limit)
-                up = up.clamp(-args.swiglu_limit, args.swiglu_limit)
+                return clipped_swiglu(torch.cat((gate, up), dim=-1), limit)
+            gate, up = clip_shared_inputs(gate, up, limit)
             return torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
 
         shared_stream = torch.npu.Stream() if shared_weights else None
@@ -305,9 +389,11 @@ def main():
             if args.shared_precision != "mxfp8":
                 raise ValueError("Independent shared forward uses MXFP8")
 
-            def framework_forward(xx, a, b, save):
+            def framework_forward(xx, a, b, save, limit):
                 with branch.on_stream("framework_shared_forward", shared_stream):
-                    return enqueue_shared_forward(shared_stream, activate, xx, a, b, save)
+                    return enqueue_shared_forward(
+                        shared_stream, lambda g, u: activate(g, u, limit), xx, a, b, save
+                    )
 
             op.shared_forward = framework_forward
         if args.shared_expert == "fused" and args.shared_backward == "framework":
@@ -318,7 +404,9 @@ def main():
 
             def framework_backward(xx, a, b, z, grad, limit):
                 with branch.on_stream("framework_shared_backward", shared_stream):
-                    return enqueue_shared_backward(shared_stream, activate, xx, a, b, z, grad)
+                    return enqueue_shared_backward(
+                        shared_stream, lambda g, u: activate(g, u, limit), xx, a, b, z, grad
+                    )
 
             op.shared_backward = framework_backward
         op.prepare(args.seq)
@@ -458,6 +546,12 @@ def main():
                 (raw_hash if raw_hash is not None and converted is value else digest(converted)) == digest(expected)
             )
 
+        dx_reference = getattr(args, "shared_dx_reference", None)
+        dx_mode = "split"
+        if precision and fused_shared and args.shared_precision == "mxfp8":
+            dx_mode = "both" if dx_reference else native_shared_dx_mode()
+            report["shared_dx_reference"] = dx_reference or dx_mode
+
         def make_reference(cpu_inputs, local_x, local_dy):
             partial = run_reference(
                 cpu_inputs,
@@ -470,23 +564,41 @@ def main():
                 weight_grad_dtype=grad_dtype,
             )
             reference = combine_baseline(partial, args, rank, world, x.device, group=report_group)
+            if getattr(args, "zero_routed_w2", False):
+                report["zero_routed_w2"] = True
+                report["routed_dx_nonzero"] = int(torch.count_nonzero(reference["dx"].float()))
+                if report["routed_dx_nonzero"]:
+                    raise AssertionError("Zeroed routed W2 produced nonzero reference dX")
             reference["counts"] = partial["counts"].int()
             if shared_weights:
                 if operator_shared and args.shared_precision == "bf16":
                     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
-                        local_x, *shared_weights, local_dy, activate
+                        local_x, *shared_weights, local_dy,
+                        lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit),
+                        save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
                     )
-                elif fused_shared:
+                elif operator_shared:
                     sy, sdx, sdw1, sdw2 = run_shared_mx_reference(
                         local_x, *shared_weights, local_dy, args.swiglu_limit,
-                        weight_quant=reference_weight_quant, weight_grad_dtype=grad_dtype,
+                        weight_quant=reference_weight_quant,
+                        weight_grad_dtype=grad_dtype if fused_shared else torch.bfloat16,
                         forward_activation=activate if external_forward else None,
+                        backward_activation=None if fused_shared else activate,
+                        save_mode=args.shared_gmm1_save_type,
+                        dx_mode=dx_mode,
                     )
                 else:
                     sy = local_mlp(local_x, *shared_weights, reference=True)
                     sdx, sdw1, sdw2 = torch.autograd.grad(sy, (local_x, *shared_weights), local_dy)
                 reference["y"] = (reference["y"].float() + sy.detach().cpu().float()).bfloat16()
-                reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
+                if dx_reference is None:
+                    reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()
+                else:
+                    # Both alternatives use exactly the same routed residual and shared dZ.
+                    routed = reference["dx"].float()
+                    for mode, shared_dx in sdx.items():
+                        reference["dx_" + mode] = (routed + shared_dx.cpu().float()).bfloat16()
+                    reference["dx"] = reference["dx_" + dx_reference]
                 reference["shared_dw1"], reference["shared_dw2"] = sdw1.cpu(), sdw2.cpu()
                 del sy, sdx, sdw1, sdw2
             return reference
@@ -505,6 +617,19 @@ def main():
                 name: matches(name, value, reference[name], report["output_sha256"][name])
                 for name, value in values.items()
             }
+            if dx_reference is not None:
+                split, merged = reference["dx_split"], reference["dx_merged"]
+                actual = values["dx"].detach().cpu()
+                split_hash, merged_hash = digest(split), digest(merged)
+                actual_hash = report["output_sha256"]["dx"]
+                oracle_delta = dx_error_summary(merged, split)
+                report["shared_dx_comparison"] = dict(
+                    required=dx_reference, split_sha256=split_hash, merged_sha256=merged_hash,
+                    matches_split=actual_hash == split_hash, matches_merged=actual_hash == merged_hash,
+                    merged_vs_split=oracle_delta,
+                    actual_vs_split=oracle_delta if actual_hash == merged_hash else dx_error_summary(actual, split),
+                )
+                del split, merged, actual
             for name, same in report["bitwise_equal"].items():
                 if same:
                     continue

@@ -214,7 +214,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name, default in (("m", 4096), ("h", 7168), ("f", 3072), ("k", 6), ("e", 4), ("capacity", 24576)):
         parser.add_argument(f"--{name}", type=int, default=default)
-    parser.add_argument("--mode", choices=("mxfp8", "none"), required=True)
+    parser.add_argument("--mode", choices=("bf16", "mxfp8", "none"), required=True)
     parser.add_argument("--p-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--random-routing", action="store_true")
     parser.add_argument("--cross-stream", action="store_true")

@@ -170,7 +170,7 @@ __aicore__ inline void ComputeMaxExpClip(__ubuf__ T* srcAddr, __ubuf__ uint16_t*
     }
 }
 
-template <typename T>
+template <typename T, bool ZeroTinyGroups = false>
 __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint16_t* mxScaleLocalAddr,
                                     __ubuf__ uint16_t* recipScaleLocalAddr, uint32_t scaleNum)
 {
@@ -220,11 +220,17 @@ __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint
             preMaskScale = Reg::UpdateMask<uint16_t>(scaleNum);
             Reg::LoadAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(xMaxExp, maxExpAddr, vlB16);
             Reg::Compare<uint16_t, CMPMODE::NE>(cmpResult, xMaxExp, expMask, preMaskScale);
-            Reg::Compare<uint16_t, CMPMODE::NE>(zeroMask, xMaxExp, zeroU16, preMaskScale);
+            if constexpr (!ZeroTinyGroups) {
+                Reg::Compare<uint16_t, CMPMODE::NE>(zeroMask, xMaxExp, zeroU16, preMaskScale);
+            }
             Reg::Compare<uint16_t, CMPMODE::LE>(invalidDataMask, xMaxExp, maxExpValue, preMaskScale);
 
             Reg::Select<uint16_t>(xMaxExp, maxExpValue, xMaxExp, invalidDataMask);
             Reg::Sub(sharedExp, xMaxExp, maxExpValue, preMaskScale);
+            if constexpr (ZeroTinyGroups) {
+                // Match X replay even for normal BF16 groups below 2^-118.
+                Reg::Compare<uint16_t, CMPMODE::NE>(zeroMask, sharedExp, zeroU16, preMaskScale);
+            }
             Reg::ShiftRights(scaleValue, sharedExp, SHR_NUM_FOR_BF16, preMaskScale);
             Reg::Select<uint16_t>(scaleValue, scaleValue, fp8NanU16, cmpResult);
             Reg::Select<uint16_t>(scaleValue, scaleValue, zeroU16, zeroMask);

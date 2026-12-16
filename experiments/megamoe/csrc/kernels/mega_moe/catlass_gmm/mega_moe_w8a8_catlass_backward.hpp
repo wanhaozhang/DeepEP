@@ -21,6 +21,9 @@
 #include "../common/mega_moe_w8a8_cube_schedule.hpp"
 
 namespace MegaMoeTrainW8A8 {
+using MxKSegment = Catlass::Gemm::Block::MxKSegment;
+// Only the in-tree MX block supports retaining L0C across GM planes.
+constexpr bool kMergeSharedMxDx = DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE != 0;
 using Arch = Catlass::Arch::Ascend950;
 using Data = float8_e4m3_t;
 using Scale = float8_e8m0_t;
@@ -152,7 +155,8 @@ public:
     __aicore__ inline void RunImpl(const Gemm::Params& p, bool transposeWeightGrad, bool packedPartial,
                                    uint32_t singleJob = 0xffffffffU, uint32_t explicitM = 0xffffffffU,
                                    uint32_t explicitN = 0, uint32_t lastJob = 0xffffffffU,
-                                   bool weightOrder = false, bool syncEnd = true, bool cacheScaleB = false)
+                                   bool weightOrder = false, bool syncEnd = true, bool cacheScaleB = false,
+                                   MxKSegment segment = MxKSegment::Complete)
     {
         AscendC::GlobalTensor<Data> ga, gb;
         AscendC::GlobalTensor<Scale> sa, sb;
@@ -215,7 +219,11 @@ public:
             const uint32_t outRow = packedPartial ? (coord.m() * (n / 256) + coord.n()) * 256 : coord.m() * 256;
             const uint32_t outCol = packedPartial ? 0U : coord.n() * 256;
             auto cv = tla::GetTile(c, tla::MakeCoord(outRow, outCol), tla::MakeShape(shape.m(), shape.n()));
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+            mm(av, bv, cv, shape, avs, bvs, {}, segment);
+#else
             mm(av, bv, cv, shape, avs, bvs);
+#endif
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE && DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
             const uint32_t nextJob = job + AscendC::GetBlockNum();
             if (explicitM == 0xffffffffU && nextJob < end) {
@@ -246,10 +254,11 @@ public:
     __aicore__ inline void Run(const Gemm::Params& p, uint32_t singleJob = 0xffffffffU,
                                uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                uint32_t lastJob = 0xffffffffU, bool weightOrder = false,
-                               bool syncEnd = true, bool cacheScaleB = false)
+                               bool syncEnd = true, bool cacheScaleB = false,
+                               MxKSegment segment = MxKSegment::Complete)
     {
         RunImpl<Result>(p, TransposeWeightGrad, PackedPartial, singleJob, explicitM, explicitN, lastJob, weightOrder,
-                        syncEnd, cacheScaleB);
+                        syncEnd, cacheScaleB, segment);
     }
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params& p, uint32_t firstJob, uint32_t dxBatch,
@@ -492,7 +501,8 @@ struct VectorNoGemm {
                                         bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output, bool PackedPartial = false>
     __aicore__ inline void Run(const Gemm::Params&, uint32_t = 0xffffffffU, uint32_t = 0xffffffffU, uint32_t = 0,
-                               uint32_t = 0xffffffffU, bool = false, bool = true, bool = false) {}
+                               uint32_t = 0xffffffffU, bool = false, bool = true, bool = false,
+                               MxKSegment = MxKSegment::Complete) {}
     template <class WaitReplica, class PublishJob>
     __aicore__ inline void RunDxRange(const Gemm::Params&, uint32_t, uint32_t, bool, WaitReplica&&, PublishJob&&,
                                       uint32_t = 0U) {}

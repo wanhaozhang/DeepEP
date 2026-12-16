@@ -43,7 +43,7 @@ def fp8_fp4_mega_moe(
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
-`recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
+`recipe/activation/fast_math` 使用签名中的默认值。此处的量化推理入口不接受 `activation_clamp`，训练的截断规则见下文。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
@@ -124,6 +124,29 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 
 量化与 BF16 前向共用 Wave 预算公式，各路径按自己的 GMM tile 数确定分组。CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
 
+### BF16 与 W8A8 训练的 Gate/Up 保存和截断
+
+训练时在 `SymmBuffer` 上独立设置 `gmm1_save_type`（路由）和 `shared_gmm1_save_type`（共享）。BF16 和 W8A8 两路均默认保存 `"bf16"`。Python `None` 取默认值，字符串 `"none"` 表示反向重算。若需复现旧版 W8A8 路由压缩保存，显式设置 `gmm1_save_type="mxfp8"`。共享投影精度 `shared_precision` 与保存格式独立。原参数 `save_shared_gate_up=False` 等价于共享不保存，与显式保存冲突时会报错。
+
+| 保存模式 | 跨越前反向的状态 | 反向输入 |
+|---|---|---|
+| `"none"` | 不保留 Gate/Up，重算需能取得原始 X 的相应方向和正向 W1 | 重新执行 GMM1 |
+| `"bf16"` | 截断前 BF16 Gate 和 Up | 两个原值平面，直接按原值判定越界 |
+| `"mxfp8"` | E4M3 值、每 32 列一份 E8M0 scale，若开启截断另存三个位图 | 在 UB 解码，用前向越界位图决定梯度 |
+
+调用 `bf16_mega_moe` 或训练态 `fp8_fp4_mega_moe` 时传 `activation_clamp=L`。默认 `None` 或 0 关闭截断。正的有限 FP32 阈值同时用于路由和共享，先计算 `g=min(Gate,L)`、`u=clamp(Up,-L,L)`，再计算 `SiLU(g)*u`。恰好等于边界时保留梯度。量化后即便跨过阈值，也只按量化前 Gate 高、Up 低、Up 高三种越界判定清零对应梯度。每次前向分别记录阈值。保存模式不改变前向计算，MXFP8 回读会影响梯度，精度验证使用各自参考。
+
+融合共享专家在前向使用 BF16 临时投影，选 MXFP8 时只持久保留压缩状态。路由保存按接收容量分配，共享保存按本地 token 数分配。每个 Gate/Up 元素对的有效负载分别为 BF16 的 4 字节、MXFP8 的 2.0625 字节或带截断掩码的 2.4375 字节，未含对齐和临时空间。
+
+### 框架接管共享专家
+
+BF16 和 W8A8 都默认融合共享专家。需要框架接管时，在每次调用前分别设置 `sym_buffer.shared_forward` 和 `sym_buffer.shared_backward`。两者可以独立启用。保留原生反向时，框架前向必须与原生共享投影、激活和舍入规则匹配。W8A8 使用 `prepared_shared_weights` 时须保留融合前反向。
+
+- `shared_forward(x, sw1, sw2, save, limit)` 先于路由 kernel 发起，返回无参等待函数。路由 kernel 入队后调用等待函数，取得 `(shared_y, gate_up)`。只返回共享分支的输出 `[M,H]`，算子负责与路由结果相加。为匹配原生舍入请返回 BF16。保存时返回截断前的 BF16 原值 `[2,M,F_shared]`，压缩由算子处理。重算或无梯度调用时 `save=False`，可返回 `None` 作为第二项。
+- `shared_backward(x, sw1, sw2, gate_up, dy, limit)` 返回无参等待函数，调用后取得 `(dx, dw1, dw2)`。重算时 `gate_up=None`。压缩并开启截断时，适配层以正负无穷标记原始越界值，回调必须先按阈值截断再计算激活。
+- 两个回调收到同一批次的 FP32 阈值，0 表示关闭。开启时只有严格越界的分量梯度清零，注意核对框架在等号处的梯度规则。前向也支持仅关键字参数 `*, limit`。四参数旧前向回调仅可在关闭截断时使用。
+- 异流执行时，生产流先等待输入就绪并记录输入张量的用流。等待函数让调用流等待完成事件，并在返回张量上调用 `record_stream` 记录消费流。外部共享计算与结果相加不在路由主核 Timer 内，性能评估还需检查完整调用耗时。
+
 ### W8A8 训练接口
 
 沿用 `fp8_fp4_mega_moe`。`SymmBuffer` 使用 `mma_type="fp8xfp8"`、`need_grad=True`，X、W1、W2 传原始 BF16 Tensor。框架可在创建 buffer 时通过 `max_recv_tokens` 指定每卡的接收容量，该值须覆盖路由最集中的 rank 实际收到的行数。省略时使用自动容量。
@@ -135,7 +158,7 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 - W8A8 共享投影默认使用 MXFP8，三个投影分别舍入到 BF16。`shared_precision="bf16"` 改用 BF16 投影。两种精度的推理和训练前向使用同一 Wave 调度，Gate/Up 与路由准备并行，SwiGLU 按 tile 穿插，Down 按行组交给 Unpermute。
 - 共享专家融合前向时，路由 Wave 按接收容量分配临时区。路由传 MXFP8 X 时，共享投影复用源卡 H 向量化结果；路由传 BF16 X 时，共享投影在源卡量化，路由 GMM1 在专家卡量化。框架执行共享前向时，路由临时区仍按原条件使用 8 槽。
 - 前向融合后，框架可在调用前设置 `sym_buffer.shared_backward`。回调接收本地 X、两份共享权重、保存的 Gate/Up（重算时为 `None`）、dY 和裁剪上限，返回等待函数。等待函数返回共享 dX、dW1、dW2。反向先发起共享回调，框架可将共享计算与 X 重传重叠。算子在启动路由反向 kernel 前调用等待函数，路由 kernel 结束后合并两支 dX。未设置回调时，共享梯度在反向 kernel 内计算。每次前向分别记录其共享回调和路由重传回调。
-- `gmm1_save_type="mxfp8"` 保存沿特征维量化的 Gate/Up。反向使用转置布局的 W1、W2，分别计算 dX 和 dHp。`"none"` 再保留 W1 的前向方向量化结果，按整专家重算 Gate/Up。两个模式的 dW1/dW2 都由对应激活与梯度计算。
+- 路由保存 BF16 或 MXFP8 时，反向只需 W1、W2 的转置操作数。选 `"none"` 时还需 W1 的正向量化结果，按整专家重算 Gate/Up。
 - W8A8 训练的路由权重默认按 `32×32` 块量化，每块共用一个 E8M0 scale。框架可调用 `prepare_w8a8_weights(W1, W2)`，从本地 FP32/BF16 权重的 BF16 数值准备正向和转置布局，反向使用同一份 FP8 值的转置。需要逐行量化时传 `weight_quant="1d"`，正向和转置各自沿 K 每 32 个值量化。将结果作为 `prepared_weights=` 传给 `fp8_fp4_mega_moe`，同一参数版本的多个 microbatch 可复用，优化器更新后重新准备。位置参数 W1/W2 承接梯度。内置共享 MXFP8 权重也按 `32×32` 块量化。框架自量化时，使用 `prepare_shared_w8a8_weights` 打包双方向操作数，再通过 `prepared_shared_weights=` 传入。
 - W8A8 训练的权重准备函数直接接受 Canonical 或 Megatron 权重。两者共用正向和 dgrad 的量化操作数格式，反向按传入的 W1/W2 形状返回梯度。
 
@@ -143,7 +166,7 @@ BF16 和 W8A8 训练的 `ranks_per_node` 默认为 `8`。EP rank 按节点连续
 
 W8A8 训练的权重量化、前向和反向均在调用方当前 NPU 流上执行。同一 buffer 切换调用流时，新流等待上一条流已提交的工作。MXFP8 反向复用解码后的 Gate/Up；开启裁剪时，梯度沿用前向保存的裁剪掩码。
 
-路由专家设为 `gmm1_save_type="mxfp8"` 时，反向按 Wave 衔接 dO Dispatch、dHp 和 SwiGLUGrad。dO 的一个专家内 256 行块到齐后，AIC 即可计算对应的 dHp，AIV 按已完成的 tile 消费结果。权重梯度仍沿完整专家的规范行序归约。`gmm1_save_type="none"` 沿用整专家 GMM1 重算和原反向调度。共享专家的 `save_shared_gate_up` 独立控制共享分支的保存与重算。
+路由专家设为 `gmm1_save_type="mxfp8"` 或 `"bf16"` 时，反向按 Wave 衔接 dO Dispatch、dHp 和 SwiGLUGrad。dO 的一个专家内 256 行块到齐后，AIC 即可计算对应的 dHp，AIV 按已完成的 tile 消费结果。权重梯度仍沿完整专家的规范行序归约。`gmm1_save_type="none"` 沿用整专家 GMM1 重算和原反向调度。共享专家通过 `shared_gmm1_save_type` 独立控制保存与重算。
 
 <a name="bf16前向与训练"></a>
 
@@ -266,6 +289,17 @@ python -m pip show ascend-deepep
 ```
 
 `build.sh` 默认开启 MegaMoE 和 UDMA，按发布配置关闭设备打点。脚本自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器。需要采集设备打点时设置 `DEEPEP_MEGAMOE_TIMER=ON`。已激活 Conda 时，脚本优先使用该环境的运行库。
+
+在同一个源码目录重复执行 `build.sh` 会复用 CMake 构建目录。设备入口分别记录 Host、Cube 和 Vector 的头文件依赖。修改 W8A8 反向专用头时，只重编引用它的入口并重新链接。共享头、编译器或入口编译参数变化也会触发相应的重建。请保留 `build/` 并确保源文件修改时间准确。替换整个工具链或保留旧时间戳覆盖源码后，请改用全新的构建目录。
+
+如需在重新生成构建目录后复用设备对象，可在**编译时**设置 `DEEPEP_MEGAMOE_OBJECT_CACHE` 为可信的私有绝对路径。建议按工具链版本隔离，并使用本地磁盘。工作目录、源码路径、编译参数、编译器和依赖文件内容均参与校验，换路径可能无法命中。缓存命中仍会生成当前依赖表，按当前源码打包 wheel。取消该环境变量即可关闭对象缓存，同目录的增量构建仍生效。
+
+```bash
+export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/megamoe-cann92"
+PIP_VERBOSE=1 bash experiments/megamoe/scripts/build.sh
+```
+
+详细日志里 `[MegaMoE] compile` 表示编译，`[MegaMoE] hit` 表示校验后恢复。CMake 判断入口已经是最新时，两种日志都不会出现。
 
 W8A8 训练发布配置默认使用 `INDEPENDENT_SCALE=1`、`DATA_STAGES=3`、`SCALE_K_BLOCKS=16`、`WEIGHT_ORDER=1`、`PERSISTENT_WGRAD=1` 和 `WEIGHT_PREFETCH=1`，并编译一套训练前反向入口。
 
@@ -409,7 +443,7 @@ torchrun --standalone --nproc-per-node=8 \
   experiments/megamoe/tests/bf16/test_shared_bitwise.py --output ./bf16-shared-check
 ```
 
-`report.json` 记录各 rank 的 Y、专家计数、dX、dP、路由 dW1/dW2 和共享 dW1/dW2 的逐 bit 检查。共享权重梯度复用 NPU GroupedMatmul 参考。加 `--no-save-shared-gate-up` 可检查共享 Gate/Up 重算。
+`report.json` 记录各 rank 的 Y、专家计数、dX、dP、路由 dW1/dW2 和共享 dW1/dW2 的逐 bit 检查。共享权重梯度复用 NPU GroupedMatmul 参考。加 `--shared-forward framework` 可检查框架异流共享前向与原生反向的衔接。用 `--shared-gmm1-save-type bf16`、`mxfp8` 或 `none` 切换共享保存策略，`--swiglu-limit` 控制截断。
 
 ## 4. 测试与验证范围
 
@@ -424,7 +458,8 @@ python -m pytest experiments/megamoe/tests -q
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
 | W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 推理 Timer 目前支持 W4A8 |
-| W8A8 训练 | [训练验证](tests/w8a8/run_training.py)与 NPU 小算子逐 bit 对照前向输出和梯度，覆盖 `mxfp8`、`none` 保存模式及启用时的共享 dW1/dW2；[Dispatch 重建](tests/w8a8/dispatch_rebuild.py)核对 X、scale 和 TopK weight 的行序及显存 | 分别报告前反向 Event 与单融合 kernel 的耗时，每轮取最慢 rank 后统计 P50；`--timer` 在性能采样后导出前反向时间线 |
+| W8A8 矩阵乘 | [前向矩阵乘分块基准](tests/matmulbench/README.md)逐专家核对 GMM1 和 GMM2 的 BF16 输出 | 独立测量单专家和多专家连续分核，比较不同 M、N、K 分块的耗时和 MFU |
+| W8A8 训练 | [训练验证](tests/w8a8/run_training.py)与 NPU 小算子逐 bit 对照前向输出和梯度，覆盖 `bf16`、`mxfp8`、`none` 保存模式及启用时的共享 dW1/dW2；[Dispatch 重建](tests/w8a8/dispatch_rebuild.py)核对 X、scale 和 TopK weight 的行序及显存 | 分别报告前反向 Event 与单融合 kernel 的耗时，每轮取最慢 rank 后统计 P50；`--timer` 在性能采样后导出前反向时间线 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2；融合共享专家使用独立的逐 bit 回归 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
@@ -434,17 +469,77 @@ BF16 和 W8A8 训练都支持 `--kernel-benchmark host|device`。每次前向和
 
 验证脚本的 `--kernel-benchmark device` 会在采样阶段启用同一个 barrier，并通过 `*.intervals.json` 记录起点、时长及设备 barrier 结束到 kernel 开始的间隔，单位为 µs。该脚本选项使用 `DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON` 构建的测试 wheel。做 host/device 对照时，请取消设置 `DEEPEP_MEGAMOE_LAUNCH_BARRIER`。加 `--timer` 时以相同方式另采一对前反向。
 
-W8A8 训练示例（8 卡）：
+#### P2 Small EP32 性能和打点
+
+[run_p2small_ep32.py](scripts/run_p2small_ep32.py) 使用 4 台 Ascend 950，每台 8 卡。**四台机器执行同一条命令**，脚本按本机通信 IPv4 在 `--nodes` 中的位置确定节点编号，第一台负责汇总。无需配置 SSH 互信。请使用同一提交、同一套 Torch/torch_npu 和 CANN 环境，确认 32 卡空闲且健康、通信 IP 互通，结果目录在四机可读写的同一共享文件系统上。
+
+默认测 Native W8A8 训练的连续均衡路由。每卡 M4096、H3584、FFN1792、TopK8，全局 256 个路由专家，每卡 8 个路由专家和 1 个融合共享专家。每个 token 的 Top8 位于同一目标 rank，每个路由专家接收 4096 行。与 FlexBal benchmark 的冻结 `control_balanced` 输入分布不同。
+
+| 项目 | 默认配置 |
+| --- | --- |
+| 计算与保存 | 2D MXFP8，BF16 master 和 TopK 权重，路由和共享 Gate/Up 都存 BF16，四份 dW 直写 FP32 |
+| 激活和缩放 | SwiGLU clamp 10，路由权重缩放 2.5，种子 20260825 |
+| 通信 | 前反向融合共享，反向重传 X，五段 UDMA（mask 31），UDMA Tuning 和 Schedule 均开启 |
+| 采样 | 预热 5 轮，正式 30 轮，Timer OFF；另用 Timer ON 单独采一对前反向 |
+
+**第一步，准备两份 wheel。** 已有和当前 `train-w8a8` 源码匹配的性能包和打点包，可直接跳到第二步。需要编译时，在一台机器的专用 Python 环境下，进入仓库根目录，加载 CANN 后执行。依赖见[编译安装](#2-编译安装)。
+
+```bash
+set -e
+export DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_UDMA=ON DEEPEP_MEGAMOE_TIMER_DETAIL=OFF
+DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh
+DEEPEP_MEGAMOE_TIMER=ON  bash experiments/megamoe/scripts/build.sh
+```
+
+分别记下两次日志中 `[BUILD] Installed:` 后的完整 wheel 路径。文件名可能相同，请放在不同目录。运行脚本会用当前 Python 的 pip 将指定 wheel 安装到各节点的临时目录，不覆盖当前环境里已安装的包。运行阶段无需访问软件源。
+
+**第二步，四台各启动一次。** 在仓库根目录执行，替换四个示例 IP、两个 wheel 路径和输出目录。四台须在 5 分钟内加入同一个新目录。命令依赖 Linux 的 `ip` 工具，使用通信网地址，不能填 SSH 别名。默认占用节点 0 的 TCP 29571–29576，可用 `--master-port` 更换起始端口。
+
+```bash
+python3 -B experiments/megamoe/scripts/run_p2small_ep32.py \
+  --nodes 192.0.2.11 192.0.2.12 192.0.2.13 192.0.2.14 \
+  --perf-wheel /mnt/share/my-team/perf/ascend_deepep-版本.whl \
+  --timer-wheel /mnt/share/my-team/timer/ascend_deepep-版本.whl \
+  --output /mnt/share/my-team/p2small-ep32/run01
+```
+
+| 需要 | 修改上述命令 |
+| --- | --- |
+| 先看执行参数，不占卡 | 加 `--dry-run`，只展开计划，不检查网络和 wheel |
+| 只测主核，或只采打点 | 只保留 `--perf-wheel`，或只保留 `--timer-wheel` |
+| 同时测完整层调用 | 加 `--event`，用性能包另跑一组无入核同步的 Event |
+| 检查对小算子的精度 | 加 `--check`，需要额外主机内存。启用截断时需能导入 `cann_ops_nn` 且 `ninja` 在 PATH 中。每份包检查 32 × 8 项，双包再对逐卡输出哈希 |
+| 指定打点 rank | 加 `--trace-ranks 0,8,16,24` 或 `--trace-ranks 0-7` |
+| 对齐历史路由 MXFP8、共享 BF16 保存 | 加 `--save-gmm1-output mxfp8`，共享仍为 BF16 |
+| 排查关闭 clamp 的性能 | 加 `--swiglu-limit 0`。还可指定 `--weight-grad-dtype bf16`、`--routed-scaling-factor 1`。这些配置会影响数值或输出类型，对比时请固定其他参数 |
+
+**第三步，在节点 0 查看结果。** 以 `--output` 指定的目录为准。看到 `EP32 P2 Small results` 后执行 `cat /mnt/share/my-team/p2small-ep32/run01/summary.json`。
+
+| 相对路径 | 内容 |
+| --- | --- |
+| `summary.json` | 提交号、wheel SHA-256、参数、前向/反向/配对 P50、MFU 和最接近 P50 的一轮中的最慢 rank |
+| `kernel/report.json`、`kernel/rank_*_profiler.intervals.json` | 32 卡原始主核样本和设备同步结束到入核的间隔（µs） |
+| `event/report.json` | 指定 `--event` 后的完整调用耗时。配对用同卡的起止 Event |
+| `perfetto/all_rank_forward_trace.json`、`perfetto/all_rank_backward_trace.json` | 可用 Perfetto 打开的前、反向时间线，含等待。默认选 rank 0 和主核三项各自的慢卡，单独采图时默认 rank 0 |
+| `perfetto/rank_*_detail_trace.json`、`capture/timer/` | 所选 rank 的逐 tile 细节，以及全部 32 卡的原始打点。各 rank 的时间起点独立 |
+| `node-0/` 到 `node-3/` | 四机配置及各阶段日志。启动失败先检查四份 `config.json`，再看对应阶段的 `kernel.log`、`event.log` 或 `capture.log`；重跑换新目录 |
+
+主核阶段使用 `--kernel-benchmark host` 加 `DEEPEP_MEGAMOE_LAUNCH_BARRIER=1`。脚本逐卡检查 profiler 中同流设备 barrier 的个数和顺序，只统计主核时长。配对先在同一轮、同一 rank 相加，再取 32 卡最大值，最后取 P50。MFU 按每卡 864 TFLOP/s、含共享专家的有效 FLOPs 计算。打点包的时长不计入性能；默认只校验打点开关前后输出一致，`reference_checks=0` 表示未做独立小算子对照。
+
+#### W8A8 训练示例（8 卡，P2 Small 均衡单卡负载）
 
 验证脚本默认以每个专家的 32×32 权重块为单位量化 W1/W2，共享 MXFP8 专家使用相同规则。前反向复用同一组 FP8 值，按 GEMM 方向排列 E8M0 scale。指定 `--weight-quant 1d` 可复现原有沿 K 每 32 个值量化的测试。2D 权重在计时前准备，单独报告准备耗时。
 
 ```bash
+DEEPEP_MEGAMOE_W8A8_UDMA_TUNING=1 DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE=1 \
 torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w8a8/run_training.py \
-    --seq 4096 --hidden 7168 --ffn 3072 --topk 6 --expert-per-rank 4 \
-    --routing-mode balanced --max-recv-tokens 24576 --save-gmm1-output mxfp8 --output results/w8a8-mxfp8
+    --seq 4096 --hidden 3584 --ffn 1792 --topk 8 --expert-per-rank 8 \
+    --routing-mode balanced --max-recv-tokens 32768 --routed-scaling-factor 2.5 \
+    --shared-expert fused --shared-backward fused --no-save-dispatched-x \
+    --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --swiglu-limit 10 --output results/w8a8-bf16-save
 ```
 
-`--save-gmm1-output none` 验证 GMM1 重算；`--no-save-dispatched-x` 使用算子重传，叠加 `--framework-rebuild` 使用框架重建。用 `--dispatch-bf16` 验证直接从 BF16 量化两个方向。NPU 路由激活精度对照使用 `cann_ops_nn.clipped_swiglu`。`report.json` 保留各 rank 的逐 bit 结果、原始耗时和汇总。
+`--save-gmm1-output` 和 `--shared-gmm1-save-type` 分别选择路由与共享格式，均支持 `bf16`、`mxfp8`、`none`。`--swiglu-limit` 指定统一阈值。`--no-save-dispatched-x` 使用算子重传，叠加 `--framework-rebuild` 使用框架重建。用 `--dispatch-bf16` 验证直接从 BF16 量化两个方向。NPU 路由激活精度对照使用 `cann_ops_nn.clipped_swiglu`。`report.json` 保留各 rank 的逐 bit 结果、原始耗时和汇总。
 
 W8A8 可用 `--microbatches 3` 连做三次前向，再逆序做三次反向。每次等最慢 rank 完成，相邻同向调用间隔 2 ms，前后向切换间隔 10 ms。报告单列权重量化、原生调用 Event、融合 kernel 和包含框架共享专家及重传的完整调用。人工间隔在 Event 之外，权重按本次固定输入预量化。独立采样单 kernel 时，各 rank 完成本地准备工作，在原生前、反向调用前集合，按每轮最慢 rank 汇总。完整 Event 沿用框架实际执行顺序。加 `--timer` 时，复用相同的权重和调用间隔，采最后一次前向及其对应的第一次反向，默认每组三个 microbatch。
 

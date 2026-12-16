@@ -252,12 +252,54 @@ def w8a8_ep64(backend):
     return buffer
 
 
-def test_w8a8_backward_dispatch_qp_weights_are_rank_local(backend, w8a8_ep64):
+@pytest.mark.parametrize("routed", [None, "none", "bf16", "mxfp8"])
+@pytest.mark.parametrize("shared", [None, "none", "bf16", "mxfp8"])
+def test_w8a8_independent_gate_up_modes(w8a8_ep64, routed, shared):
+    buffer = w8a8_ep64(num_shared_experts=1, gmm1_save_type=routed, shared_gmm1_save_type=shared)
+    try:
+        assert buffer.gmm1_save_type == (routed or "bf16")
+        assert buffer.shared_gmm1_save_type == (shared or "bf16")
+        assert buffer.save_shared_gate_up == (shared != "none")
+    finally:
+        buffer.destroy()
+
+
+def test_w8a8_save_defaults_match_benchmark(w8a8_ep64, monkeypatch):
+    from experiments.megamoe.tests.w8a8.run_training import arguments
+
+    monkeypatch.setattr("sys.argv", ["run_training", "--shared-expert", "fused", "--output", "results"])
+    args = arguments()
+    buffer = w8a8_ep64(num_shared_experts=1)
+    try:
+        assert args.routing_mode == "balanced"
+        assert args.save_gmm1_output == buffer.gmm1_save_type == "bf16"
+        assert args.shared_gmm1_save_type == buffer.shared_gmm1_save_type == "bf16"
+        assert args.shared_precision == buffer.shared_precision == "mxfp8"
+    finally:
+        buffer.destroy()
+
+
+def test_w8a8_legacy_shared_flag_and_invalid_modes(w8a8_ep64):
+    buffer = w8a8_ep64(num_shared_experts=1, save_shared_gate_up=False)
+    try:
+        assert buffer.shared_gmm1_save_type == "none"
+    finally:
+        buffer.destroy()
+    with pytest.raises(ValueError, match="shared_gmm1_save_type"):
+        w8a8_ep64(shared_gmm1_save_type="fp32")
+    with pytest.raises(ValueError, match="conflicts"):
+        w8a8_ep64(save_shared_gate_up=False, shared_gmm1_save_type="bf16")
+    with pytest.raises(ValueError, match="UDMA dY"):
+        w8a8_ep64(gmm1_save_type="none", backward_dispatch_qp_weights=(3, 1) * 16)
+
+
+@pytest.mark.parametrize("save_type", ["mxfp8", "bf16"])
+def test_w8a8_backward_dispatch_qp_weights_are_rank_local(backend, w8a8_ep64, save_type):
     signatures = []
     for qp_weights in (None, (3, 1) * 16, (1, 3) * 16):
         backend.dist.all_gather_object.reset_mock()
         options = {} if qp_weights is None else {"backward_dispatch_qp_weights": qp_weights}
-        buffer = w8a8_ep64(**options)
+        buffer = w8a8_ep64(gmm1_save_type=save_type, **options)
         try:
             configuration = backend.dist.all_gather_object.call_args_list[0].args[1]
             assert configuration[0] is None

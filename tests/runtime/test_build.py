@@ -13,6 +13,17 @@ import zipfile
 import pytest
 
 
+@pytest.mark.parametrize("enabled, phase, timeout", [
+    ("ON", "--build", 7200), ("OFF", "--build", 1800), ("ON", "--install", 1800), ("ON", "-S", 1800)
+])
+def test_native_build_timeout(build, monkeypatch, enabled, phase, timeout):
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", enabled)
+    calls = []
+    monkeypatch.setattr(build.subprocess, "run", lambda *a, **kw: calls.append(kw))
+    build.checked_run(["cmake", phase, "."])
+    assert calls == [{"check": True, "timeout": timeout}]
+
+
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_shmem_metadata_identity(build, tmp_path, dynamic):
     import hashlib

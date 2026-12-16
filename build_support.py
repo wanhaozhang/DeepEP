@@ -176,7 +176,9 @@ def source_fingerprint():
 
 
 def checked_run(argv, **kwargs):
-    subprocess.run([str(arg) for arg in argv], check=True, timeout=1800, **kwargs)
+    # A single FlexBal backward entry can take over 30 min on a cold cache.
+    device_build = "--build" in argv and os.environ.get("DEEPEP_BUILD_MEGAMOE") == "ON"
+    subprocess.run([str(arg) for arg in argv], check=True, timeout=7200 if device_build else 1800, **kwargs)
 
 
 def shmem_metadata_mode(root):

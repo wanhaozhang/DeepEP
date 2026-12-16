@@ -3,8 +3,23 @@
 
 """Explicit host-side preflight, never a hidden scan in the kernel hot path."""
 
+from ctypes import c_float
 import math
+import numbers
+
 from deep_ep._store import StoreGroup
+
+
+def training_clamp(value):
+    """Use one FP32 limit in forward, callbacks, saved-state sizing and backward."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not 0 <= value <= 3.4028234663852886e38:
+        raise ValueError("activation_clamp must be None or a finite nonnegative FP32 value")
+    limit = c_float(value).value
+    if value and not limit:
+        raise ValueError("positive activation_clamp underflows FP32")
+    return limit
 
 
 def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=False):

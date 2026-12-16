@@ -83,7 +83,7 @@ public:
     __aicore__ inline auto GetTopkWeightTensor();
     // 计算并写回一个激活/量化 tile，不包含流水通知。
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord,
-                                      uint16_t pingpongIdx = 0);
+                                      uint16_t pingpongIdx = 0, bool rawSavePending = false);
     __aicore__ inline void UpdateGlobalAddr(const BlockCoord& baseOffset);
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape);
 
@@ -383,7 +383,8 @@ template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t 
 __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
                                                       IsInterleaved_>::operator()(const BlockShape& blockShape,
                                                                                   const BlockCoord& blockCoord,
-                                                                                  uint16_t pingpongIdx)
+                                                                                  uint16_t pingpongIdx,
+                                                                                  bool rawSavePending)
 {
     uint32_t tileRowCount = Get<M_VALUE>(blockShape);     // 128
     uint32_t tileColumnCount = Get<N_VALUE>(blockShape);  // 256
@@ -404,9 +405,23 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         (__ubuf__ uint16_t*)maxExp_.GetPhyAddr(), (__ubuf__ uint16_t*)halfScale_.GetPhyAddr(), tileColumnCount,
         pingpongIdx);
     uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
+    if constexpr (TopkWeightsPrefetch && !IsInterleaved_) {
+        if (rawSavePending) {
+            // Leave Gate/Up [0,128 KiB) and metadata [128,160 KiB) intact.
+            // BF16 saves do not use the MXFP8 encoder's scratch.
+            constexpr auto layout = Detail::BuildActivationMxQuantUbOffsets<DataTypeIn, TileM, TileN, IsInterleaved_>();
+            constexpr uint32_t offset = layout.topkWeightOffsetBytes + layout.topkWeightElementCapacity * sizeof(float);
+            static_assert(offset + MAX_SINGLE_MN * sizeof(bfloat16_t) <= 224U * 1024U);
+            LocalTensor<bfloat16_t> out{TPosition::VECCALC, offset, MAX_SINGLE_MN};
+            ubPointers.activationOutput = (__ubuf__ bfloat16_t*)out.GetPhyAddr();
+        }
+    }
     RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
                            static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
                            outputRowStrideElements);
+    if (rawSavePending) {
+        AscendC::WaitFlag<HardEvent::MTE3_V>(SYNC_EVENT_ID5);
+    }
     RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
     SetFlag<HardEvent::V_MTE3>(0);
     WaitFlag<HardEvent::V_MTE3>(0);

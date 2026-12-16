@@ -7,6 +7,8 @@
 import torch
 from torch.autograd.function import once_differentiable
 
+from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
+
 
 class BF16Function(torch.autograd.Function):
     @staticmethod
@@ -22,8 +24,17 @@ class BF16Function(torch.autograd.Function):
             capture.claim()
         ctx.shared_backward = owner.shared_backward if shared_weights else None
         shared = []
+        finish_forward = None
         if shared_weights:
-            gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
+            width = shared_weights[1].shape[-1]
+            shared_mode = owner.shared_gmm1_save_type
+            provider = getattr(owner, "shared_forward", None)
+            if provider is None:
+                gate_up = shared_buffer(x, width, shared_mode, config.limit)
+            else:
+                finish_forward = start_shared_forward(provider, x, *shared_weights, shared_mode != "none", config.limit)
+                gate_up = None
+            # Native backward can consume a framework forward, including X replay.
             shared = [x, *shared_weights, gate_up]
         result = plan.forward(
             out,
@@ -37,14 +48,16 @@ class BF16Function(torch.autograd.Function):
             config.save_type,
             capture is not None,
             owner.save_dispatched_x,
-            *([shared] if shared else []),
+            *([shared] if shared and finish_forward is None else []),
         )
+        if finish_forward is not None:
+            shared[-1] = finish_shared_forward(finish_forward, out, width, shared_mode, config.limit)
         if capture is not None:
             capture.forward = result.timer
         saved = result.saved_state
         saved.gmm1_save_type = config.save_type
         ctx.owner, ctx.plan, ctx.config = owner, plan, config
-        if shared and not owner.save_shared_gate_up:
+        if shared and shared_mode == "none":
             shared[-1] = None
         # The shared branch already retains this microbatch's local source X.
         replay_x = x if ctx.replay_x and not shared else None
@@ -74,6 +87,7 @@ class BF16Function(torch.autograd.Function):
             if shared:
                 x, sw1, sw2, gate_up = shared
                 if ctx.shared_backward is not None:
+                    gate_up = callback_gate_up(gate_up, x.shape[0], config.limit)
                     finish = ctx.shared_backward(x, sw1, sw2, gate_up, contiguous_dy, config.limit)
                 else:
                     recompute = gate_up is None

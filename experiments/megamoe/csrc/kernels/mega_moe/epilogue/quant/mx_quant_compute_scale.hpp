@@ -51,6 +51,11 @@ __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16
                                       __ubuf__ uint16_t* reciprocalScale, uint32_t scaleCount, uint16_t scaleLoopCount)
 {
     const uint16_t outputMaxExponent = GetOutputMaxExponent<OutputType>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+    constexpr bool zeroTiny = AscendC::IsSameType<OutputType, fp8_e4m3fn_t>::value;
+#else
+    constexpr bool zeroTiny = false;
+#endif
     __VEC_SCOPE__
     {
         AscendC::Reg::RegTensor<uint16_t> exponentMaskReg, maxExponentReg;
@@ -73,11 +78,17 @@ __aicore__ inline void ComputeMxScale(__ubuf__ uint16_t* maxExp, __ubuf__ uint16
                 maxExponentReg, maxExp, SCALE_ELEMENT_COUNT_PER_VECTOR);
             AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(validExponentMask, maxExponentReg, exponentMaskReg,
                                                                   scaleMask);
-            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, maxExponentReg, zeroReg, scaleMask);
+            if constexpr (!zeroTiny) {
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, maxExponentReg, zeroReg, scaleMask);
+            }
             AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(belowMaxExponentMask, maxExponentReg,
                                                                   outputMaxExponentReg, scaleMask);
             AscendC::Reg::Select<uint16_t>(maxExponentReg, outputMaxExponentReg, maxExponentReg, belowMaxExponentMask);
             AscendC::Reg::Sub(sharedExponentReg, maxExponentReg, outputMaxExponentReg, scaleMask);
+            if constexpr (zeroTiny) {
+                // Use the same E4M3 multiplier as the shared activation and backward.
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(nonzeroMask, sharedExponentReg, zeroReg, scaleMask);
+            }
             AscendC::Reg::ShiftRights(outputScaleReg, sharedExponentReg, BF16_EXPONENT_SHIFT, scaleMask);
             AscendC::Reg::Select<uint16_t>(outputScaleReg, outputScaleReg, fp8NanReg, validExponentMask);
             AscendC::Reg::Select<uint16_t>(outputScaleReg, outputScaleReg, zeroReg, nonzeroMask);

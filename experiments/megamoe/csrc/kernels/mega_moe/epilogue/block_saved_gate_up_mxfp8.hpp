@@ -299,7 +299,7 @@ private:
             AscendC::Reg::RegTensor<bfloat16_t> vdExp0, vdExp1;
             AscendC::Reg::MaskReg cmpResult, zeroMask, cmpResultSub, preMaskScale;
             AscendC::Reg::RegTensor<uint16_t> maxExpValue, zeroRegTensor, nanRegTensor, specialExpRegTensor;
-            AscendC::Reg::Duplicate(maxExpValue, fpEmax_);      // 0x0780 大小：128 对应bf16指数位后四位
+            AscendC::Reg::Duplicate(maxExpValue, fpEmax_);      // E4M3 maximum exponent 8
             AscendC::Reg::Duplicate(scaleBias, BF16_EXP_BIAS);  // 0x7f00 大小：128
             AscendC::Reg::Duplicate(fp8NanRegTensor, MAX_EXP_FOR_FP8);  // 0x00ff 大小：128
             AscendC::Reg::Duplicate(zeroRegTensor, 0);                  // 0 大小：128
@@ -313,20 +313,15 @@ private:
                 // 得到不等于INF的结果掩码 cmpResult
                 AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(cmpResult, vdMaxExp, expMask,
                                                                       preMaskScale);  // INF/NAN
-                // 得到不等于0的结果掩码 zeroMask
-                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(zeroMask, vdMaxExp, zeroRegTensor, preMaskScale);
-                // 得到小于或等于0x0780的结果掩码 invalidDataMask
                 AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(invalidDataMask, vdMaxExp, maxExpValue,
                                                                       preMaskScale);
-                // 将vdMaxExp中小于或等于0x0780的结果替换成0x0780
                 AscendC::Reg::Select<uint16_t>(vdMaxExp, maxExpValue, vdMaxExp, invalidDataMask);
-                AscendC::Reg::Sub(sharedExp, vdMaxExp, maxExpValue, preMaskScale);  // sharedExp = vdMaxExp - 0x0780
+                AscendC::Reg::Sub(sharedExp, vdMaxExp, maxExpValue, preMaskScale);
+                // Match npu_dynamic_mx_quant for routed and shared training state.
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(zeroMask, sharedExp, zeroRegTensor, preMaskScale);
                 AscendC::Reg::ShiftRights(scaleValue, sharedExp, SHR_NUM_FOR_BF16, preMaskScale);
-                // 逻辑右移7位 当前指数位在减去0x0780后，已移至最低位
                 // 将scaleValue中INF的结果替换成0x00ff
                 AscendC::Reg::Select<uint16_t>(scaleValue, scaleValue, fp8NanRegTensor, cmpResult);
-                // 将scaleValue中原来是0的结果替换成0
-                AscendC::Reg::Select<uint16_t>(scaleValue, scaleValue, zeroRegTensor, zeroMask);
 
                 AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
                                        AscendC::Reg::StoreDist::DIST_PACK_B16>(mxScaleLocalAddr, scaleValue,

@@ -52,6 +52,7 @@ struct WorkspaceInfo {
     GM_ADDR savedGateUpPtr{nullptr};
     uint64_t savedPlaneRows = 0;
     float savedClampLimit = 0;
+    bool saveGateUpBf16 = false;
     GM_ADDR flagActivationToGmm2Ptr;
     GM_ADDR flagDispatchToGmm1Ptr;
     GM_ADDR flagSendCntCalToUpdParamsPtr;

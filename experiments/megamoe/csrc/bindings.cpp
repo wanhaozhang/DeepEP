@@ -24,7 +24,7 @@ PYBIND11_MODULE(_C, module)
         return deepep::megamoe::bench::enabled.exchange(enabled, std::memory_order_relaxed);
     });
 #endif
-    module.attr("api_protocol") = 15;
+    module.attr("api_protocol") = 16;
     module.def("flexbal_pipeline_masks", [] {
         return py::make_tuple(deepep::megamoe::flexForwardMask.load(), deepep::megamoe::flexBackwardMask.load());
     });

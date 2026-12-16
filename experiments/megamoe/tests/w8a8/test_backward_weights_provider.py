@@ -86,6 +86,7 @@ def test_deferred_prepared_weights(monkeypatch, recompute, with_shared, shared_r
         hidden=H, intermediate_hidden=F, num_experts=1, num_topk=1, num_max_tokens_per_rank=2,
         topk_idx=torch.zeros(2, 1, dtype=torch.int32), topk_weights=torch.ones(2, 1, dtype=torch.bfloat16),
         shared_precision="mxfp8", num_shared_experts=int(with_shared), shared_forward=None, shared_backward=None,
+        shared_gmm1_save_type="none" if shared_recompute else "bf16",
         save_shared_gate_up=not shared_recompute, gmm1_save_type="none" if recompute else "mxfp8",
     )
     x = torch.ones(2, H, dtype=torch.bfloat16, requires_grad=True)

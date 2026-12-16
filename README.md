@@ -123,6 +123,8 @@ bash experiments/megamoe/scripts/build.sh
 
 脚本准备依赖并安装包含 W4A8、W8A8、BF16 和 Timer 支持的 MegaMoE wheel。再次构建时会复用已校验的 SHMEM。手动构建时设置 `DEEPEP_BUILD_MEGAMOE=ON`，多机配置和验证步骤见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
 
+四机 32 卡验证 W8A8 训练性能，见 [P2 Small EP32 跑分和前反向打点](experiments/megamoe/README.md#p2-small-ep32-性能和打点)。
+
 ## 接口与示例
 
 ---

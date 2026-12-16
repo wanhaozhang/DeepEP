@@ -10,7 +10,10 @@ import torch
 
 from experiments.megamoe.tests.bf16.npu_baseline import (
     _activation_operands,
+    _clipped_swiglu_npu,
+    _decode_e8m0,
     _mxfp8_saved_roundtrip,
+    _shared_swiglu_backward,
     _swiglu_backward_fp32,
     _swiglu_fp32,
 )
@@ -37,8 +40,8 @@ def decode_feature(pair):
     width = data.size(1)
     # E8M0 is stored as exponent bytes. Take its bit pattern, then expand
     # each scale over the corresponding 32 columns.
-    exponents = scale.view(torch.uint8).flatten(1).float() - 127.0
-    return (data.float() * torch.exp2(exponents).repeat_interleave(32, dim=1)[:, :width]).to(torch.bfloat16)
+    values = _decode_e8m0(scale.view(torch.uint8).flatten(1))
+    return (data.float() * values.repeat_interleave(32, dim=1)[:, :width]).to(torch.bfloat16)
 
 
 def token_quant(value):
@@ -71,20 +74,7 @@ def _routed_forward_swiglu(gate_up, limit):
     if gate_up.device.type == "cpu":
         return _swiglu_fp32(gate_up, limit)
 
-    from cann_ops_nn import clipped_swiglu
-
-    # Match FSDPTurbo's contiguous Gate/Up and pre-SiLU clipping. The unused
-    # bound for unclipped inputs covers the full finite BF16 GMM1 output range.
-    return clipped_swiglu(
-        gate_up.float(),
-        group_index=None,
-        dim=-1,
-        alpha=1.0,
-        limit=limit if limit > 0 else torch.finfo(torch.float32).max,
-        bias=0.0,
-        interleaved=False,
-        clamp_mode=0,
-    )
+    return _clipped_swiglu_npu(gate_up, limit)
 
 
 class SharedMXLinear(torch.autograd.Function):
@@ -106,40 +96,68 @@ class SharedMXLinear(torch.autograd.Function):
 
 @torch.no_grad()
 def run_shared_mx_reference(
-    x, w1, w2, dy, limit, *, weight_quant=None, weight_grad_dtype=torch.float32, forward_activation=None
+    x, w1, w2, dy, limit, *, weight_quant=None, weight_grad_dtype=torch.float32, forward_activation=None,
+    backward_activation=None, save_mode="bf16", dx_mode="split",
 ):
-    """Return the shared output, input gradient and native-dtype weight gradients."""
+    """Return y, dX and native-dtype dW1/dW2. Optionally return both dX variants by name."""
+    if save_mode not in ("bf16", "mxfp8", "none"):
+        raise ValueError(f"Unresolved shared save mode: {save_mode}")
     quant = weight_quant or block_weight_quant
     gate_weight, up_weight = w1[0].chunk(2)
     x_feature = feature_quant(x)
-    gate_up = torch.cat([mx_matmul(x_feature, quant(weight)) for weight in (gate_weight, up_weight)], dim=-1)
-    hp = _swiglu_fp32(gate_up, limit).bfloat16()
-    forward_hp = hp
-    if forward_activation is not None:
-        gate, up = gate_up.float().chunk(2, dim=-1)
+
+    def project():
+        return torch.cat([mx_matmul(x_feature, quant(weight)) for weight in (gate_weight, up_weight)], dim=-1)
+
+    raw = project()
+    if forward_activation is None:
+        activation = _routed_forward_swiglu if limit > 0 else _swiglu_fp32
+        forward_hp = activation(raw, limit).bfloat16()
+    else:
+        gate, up = raw.float().chunk(2, dim=-1)
         forward_hp = forward_activation(gate, up).bfloat16()
     y = mx_matmul(feature_quant(forward_hp), quant(w2[0]))
 
-    dh = mx_matmul(feature_quant(dy), quant(w2[0].T)).float()
-    gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit)
-    denominator = 1.0 + torch.exp(-gate)
-    sigmoid = 1.0 / denominator
-    slope = 1.0 + (1.0 - sigmoid) * gate
-    if limit > 0:
-        dgate = ((slope * sigmoid) * up) * dh
-        dup = (dh * gate) * sigmoid
-        if limit < torch.finfo(torch.float32).max:
+    gate_up = project() if save_mode == "none" else raw
+    clip_source = None
+    if save_mode == "mxfp8":
+        gate_up = _mxfp8_saved_roundtrip(raw)
+        clip_source = raw
+    dh = mx_matmul(feature_quant(dy), quant(w2[0].T))
+    if backward_activation is None:
+        hp, dgate, dup = _shared_swiglu_backward(dh, gate_up, limit, clip_source)
+    else:
+        # A framework backward differentiates its own activation. For compressed
+        # state reconstruct finite FP32 inputs and apply the raw masks separately.
+        # At the inclusive boundary a decoded value may retain a nonzero gradient.
+        masked = clip_source is not None and 0 < limit < torch.finfo(torch.float32).max
+        if masked:
+            gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit, clip_source)
+        else:
+            gate, up = gate_up.float().chunk(2, dim=-1)
+        with torch.enable_grad():
+            gate, up = gate.detach().requires_grad_(), up.detach().requires_grad_()
+            hp = backward_activation(gate, up).bfloat16()
+            dgate, dup = torch.autograd.grad(hp, (gate, up), dh)
+        if masked:
             dgate = torch.where(gate_mask, dgate, 0.0)
             dup = torch.where(up_mask, dup, 0.0)
-    else:
-        dgate = ((dh * up) * sigmoid) * slope
-        dup = dh * (gate / denominator)
-    dgate, dup = dgate.bfloat16(), dup.bfloat16()
-    dx_gate = mx_matmul(feature_quant(dgate), quant(gate_weight.T))
-    dx_up = mx_matmul(feature_quant(dup), quant(up_weight.T))
-    dx = (dx_gate.float() + dx_up.float()).bfloat16()
-
+        dgate, dup = dgate.bfloat16(), dup.bfloat16()
     dz = torch.cat((dgate, dup), dim=-1)
+    if dx_mode not in ("split", "merged", "both"):
+        raise ValueError(f"Unknown shared dX reference: {dx_mode}")
+    dx_variants = {}
+    if dx_mode != "merged":
+        dx_gate = mx_matmul(feature_quant(dgate), quant(gate_weight.T))
+        dx_up = mx_matmul(feature_quant(dup), quant(up_weight.T))
+        dx_variants["split"] = (dx_gate.float() + dx_up.float()).bfloat16()
+    if dx_mode != "split":
+        # Both halves start on MX group boundaries. Only the complete
+        # Gate-then-Up reduction is rounded to BF16.
+        if gate_weight.size(0) % 32:
+            raise ValueError("Merged shared dX requires MX-aligned Gate and Up halves")
+        dx_variants["merged"] = mx_matmul(feature_quant(dz), quant(w1[0].T))
+    dx = dx_variants if dx_mode == "both" else dx_variants[dx_mode]
     dw1 = mx_matmul(token_quant(dz), token_quant(x), output_dtype=weight_grad_dtype).unsqueeze(0)
     dw2 = mx_matmul(token_quant(dy), token_quant(hp), output_dtype=weight_grad_dtype).unsqueeze(0)
     return y, dx, dw1, dw2
@@ -151,8 +169,8 @@ def run_reference(
     weight_quant=None, weight_grad_dtype=torch.float32,
 ):
     """Return route results and rank-local weight gradients on CPU."""
-    if save_mode not in ("mxfp8", "none"):
-        raise ValueError("W8A8 training supports mxfp8 and none")
+    if save_mode not in ("bf16", "mxfp8", "none"):
+        raise ValueError(f"Unresolved W8A8 save mode: {save_mode}")
     if x_wire not in ("mxfp8", "bf16"):
         raise ValueError("The X communication dtype must be mxfp8 or bf16")
     ids, x, dy, p, w1, w2 = (inputs[key] for key in ("ids", "x", "dy", "p", "w1", "w2"))
@@ -185,8 +203,10 @@ def run_reference(
         if save_mode == "mxfp8":
             clip_source = raw
             z = _mxfp8_saved_roundtrip(raw)
-        else:
+        elif save_mode == "none":
             z = mx_matmul(x_feature, w1_forward)
+        else:
+            z = raw
 
         do_feature = feature_quant(do)
         dhp = mx_matmul(do_feature, weight_quant(w2e.T))

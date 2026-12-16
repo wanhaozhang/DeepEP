@@ -242,7 +242,7 @@ private:
                (MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default &&
                 a.balanceMap && a.homeWeights[0] &&
                 a.shared.mxDy.data && a.shared.quantizeBackwardTokens && a.replaySourceX && !a.dispatchBf16 &&
-                a.saveMode == kSaveMxFp8 && a.tokens % 64U == 0 &&
+                HasSavedGateUp(a.saveMode) && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -256,7 +256,7 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.f && a.saveMode == kSaveMxFp8 && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && a.shared.f && HasSavedGateUp(a.saveMode) && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -321,7 +321,7 @@ private:
             }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
-            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U &&
+            if (HasSavedGateUp(a.saveMode) && !a.dispatchBf16 && a.experts > 1U &&
                 (!a.balanceMap || (UsesWholeDxRows() && !UsesUdmaDxHalves()))) {
                 // Select at most one expert. Preserve the majority trigger for
                 // small expert counts, otherwise require >2x the local mean.
@@ -458,7 +458,7 @@ private:
     __aicore__ inline bool UsesEp32VectorPath() const
     {
         return a.world == 32 && a.hidden == 3584 && a.ffn == 1792 && a.balanceMap && a.flexbalFastPath &&
-               a.saveMode == kSaveMxFp8 && a.shared.f && a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
+               HasSavedGateUp(a.saveMode) && a.shared.f && a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
     }
     __aicore__ inline bool FlexPipeline(uint32_t bit) const
     {
@@ -548,7 +548,7 @@ private:
     }
     __aicore__ inline uint32_t DzStripes() const
     {
-        return a.saveMode != kSaveNone && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+        return HasSavedGateUp(a.saveMode) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
     }
     __aicore__ inline bool AggregatesDzDone() const
     {
@@ -1036,7 +1036,7 @@ __aicore__ inline void FusedTrain::PrepareRawRows(uint32_t worker, uint32_t work
         MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
         ReplaySourceRows(worker, workers, UINT32_MAX);
     }
-    if (!a.replayRows || (a.saveMode != kSaveNone && a.dispatchBf16)) return;
+    if (!a.replayRows || (HasSavedGateUp(a.saveMode) && a.dispatchBf16)) return;
     // Keep each copied row batch on its producer until H-axis quantization finishes.
     const uint32_t activeRows = Total();
     for (uint32_t first = worker * kReplayBatchRows; first < activeRows; first += workers * kReplayBatchRows) {

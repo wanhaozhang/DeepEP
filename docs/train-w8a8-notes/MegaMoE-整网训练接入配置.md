@@ -89,7 +89,7 @@ P1 W8A8 EP64 跑分入口也默认用 mask 31。训练实例自动按双端实�
 
 ### W8A8 反向 dY 行量分配
 
-`SymmBuffer(backward_dispatch_qp_weights="auto")` 在 SHMEM 建链后自动读取本进程选中的物理 QP 路由，并为反向计划保留权重。只在已设置 `ranks_per_node`、EP 大于本地 QP 数、dY 走 UDMA、`gmm1_save_type="mxfp8"` 且 `dispatch_bf16=False` 时生效。同节点 dY 仍均分。
+`SymmBuffer(backward_dispatch_qp_weights="auto")` 在 SHMEM 建链后自动读取本进程选中的物理 QP 路由，并为反向计划保留权重。只在已设置 `ranks_per_node`、EP 大于本地 QP 数、dY 走 UDMA、路由 Gate/Up 使用 BF16 或 MXFP8 保存且 `dispatch_bf16=False` 时生效。同节点 dY 仍均分。
 
 在各节点启动训练进程前，给锁定版本的 SHMEM 配置本机独立日志目录。框架侧传 `"auto"` 即可，独立验证入口用 `--backward-dispatch-qp-weights auto`。
 
@@ -101,13 +101,13 @@ export SHMEM_LOG_PATH="$(mktemp -d)"
 
 自动模式按端口数估算平面相对带宽，再均分给使用该平面的 QP。因此端口数只能作为初始权重，实际吞吐仍需验证。缺少路由记录、同一 rank 的跨机 peer 映射不一致、权重全等或配置不适用时，该 rank 沿用原调度。开启 Python INFO 日志可查看本 rank 是否获得权重。也可以直接传入按物理 QP 编号排列的已核验权重，长度为 `training_udma_qps()`。省略参数时沿用原调度。
 
-要复现已测的 P1 训练路径，使用下列运行参数。整网按模型实际 shape、保存策略和路由负载配容量。
+当前 BF16 和 W8A8 训练均默认以 BF16 保存路由和共享 Gate/Up。复现早期 P1 的 W8A8 路由压缩实验时，显式传 `gmm1_save_type="mxfp8"`。整网按模型实际 shape、保存策略和路由负载配容量。
 
 | 项目 | BF16 | W8A8 |
 |---|---|---|
 | 训练入口 | `bf16_mega_moe` | `fp8_fp4_mega_moe` |
 | `SymmBuffer` | `mma_type="bf16xbf16", need_grad=True` | `mma_type="fp8xfp8", need_grad=True` |
-| 路由 Gate/Up | `gmm1_save_type="bf16"` | `gmm1_save_type="mxfp8"` |
+| 路由 Gate/Up | `gmm1_save_type="bf16"` | `gmm1_save_type="bf16"` |
 | 共享专家 | `num_shared_experts=1`，传共享 W1/W2 | `num_shared_experts=1, shared_precision="mxfp8"`，传共享 W1/W2 |
 | 共享 Gate/Up 与 X 重传 | `save_shared_gate_up=True, save_dispatched_x=False` | `save_shared_gate_up=True, save_dispatched_x=False, dispatch_bf16=False` |
 

@@ -46,9 +46,6 @@ static constexpr AscendC::Reg::CastTrait kBackwardCastFP32ToBF16 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
     AscendC::RoundMode::CAST_RINT};
 
-// Saturate nonzero clamp differences to form a 0/1 range indicator.
-static constexpr float kClampMaskScale = 1.0e30F;
-
 template <typename L0TileShape_, typename TopkWeightT = bfloat16_t>
 class BlockEpilogueSwigluBackwardBF16 {
 public:
@@ -465,16 +462,11 @@ private:
                             AscendC::Reg::CompareScalar<float, AscendC::CMPMODE::LE>(active, diff, 0x1.fep127F, mask);
                             AscendC::Reg::Select(upInd, one, zero, active);
                         } else {
-                            AscendC::Reg::Sub(diff, gf, clippedGate, mask);
-                            AscendC::Reg::Abs(diff, diff, mask);
-                            AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                            AscendC::Reg::Min(diff, diff, one, mask);
-                            AscendC::Reg::Sub(gateInd, one, diff, mask);
-                            AscendC::Reg::Sub(diff, uf, clippedUp, mask);
-                            AscendC::Reg::Abs(diff, diff, mask);
-                            AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                            AscendC::Reg::Min(diff, diff, one, mask);
-                            AscendC::Reg::Sub(upInd, one, diff, mask);
+                            AscendC::Reg::MaskReg active;
+                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, gf, clippedGate, mask);
+                            AscendC::Reg::Select(gateInd, one, zero, active);
+                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, uf, clippedUp, mask);
+                            AscendC::Reg::Select(upInd, one, zero, active);
                         }
                         gf = clippedGate;
                         uf = clippedUp;
@@ -1013,7 +1005,7 @@ private:
                         AscendC::Reg::RegTensor<float> gradSwish;
                         AscendC::Reg::RegTensor<float> oneMinusS, inner, term;
                         AscendC::Reg::RegTensor<float> dUpFp, dGateFp;
-                        AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd, diff;
+                        AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd;
                         AscendC::Reg::RegTensor<float> limitReg, negLimitReg;
                         AscendC::Reg::RegTensor<bfloat16_t> dUpOut, dGateOut;
                         AscendC::Reg::Duplicate(oneFp, kOne, mask);
@@ -1028,16 +1020,13 @@ private:
                                 gateInd = oneFp;
                                 upInd = oneFp;
                             } else {
-                                AscendC::Reg::Sub(diff, gateFp, gateC, mask);
-                                AscendC::Reg::Abs(diff, diff, mask);
-                                AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                                AscendC::Reg::Min(diff, diff, oneFp, mask);
-                                AscendC::Reg::Sub(gateInd, oneFp, diff, mask);
-                                AscendC::Reg::Sub(diff, upFp, upC, mask);
-                                AscendC::Reg::Abs(diff, diff, mask);
-                                AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                                AscendC::Reg::Min(diff, diff, oneFp, mask);
-                                AscendC::Reg::Sub(upInd, oneFp, diff, mask);
+                                AscendC::Reg::MaskReg active;
+                                AscendC::Reg::RegTensor<float> zeroInd;
+                                AscendC::Reg::Duplicate(zeroInd, 0.0F, mask);
+                                AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, gateFp, gateC, mask);
+                                AscendC::Reg::Select(gateInd, oneFp, zeroInd, active);
+                                AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, upFp, upC, mask);
+                                AscendC::Reg::Select(upInd, oneFp, zeroInd, active);
                             }
                         } else {
                             gateC = gateFp;
@@ -1121,7 +1110,7 @@ private:
                     AscendC::Reg::RegTensor<float> gradSwish;
                     AscendC::Reg::RegTensor<float> oneMinusS, inner, term;
                     AscendC::Reg::RegTensor<float> dUpFp, dGateFp;
-                    AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd, diff;
+                    AscendC::Reg::RegTensor<float> gateC, upC, gateInd, upInd;
                     AscendC::Reg::RegTensor<float> limitReg, negLimitReg;
                     AscendC::Reg::RegTensor<bfloat16_t> dUpOut, dGateOut;
                     AscendC::Reg::Duplicate(oneFp, kOne, mask);
@@ -1136,16 +1125,13 @@ private:
                             gateInd = oneFp;
                             upInd = oneFp;
                         } else {
-                            AscendC::Reg::Sub(diff, gateFp, gateC, mask);
-                            AscendC::Reg::Abs(diff, diff, mask);
-                            AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                            AscendC::Reg::Min(diff, diff, oneFp, mask);
-                            AscendC::Reg::Sub(gateInd, oneFp, diff, mask);
-                            AscendC::Reg::Sub(diff, upFp, upC, mask);
-                            AscendC::Reg::Abs(diff, diff, mask);
-                            AscendC::Reg::Muls(diff, diff, kClampMaskScale, mask);
-                            AscendC::Reg::Min(diff, diff, oneFp, mask);
-                            AscendC::Reg::Sub(upInd, oneFp, diff, mask);
+                            AscendC::Reg::MaskReg active;
+                            AscendC::Reg::RegTensor<float> zeroInd;
+                            AscendC::Reg::Duplicate(zeroInd, 0.0F, mask);
+                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, gateFp, gateC, mask);
+                            AscendC::Reg::Select(gateInd, oneFp, zeroInd, active);
+                            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(active, upFp, upC, mask);
+                            AscendC::Reg::Select(upInd, oneFp, zeroInd, active);
                         }
                     } else {
                         gateC = gateFp;

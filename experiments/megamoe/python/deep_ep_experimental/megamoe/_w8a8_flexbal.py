@@ -11,11 +11,14 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .api import _extension, _routed_weight_layout
+from ._gate_up import callback_gate_up, finish_shared_forward, shared_buffer, start_shared_forward
+from .validation import training_clamp
 from ._w8a8 import (
     PreparedW8A8Weight,
     _block_quant,
     _ordered_pairs,
     _quantize,
+    _saved_gate_up_planes,
     _shared_operand,
     _token_operand,
     _validate_rebuilt_dispatch,
@@ -299,14 +302,16 @@ class W8A8Function(torch.autograd.Function):
         external_forward = getattr(owner, "shared_forward", None)
         finish_forward = None
         if sw1 is not None and external_forward is not None:
-            finish_forward = external_forward(x, sw1, sw2, owner.save_shared_gate_up)
-        shared = () if finish_forward is not None else _shared_forward_inputs(x, sw1, sw2, owner, placement)
+            finish_forward = start_shared_forward(external_forward, x, sw1, sw2, owner.save_shared_gate_up, limit)
+        shared = () if sw1 is None or finish_forward is not None else _shared_forward_inputs(
+            x, sw1, sw2, owner, placement, owner.shared_gmm1_save_type, limit
+        )
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
         state, w1_forward, allocations = _launch_forward(
-            owner, x, ids, p, w1, w2, out, limit, not recompute, owner.save_dispatched_x, capture is not None, shared,
-            placement, prepared
+            owner, x, ids, p, w1, w2, out, limit, owner.gmm1_save_type, owner.save_dispatched_x,
+            capture is not None, shared, placement, prepared
         )
         prepared_shared = getattr(placement, "prepared_shared", None)
         shared_dgrad = prepared_shared.dgrad if prepared_shared is not None else ()
@@ -324,8 +329,9 @@ class W8A8Function(torch.autograd.Function):
         if placement is not None:
             placement.physical_counts = state.counts
         if finish_forward is not None:
-            sy, shared_z = finish_forward()
-            out.copy_((out.float() + sy.float()).to(out.dtype))
+            shared_z = finish_shared_forward(
+                finish_forward, out, sw2.numel() // x.shape[-1], owner.shared_gmm1_save_type, limit
+            )
         if capture is not None:
             capture.forward = state.timer
         if placement is not None and placement.uses_physical:
@@ -412,7 +418,8 @@ class W8A8Function(torch.autograd.Function):
             source = dispatch if shared_x is None else shared_x
             finish_shared = None
             if sw1 is not None and ctx.shared_backward is not None:
-                finish_shared = ctx.shared_backward(source, sw1, sw2, shared_z, dy, ctx.limit)
+                external_z = callback_gate_up(shared_z, source.shape[0], ctx.limit)
+                finish_shared = ctx.shared_backward(source, sw1, sw2, external_z, dy, ctx.limit)
             if ctx.source_replay:
                 rows = owner.max_recv_tokens
             else:
@@ -423,6 +430,10 @@ class W8A8Function(torch.autograd.Function):
                 else:
                     rows = int(ctx.backward_layout.item())
             maps = routes[:rows]
+            # Keep the compact MXFP8 descriptor for the FlexBal kernel. BF16
+            # uses separate views into the two capacity-strided raw planes.
+            if not ctx.recompute and saved[0].dtype == torch.bfloat16:
+                saved = _saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)
             token_pair = () if token is None else (token, ts)
             if ctx.rebuild_dispatch is not None:
                 padded_rows = sum((n + 63) // 64 * 64 for n in counts)
@@ -562,10 +573,10 @@ class W8A8Function(torch.autograd.Function):
         return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None
 
 
-def _shared_forward_inputs(x, w1, w2, owner, placement=None):
+def _shared_forward_inputs(x, w1, w2, owner, placement=None, save_type="none", limit=0.0):
     if w1 is None:
         return ()
-    state = (x, w1, w2, x.new_empty((2, x.shape[0], w2.numel() // x.shape[-1])))
+    state = (x, w1, w2, shared_buffer(x, w2.numel() // x.shape[-1], save_type, limit))
     prepared_shared = getattr(placement, "prepared_shared", None)
     if prepared_shared is not None:
         return state + prepared_shared.forward
@@ -591,9 +602,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         runtime.ensure_alive()
         caller = runtime.use_caller_stream()
         sequence = buffer._sequence
-        limit = 0.0 if activation_clamp is None else float(activation_clamp)
-        if not math.isfinite(limit) or not 0 <= limit <= torch.finfo(torch.float32).max:
-            raise ValueError("activation_clamp must be a finite, nonnegative FP32 value")
+        limit = training_clamp(activation_clamp)
         bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
         e = buffer.num_experts // runtime.world_size
         match = validate_inputs(buffer, bs, x, ids, p)
@@ -811,14 +820,17 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             )
         else:
             provider = getattr(buffer, "shared_forward", None)
-            finish = provider(x, sw1, sw2, False) if sw1 is not None and provider is not None else None
+            finish = None
+            if sw1 is not None and provider is not None:
+                finish = start_shared_forward(provider, x, sw1, sw2, False, limit)
             shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, placement)
-            counts = _launch_forward(buffer, x, ids, p, w1, w2, y, limit, False, False, False, shared_inputs, placement, prepared)[0].counts
+            counts = _launch_forward(
+                buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, placement, prepared
+            )[0].counts
             if prepared_shared is not None:
                 placement.prepared_shared = None
             if finish is not None:
-                sy, _ = finish()
-                y.copy_((y.float() + sy.float()).to(y.dtype))
+                finish_shared_forward(finish, y, sw2.numel() // x.shape[-1], "none", limit)
         if placement and placement.uses_physical and (return_counts or stats is not None):
             # Public counts describe logical home experts, including rows a replica executed.
             totals = placement.source_counts()
