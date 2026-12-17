@@ -158,12 +158,14 @@ template<class... T> LocalTensor<float> ReduceTopkGradGroupedRow(T...) { assert(
 template<class... T> void ReduceGroupedDpBatch(T...) { assert(false); }
 template<class... T> void ReduceDpSingleGroupBatch(T...) { assert(false); }
 struct BwdSwi {
+    static inline bool expectedSiTU = false;
     struct Arguments {
+        bool k3SiTU = false;
         uint64_t gatePlaneGmAddr, upPlaneGmAddr, gateScaleGmAddr, upScaleGmAddr, gateHighGmAddr, upLowGmAddr, upHighGmAddr;
         float swigluLimit;
         uint32_t savedGateUpMode;
     };
-    void Init(Arguments) {}
+    void Init(Arguments args) { assert(args.k3SiTU == expectedSiTU); }
     void UpdateNextProblem(std::array<uint32_t, 4>) {}
     void SetDpInput(uint64_t) {}
     void LoadDpProducts(uint32_t row, uint32_t col, uint32_t take, uint32_t cols, LocalTensor<float> products)
@@ -219,6 +221,9 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
     a.experts = 16; a.topk = 8; a.ffn = F; a.hidden = 3584; a.mapStride = width;
     a.saveMode = saveMode; a.balanceMap = 1; a.flexbalFastPath = saveMode != kSaveNone; a.topkWeightType = fp32;
     a.backwardTransportFlags = enabled ? kDpOverlap : 0;
+    // Vary activation independently of the dP overlap flag.
+    BwdSwi::expectedSiTU = donate;
+    a.k3SiTU = BwdSwi::expectedSiTU;
     a.db = loBase; a.hp = hiBase; a.maps = mapBase;
     if (saveMode == kSaveNone) {
         a.hp = a.db;

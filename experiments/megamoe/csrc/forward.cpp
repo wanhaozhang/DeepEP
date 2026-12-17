@@ -356,7 +356,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
                                         const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
                                       c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home,
                                       bf16::BalancePlan* planner, const std::vector<torch::Tensor>& plannerInputs,
-                                      bool proportional, bool fixedOwner)
+                                      bool proportional, bool fixedOwner, bool k3_situ)
 {
     TORCH_CHECK(planner ? plannerInputs.size() == 3 && replica && !home.empty() : plannerInputs.empty(),
                 "A fused rank launch requires logical IDs, mapping, workspace and direct home operands");
@@ -412,6 +412,13 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         h == 3584 && n == 3584 && k == 8 && e == 16 && platform_.aic == 32 &&
         !tiling.scratchWaveSlots && tiling.mGroupsPerWave == 6 && save_gate_up && !save_dispatched_x, replica.has_value());
     tiling.bf16RouteWeight = !fp32_topk;
+    if (k3_situ) {
+        TORCH_CHECK(limit == 0 && shared.empty(), "K3 SiTU requires unclipped routed-only training");
+        tiling.actMode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActMode::SITU);
+        tiling.actSubMode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::LINEAR);
+        tiling.activationAlpha = 25.0F;
+        tiling.activationBeta = 4.0F;
+    }
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
     const auto stream = c10_npu::getCurrentNPUStream();

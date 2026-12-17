@@ -68,6 +68,7 @@ struct TrainParams {
     uint32_t transposeWeightGrad;
     uint32_t dgradSlotBase;  // First physical expert represented in the dgrad execution planes.
     uint32_t fp32WeightGrad;
+    uint32_t k3SiTU;  // Use the alignment gap before dispatchQpPlan. Keep the transport flags intact.
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
 };
 static_assert(sizeof(TrainParams) == 576 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),

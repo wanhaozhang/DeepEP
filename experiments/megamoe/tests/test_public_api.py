@@ -150,6 +150,25 @@ def test_w8a8_flexbal_reads_default_planner_from_environment(backend, monkeypatc
         )
 
 
+def test_w8a8_situ_guards(backend):
+    args = (backend.buffer.group, 4, 17, 2, 1024, 256)
+    kwargs = dict(mma_type="fp8xfp8", need_grad=True, activation="situ", max_recv_tokens=64, ranks_per_node=0)
+    with pytest.raises(ValueError, match="routed-only"):
+        api.SymmBuffer(*args, **kwargs)
+    with pytest.raises(ValueError, match="routed-only"):
+        api.SymmBuffer(*args, flexbal=True, num_shared_experts=1, **kwargs)
+    with pytest.raises(ValueError, match="Missing native"):
+        api.SymmBuffer(*args, flexbal=True, **kwargs)
+    backend.ext.build_mode = "bf16_train"
+    with pytest.raises(ValueError, match="bf16_train does not include W8A8 training"):
+        api.SymmBuffer(*args, flexbal=True, **kwargs)
+    backend.buffer._k3_situ = True
+    with pytest.raises(ValueError, match="unclipped SiTU"):
+        api.fp8_fp4_mega_moe(None, None, None, backend.buffer, activation="swiglu")
+    with pytest.raises(ValueError, match="unclipped SiTU"):
+        api.fp8_fp4_mega_moe(None, None, None, backend.buffer, activation="situ", activation_clamp=1.0)
+
+
 @pytest.mark.parametrize("flexbal", [False, True])
 @pytest.mark.parametrize("buffered", [False, True])
 def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flexbal, buffered):
@@ -182,8 +201,12 @@ def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flex
      (16, 8, 8, None), (32, 8, 8, None), (64, 8, 8, None), (128, 8, 8, None),
      (8, 8, 8, (533, 189180, 108134, 496463)), (8, 8, 8, [533, 189180, 108134, 496463, 136448])],
 )
-@pytest.mark.parametrize("fused", [False, True])
-def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, costs, fused):
+@pytest.mark.parametrize("fused,activation,mode", [
+    (False, "swiglu", "full"), (True, "swiglu", "full"),
+    (False, "situ", "full"), (False, "situ", "train"), (False, "situ", "w8a8_train"),
+])
+def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, costs, fused,
+                                               activation, mode):
     import torch
 
     def gather(output, value, **kwargs):
@@ -196,6 +219,8 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
     backend.ext.w8a8_default_udma_stages = 31
     backend.ext.training_udma_qps = Mock(return_value=32)
     backend.ext.w8a8_balance_protocol = 5
+    backend.ext.build_mode = mode
+    backend.ext._k3_situ_w8a8 = 1
     arena = Mock()
     arena.size = 6 * 3 * 1024 * 256 * 33 // 32
     arena.local_address.return_value = 0x100000
@@ -222,8 +247,10 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
         ranks_per_node=ranks_per_node, flexbal=True, flexbal_proportional=True, max_recv_tokens=64,
         num_shared_experts=int(fused), fuse_shared_and_redispatch=fused, flexbal_cost_ns=costs,
+        activation=activation,
     )
     try:
+        assert buffer._k3_situ == (activation == "situ")
         assert buffer.ranks_per_node == expected
         native._SymmetricWeightArena.assert_called_once_with(arena.size, 0)
         assert buffer._symmetric_weight_range == (0x100000, 0x400000, arena.size)

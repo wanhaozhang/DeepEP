@@ -277,7 +277,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const std::vector<torch::Tensor>& token_pair, bool dispatch_bf16, uint32_t udma_stages, bool transpose_weight_grad,
     bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out, c10::optional<torch::Tensor> balance_map,
     int64_t balance_offset, int64_t balance_epoch, c10::optional<MegaMoeBalance::ReplicaDescriptor> replica,
-    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows)
+    const std::vector<torch::Tensor>& home_weights, bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows, bool k3_situ)
 {
     using namespace MegaMoeTrainW8A8;
     const int64_t e = balance_map ? 2 * experts_ : experts_, h = hidden_, f = ffn_, k = topk_;
@@ -396,6 +396,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TrainParams a{};
     TORCH_CHECK(!balance_map || !transpose_weight_grad, "FlexBal gradient tiles require the canonical layout");
     a.transposeWeightGrad = transpose_weight_grad;
+    TORCH_CHECK(!k3_situ || (limit == 0 && shared.empty()), "K3 SiTU requires unclipped routed-only training");
+    a.k3SiTU = static_cast<uint32_t>(k3_situ);
     a.flexbalFastPath = flexbal_fast_path;
     a.dgradSlotBase = e - dgradSlots;
     if (balance_map) {

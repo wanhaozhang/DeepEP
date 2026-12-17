@@ -48,6 +48,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("quantized_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("bf16_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
 #if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
+    module.attr("_k3_situ_w8a8") = 1;
     module.def("_symmetric_weight_view", [](const torch::Tensor& like, uintptr_t address,
                                            const std::vector<int64_t>& shape, torch::ScalarType dtype,
                                            const py::capsule& capsule) {
@@ -148,7 +149,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default, py::arg("replica") = c10::nullopt,
              py::arg("home") = std::vector<torch::Tensor>{}, py::arg("planner") = nullptr,
              py::arg("planner_inputs") = std::vector<torch::Tensor>{},
-             py::arg("proportional") = false, py::arg("fixed_owner") = false)
+             py::arg("proportional") = false, py::arg("fixed_owner") = false, py::arg("k3_situ") = false)
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
@@ -179,7 +180,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("weight_grad_out") = std::vector<torch::Tensor>{},
              py::arg("balance_map") = c10::nullopt, py::arg("balance_offset") = 0, py::arg("balance_epoch") = 0,
              py::arg("replica") = c10::nullopt, py::arg("home_weights") = std::vector<torch::Tensor>{},
-             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0);
+             py::arg("flexbal_fast_path") = false, py::arg("route_weights_from_maps") = false, py::arg("token_pitch_rows") = 0,
+             py::arg("k3_situ") = false);
 #endif
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

@@ -88,7 +88,7 @@ public:
                                       bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16, uint32_t udma_stages,
                                       c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home, bf16::BalancePlan* planner,
-                    const std::vector<torch::Tensor>& plannerInputs, bool proportional, bool fixedOwner);
+                    const std::vector<torch::Tensor>& plannerInputs, bool proportional, bool fixedOwner, bool k3_situ = false);
 
     int64_t workspace_bytes() const
     {
@@ -139,7 +139,7 @@ public:
         bool transpose_weight_grad, bool fp32_weight_grad, const std::vector<torch::Tensor>& weight_grad_out,
         c10::optional<torch::Tensor> balance_map, int64_t balance_offset, int64_t balance_epoch,
         c10::optional<MegaMoeBalance::ReplicaDescriptor> replica, const std::vector<torch::Tensor>& home_weights,
-        bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows = 0);
+        bool flexbal_fast_path, bool route_weights_from_maps, int64_t token_pitch_rows = 0, bool k3_situ = false);
 
 
 private:

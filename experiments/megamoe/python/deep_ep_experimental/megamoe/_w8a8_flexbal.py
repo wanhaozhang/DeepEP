@@ -272,6 +272,7 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         replica[0] if replica else None,
         home,
         *rank_launch,
+        **({"k3_situ": True} if getattr(owner, "_k3_situ", False) else {}),
     )
     if rank_launch:
         placement.rank_launch = ()
@@ -352,6 +353,7 @@ class W8A8Function(torch.autograd.Function):
         allocations.remember(buffers)
         ctx.allocations = allocations
         ctx.owner, ctx.limit, ctx.recompute, ctx.p_dtype = owner, limit, recompute, p.dtype
+        ctx.k3_situ = getattr(owner, "_k3_situ", False)
         dgrad = (*prepared[0].dgrad_pair, *prepared[1].dgrad_pair) if prepared is not None else ()
         ctx.save_for_backward(
             w1 if prepared is None else None,
@@ -516,6 +518,8 @@ class W8A8Function(torch.autograd.Function):
                 }
                 balance_args.update(flexbal_fast_path=flexbal_fast_path,
                                     route_weights_from_maps=flexbal_fast_path)
+            if ctx.k3_situ:
+                balance_args["k3_situ"] = True
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,

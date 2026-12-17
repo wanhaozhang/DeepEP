@@ -23,6 +23,30 @@
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_w8a8_saved_layout.hpp"
 
+#include "activation/situ_tanh.hpp"
+
+// Keep the small-input polynomial and large-input sigmoid identical to
+// the forward SiTU epilogue. The caller already computed sigmoid(raw gate).
+// In place, g <- 4*tanh(g/4), u <- 25*tanh(u/25), slopes <- 1 - tanh^2.
+#define K3_SITU_TRANSFORM(g, u, dg, du, m) \
+    do { \
+        AscendC::Reg::RegTensor<float> kOneReg, kC1, kC2, kZ, kA, kQ, kPoly, kTmp, kExp, kT; \
+        AscendC::Reg::MaskReg kCmp; \
+        AscendC::Reg::Duplicate(kOneReg, 1.0f); \
+        AscendC::Reg::Duplicate(kC1, -0.333327681f); \
+        AscendC::Reg::Duplicate(kC2, 0.133152977f); \
+        AscendC::Reg::Muls(kZ, g, 0.25f, m); \
+        MEGA_MOE_SITUGLU_COMPUTE_TANH_TWOPATH(kT, kZ, m, kOneReg, kA, kQ, kPoly, kTmp, kExp, kC1, kC2, kCmp); \
+        AscendC::Reg::Muls(g, kT, 4.0f, m); \
+        AscendC::Reg::Mul(kQ, kT, kT, m); \
+        AscendC::Reg::Sub(dg, kOneReg, kQ, m); \
+        AscendC::Reg::Muls(kZ, u, 0.04f, m); \
+        MEGA_MOE_SITUGLU_COMPUTE_TANH_TWOPATH(kT, kZ, m, kOneReg, kA, kQ, kPoly, kTmp, kExp, kC1, kC2, kCmp); \
+        AscendC::Reg::Muls(u, kT, 25.0f, m); \
+        AscendC::Reg::Mul(kQ, kT, kT, m); \
+        AscendC::Reg::Sub(du, kOneReg, kQ, m); \
+    } while (0)
+
 namespace MegaMoeTrainW8A8Vec {
 
 using AscendC::SyncFunc;
@@ -122,6 +146,7 @@ public:
         uint32_t baseM{0};
         uint32_t baseN{0};
         // dsv4 swiglu_limit clamp; kMegaMoeSwigluLimitDisabled disables it.
+        bool k3SiTU{false};
         float swigluLimit{kMegaMoeSwigluLimitDisabled};
         uint32_t savedGateUpMode{MegaMoeTrainW8A8::kSaveNone};
         uint32_t topkWeightType{0};
@@ -660,6 +685,7 @@ private:
                                              uint32_t productStride = 0)
     {
         constexpr uint16_t lanes = 256U / sizeof(float);
+        const bool situ = params_.k3SiTU;
         const float limit = params_.swigluLimit;
         const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
@@ -707,6 +733,10 @@ private:
                     AscendC::Reg::Muls(neg, gateFp, -1.0F, mask);
                     AscendC::Reg::Exp(exp, neg, mask);
                     AscendC::Reg::Adds(denom, exp, 1.0F, mask);
+                    AscendC::Reg::RegTensor<float> gateSlope, upSlope;
+                    if (situ) {
+                        K3_SITU_TRANSFORM(gateFp, upFp, gateSlope, upSlope, mask);
+                    }
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
                     AscendC::Reg::Mul(hFp, silu, upFp, mask);
                     if constexpr (ForDp) {
@@ -741,6 +771,7 @@ private:
         auto* weights16 = (__ubuf__ bfloat16_t*)packedWeightBf16Ub_.GetPhyAddr();
         auto* weights32 = (__ubuf__ float*)packedWeightFp32Ub_.GetPhyAddr();
         auto* products = (__ubuf__ float*)mxDecoded_.GetPhyAddr() + dpOffset;
+        const bool situ = params_.k3SiTU;
         const float limit = params_.swigluLimit;
         __VEC_SCOPE__
         {
@@ -792,6 +823,10 @@ private:
                     AscendC::Reg::Adds(denom, exp, kOne, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(sig, oneFp, denom, mask);
                     // Differentiate the same fused FP32 SiLU/Up recipe.
+                    AscendC::Reg::RegTensor<float> gateSlope, upSlope;
+                    if (situ) {
+                        K3_SITU_TRANSFORM(gateC, upC, gateSlope, upSlope, mask);
+                    }
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateC, denom, mask);
                     if constexpr (ComputeHp) {
                         AscendC::Reg::RegTensor<float> h, hp;
@@ -809,6 +844,7 @@ private:
                     }
                     siluRounded = silu;  // Same FP32 fused activation as forward.
                     AscendC::Reg::Mul(dUpFp, dHFp, siluRounded, mask);
+                    if (situ) AscendC::Reg::Mul(dUpFp, dUpFp, upSlope, mask);
 
                     // Keep dH*Up in FP32 within the fused derivative.
                     AscendC::Reg::Mul(gradSwish, dHFp, upC, mask);
@@ -817,7 +853,11 @@ private:
                     AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
                     AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
                     AscendC::Reg::Mul(inner, gateC, oneMinusS, mask);
-                    AscendC::Reg::Adds(inner, inner, kOne, mask);
+                    if (situ) {
+                        AscendC::Reg::Add(inner, inner, gateSlope, mask);
+                    } else {
+                        AscendC::Reg::Adds(inner, inner, kOne, mask);
+                    }
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwishRounded, term, mask);
 
@@ -865,6 +905,7 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
+        const bool situ = params_.k3SiTU;
         const float limit = params_.swigluLimit;
         // The disabled limit (FLT_MAX) makes the clamps numerical no-ops;
         // skip them (and the range indicators) entirely so the unlimited
@@ -976,6 +1017,10 @@ private:
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
                         AscendC::Reg::Div<float, &kBackwardDivMode>(sig, oneFp, denom, mask);
                         // Differentiate the same fused FP32 SiLU/Up recipe.
+                        AscendC::Reg::RegTensor<float> gateSlope, upSlope;
+                        if (situ) {
+                            K3_SITU_TRANSFORM(gateC, upC, gateSlope, upSlope, mask);
+                        }
                         AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateC, denom, mask);
                         if constexpr (ComputeHp) {
                             AscendC::Reg::RegTensor<float> hp;
@@ -988,6 +1033,7 @@ private:
                         }
                         siluRounded = silu;  // Same FP32 fused activation as forward.
                         AscendC::Reg::Mul(dUpFp, dHFp, siluRounded, mask);
+                        if (situ) AscendC::Reg::Mul(dUpFp, dUpFp, upSlope, mask);
                         if (limitEnabled) {
                             AscendC::Reg::Mul(dUpFp, dUpFp, upInd, mask);
                         }
@@ -999,7 +1045,11 @@ private:
                         AscendC::Reg::Muls(oneMinusS, sig, -kOne, mask);
                         AscendC::Reg::Adds(oneMinusS, oneMinusS, kOne, mask);
                         AscendC::Reg::Mul(inner, gateC, oneMinusS, mask);
-                        AscendC::Reg::Adds(inner, inner, kOne, mask);
+                        if (situ) {
+                            AscendC::Reg::Add(inner, inner, gateSlope, mask);
+                        } else {
+                            AscendC::Reg::Adds(inner, inner, kOne, mask);
+                        }
                         AscendC::Reg::Mul(term, sig, inner, mask);
                         AscendC::Reg::Mul(dGateFp, gradSwishRounded, term, mask);
                         if (limitEnabled) {
@@ -1036,6 +1086,7 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
+        const bool situ = params_.k3SiTU;
         const float limit = params_.swigluLimit;
         // The disabled limit (FLT_MAX) makes the clamps numerical no-ops;
         // skip them entirely so the unlimited path pays nothing extra.
@@ -1094,6 +1145,10 @@ private:
                         AscendC::Reg::Exp(exp, neg, mask);
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
                         AscendC::Reg::Div<float, &kBackwardDivMode>(sig, oneFp, denom, mask);
+                        AscendC::Reg::RegTensor<float> gateSlope, upSlope;
+                        if (situ) {
+                            K3_SITU_TRANSFORM(gateFp, upFp, gateSlope, upSlope, mask);
+                        }
                         AscendC::Reg::Mul(silu, sig, gateFp, mask);
                         siluRounded = silu;  // Same FP32 fused activation as forward.
                         AscendC::Reg::Mul(result, siluRounded, upFp, mask);
@@ -1139,5 +1194,7 @@ private:
 };
 
 }  // namespace MegaMoeTrainW8A8Vec
+
+#undef K3_SITU_TRANSFORM
 
 #endif  // DEEPEP_BLOCK_SWIGLU_BACKWARD_TRAIN_W8A8_H

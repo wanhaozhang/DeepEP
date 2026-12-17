@@ -24,6 +24,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.packedTopkWeightsGmAddr = Addr(a.packedP);
     args.baseM = 128;
     args.baseN = 256;
+    args.k3SiTU = a.k3SiTU != 0;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
     args.savedGateUpMode = a.saveMode;
@@ -226,6 +227,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
     args.gateHighGmAddr = Addr(a.gateHigh);
     args.upLowGmAddr = Addr(a.upLow);
     args.upHighGmAddr = Addr(a.upHigh);
+    args.k3SiTU = a.k3SiTU != 0;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     args.savedGateUpMode = a.saveMode;
     swi.Init(args);
@@ -486,6 +488,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     args.gateHighGmAddr = Addr(a.gateHigh);
     args.upLowGmAddr = Addr(a.upLow);
     args.upHighGmAddr = Addr(a.upHigh);
+    args.k3SiTU = a.k3SiTU != 0;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     args.savedGateUpMode = a.saveMode;
     swi.Init(args);
