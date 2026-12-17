@@ -246,11 +246,22 @@ private:
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
+    __aicore__ inline uint32_t BackwardUdmaBaseQueue() const
+    {
+        return MegaMoeImpl::TrainingUdmaQueueForOwner(
+            VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+    }
+    __aicore__ inline uint32_t BackwardUdmaShift() const
+    {
+        // Scope +8U port-symmetric QP 0 bypass strictly to single-node (world <= ranksPerNode)
+        // so multi-node EP > ranksPerNode keeps <= 32 token QPs, preserving 24:8 plane weights
+        // and the STARS 2.0 64-Jetty budget for concurrent FSDP/CP/PP/TP collectives.
+        const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
+        return (a.world <= a.ranksPerNode && totalQps >= GetBlockNum() + 8U) ? 8U : 0U;
+    }
     __aicore__ inline uint32_t BackwardUdmaQueue() const
     {
-        const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
-            VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
-        return BackwardTokenQueue(qp, a.backwardTransportFlags);
+        return BackwardTokenQueue(BackwardUdmaBaseQueue(), a.backwardTransportFlags) + BackwardUdmaShift();
     }
 #endif
     __aicore__ inline bool OwnsDxCombine() const
@@ -266,8 +277,21 @@ private:
     {
         return reinterpret_cast<GM_ADDR>(p);
     }
+    uint64_t peerBases_[MegaMoeBalance::kMaxWorld]{};
+    bool hasPeerBases_ = false;
+    __aicore__ inline void InitPeerBaseCache()
+    {
+        if (a.peers && a.world <= MegaMoeBalance::kMaxWorld) {
+            auto* peers = reinterpret_cast<const __gm__ uint64_t*>(a.peers);
+            for (uint32_t r = 0; r < a.world; ++r) {
+                peerBases_[r] = peers[r];
+            }
+            hasPeerBases_ = true;
+        }
+    }
     __aicore__ inline GM_ADDR Peer(uint32_t rank, uint64_t offset) const
     {
+        if (hasPeerBases_) return reinterpret_cast<GM_ADDR>(peerBases_[rank] + offset);
         auto peers = reinterpret_cast<__gm__ uint64_t*>(a.peers);
         return reinterpret_cast<GM_ADDR>(ReadGmByPassDCache(peers + rank) + offset);
     }
@@ -1093,6 +1117,8 @@ __aicore__ inline void FusedTrain::Combine(bool backward)
 // published once, instead of exporting FP32 partials and syncing every strip.
 __aicore__ inline void FusedTrain::Backward()
 {
+    InitPeerBaseCache();
+    InitExpertOffsetCache();
     int64_t oriCtrl = 0;
     if constexpr (g_coreType == AIV) {
         oriCtrl = GetCtrlSpr<60, 60>();

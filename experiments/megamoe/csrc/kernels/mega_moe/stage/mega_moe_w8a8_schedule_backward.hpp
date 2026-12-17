@@ -2251,8 +2251,9 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers() const
         return 0U;
     }
     const uint32_t blockNum = GetBlockNum();
+    const uint32_t replicaQpBase = blockNum + BackwardUdmaShift();
     const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
-    if (totalQps <= blockNum) return 0U;
+    if (totalQps <= replicaQpBase) return 0U;
     const uint32_t home = static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
     const uint32_t phys = static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kPhysicalExperts]);
     const uint32_t slots = phys - home;
@@ -2269,6 +2270,9 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers() const
         const int32_t expert = I32(a.balanceMap, uint64_t(a.rank) * phys + slot);
         if (expert < 0) continue;
         const uint32_t owner = static_cast<uint32_t>(expert) / home;
+        // Keep spare-QP W1.T UDMA GETs intra-node so cross-node replicas do not
+        // contend with skewed dX/dP traffic on the narrow 2-port inter-node plane.
+        if (a.ranksPerNode && (owner / a.ranksPerNode) != (a.rank / a.ranksPerNode)) return 0U;
         if (owner < 64U) {
             const uint64_t bit = 1ULL << owner;
             if (seenOwnerLo & bit) return 0U;
@@ -2279,7 +2283,7 @@ __aicore__ inline uint32_t FusedTrain::BackwardReplicaWeightWorkers() const
             seenOwnerHi |= bit;
         }
     }
-    const uint32_t spare = totalQps - blockNum;
+    const uint32_t spare = totalQps - replicaQpBase;
     return spare < blockNum ? spare : blockNum;
 }
 
@@ -2294,7 +2298,7 @@ __aicore__ inline void FusedTrain::SubmitBackwardReplicaGet(uint32_t matrix, uin
     const uint32_t depth = matrix ? a.hidden : 2U * a.ffn;
     const uint32_t rows = matrix ? a.ffn : a.hidden;
     const uint64_t plane = uint64_t(rows) * depth;
-    const uint32_t qp = GetBlockNum() + worker;
+    const uint32_t qp = GetBlockNum() + BackwardUdmaShift() + worker;
     GM_ADDR dstBaseData = Addr(matrix ? a.w2b : a.w1b);
     GM_ADDR dstBaseScale = Addr(matrix ? a.s2b : a.s1b);
     PipeBarrier<PIPE_ALL>();
@@ -2340,7 +2344,7 @@ __aicore__ inline void FusedTrain::RetireBackwardReplicaGet(uint32_t matrix, uin
     if (peerMaskLo == 0ULL && peerMaskHi == 0ULL) return;
     using namespace MegaMoeBalance;
     const uint32_t worker = VCore() / 2U;
-    const uint32_t qp = GetBlockNum() + worker;
+    const uint32_t qp = GetBlockNum() + BackwardUdmaShift() + worker;
     const auto retireWord = [&](uint64_t& mask, uint32_t basePeer) __aicore__ {
         while (mask != 0ULL) {
             const uint32_t peer = basePeer + static_cast<uint32_t>(__builtin_ctzll(mask));

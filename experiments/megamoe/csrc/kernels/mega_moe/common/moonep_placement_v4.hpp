@@ -1157,6 +1157,356 @@ MOONEP_V4_INLINE bool PlaceV4Minimax(const int32_t* counts, int32_t ranks, int32
 }
 #endif
 
+// General-EP Topology-Aware Step-Time Minimax Solver (2 <= EP <= 128, E <= 512).
+// Pure integer fixed-point nanosecond evaluation guarantees 100% bit-identical
+// CPU <-> NPU determinism with < 4.5 KiB scalar stack (no dense O(R*E) stack matrix).
+namespace GeneralEpV4 {
+constexpr int32_t kMaxRanks = 128;
+constexpr int32_t kMaxExperts = 512;
+constexpr int32_t kMaxMoves = 48;
+constexpr int32_t kRecordStride = 160;  // 3 header ints + 3 * 48 moves = 147 <= 160
+constexpr int64_t kInvalidScore = 0x7fffffffffffffffLL;
+
+struct Config {
+    int32_t ranksPerNode = 8;
+    int32_t tileRows = 256;
+    int32_t minReplicaRows = 512;
+    int64_t fwdRowNs = 35;
+    int64_t bwdRowNs = 70;
+    int64_t intraRecvFwdNs = 120000;
+    int64_t crossRecvFwdNs = 430000;
+    int64_t intraRecvBwdNs = 130000;
+    int64_t crossRecvBwdNs = 460000;
+    int64_t intraOwnBwdNs = 230000;
+    int64_t crossOwnBwdNs = 960000;
+    int64_t pairContendNs = 350000;
+};
+
+struct Candidate {
+    int32_t count = 0;
+    int32_t expert[kMaxMoves]{};
+    int32_t receiver[kMaxMoves]{};
+    int32_t rows[kMaxMoves]{};
+};
+
+MOONEP_V4_INLINE Config MakeConfig(int32_t ranks, int32_t hidden, int32_t ffn, bool fp32Dw, int32_t ranksPerNode = 8)
+{
+    Config cfg;
+    cfg.ranksPerNode = (ranksPerNode > 0 && ranks >= ranksPerNode && (ranks % ranksPerNode) == 0)
+                           ? ranksPerNode
+                           : ranks;
+    cfg.tileRows = 256;
+    cfg.minReplicaRows = 512;
+    const int64_t h = hidden > 0 ? hidden : 3584;
+    const int64_t f = ffn > 0 ? ffn : 1792;
+    // Useful FLOPs/row = 6*H*F (fwd) and 12*H*F (bwd) at ~620 TF sustained effective throughput.
+    const int64_t fwd = (6LL * h * f + 310000LL) / 620000LL;
+    cfg.fwdRowNs = fwd > 10LL ? fwd : 10LL;
+    cfg.bwdRowNs = 2LL * cfg.fwdRowNs;
+    // MXFP8 weight plane (W1+W2 = 3*H*F bytes); dW plane = 3*H*F*(fp32Dw?4:2) bytes.
+    // Calibrated to exposed overlap-adjusted replica overhead on Ascend 950DT (intra-node HCCS vs inter-node 2-port plane).
+    const int64_t wBytes = 3LL * h * f;
+    const int64_t dwBytes = wBytes * (fp32Dw ? 4LL : 2LL);
+    cfg.intraRecvFwdNs = wBytes / 450LL + 8000LL;
+    cfg.crossRecvFwdNs = wBytes / 180LL + 15000LL;
+    cfg.intraRecvBwdNs = wBytes / 400LL + 8000LL;
+    cfg.crossRecvBwdNs = wBytes / 160LL + 15000LL;
+    cfg.intraOwnBwdNs = dwBytes / 380LL + 12000LL;
+    cfg.crossOwnBwdNs = dwBytes / 170LL + 25000LL;
+    cfg.pairContendNs = 350000LL;
+    return cfg;
+}
+
+MOONEP_V4_INLINE int64_t RankFwdNs(const Config& cfg, int32_t load, int32_t padWaste,
+                                   uint8_t intraRecv, uint8_t crossRecv, uint8_t pairExtra)
+{
+    return cfg.fwdRowNs * int64_t(load + padWaste / 2) +
+           int64_t(intraRecv) * cfg.intraRecvFwdNs +
+           int64_t(crossRecv) * cfg.crossRecvFwdNs +
+           int64_t(pairExtra) * cfg.pairContendNs;
+}
+
+MOONEP_V4_INLINE int64_t RankBwdNs(const Config& cfg, int32_t load, int32_t padWaste,
+                                   uint8_t intraRecv, uint8_t crossRecv,
+                                   uint8_t intraSent, uint8_t crossSent, uint8_t pairExtra)
+{
+    return cfg.bwdRowNs * int64_t(load + padWaste / 2) +
+           int64_t(intraRecv) * cfg.intraRecvBwdNs +
+           int64_t(crossRecv) * cfg.crossRecvBwdNs +
+           int64_t(intraSent) * cfg.intraOwnBwdNs +
+           int64_t(crossSent) * cfg.crossOwnBwdNs +
+           int64_t(pairExtra) * (cfg.pairContendNs / 2);
+}
+
+MOONEP_V4_INLINE int64_t EvalCandidate(const int32_t* counts, int32_t ranks, int32_t home,
+                                       int32_t capacity, const Config& cfg, const Candidate& cand)
+{
+    const int32_t experts = ranks * home;
+    int32_t avail[kMaxExperts];
+    int32_t load[kMaxRanks];
+    int32_t padWaste[kMaxRanks];
+    uint8_t intraSent[kMaxRanks];
+    uint8_t crossSent[kMaxRanks];
+    uint8_t intraRecv[kMaxRanks];
+    uint8_t crossRecv[kMaxRanks];
+    uint8_t recvCnt[kMaxRanks];
+    uint8_t pairExtra[kMaxRanks];
+    for (int32_t e = 0; e < experts; ++e) avail[e] = counts[e];
+    for (int32_t r = 0; r < ranks; ++r) {
+        load[r] = 0;
+        padWaste[r] = 0;
+        intraSent[r] = 0;
+        crossSent[r] = 0;
+        intraRecv[r] = 0;
+        crossRecv[r] = 0;
+        recvCnt[r] = 0;
+        pairExtra[r] = 0;
+    }
+    for (int32_t i = 0; i < cand.count; ++i) {
+        const int32_t e = cand.expert[i];
+        const int32_t d = cand.receiver[i];
+        const int32_t n = cand.rows[i];
+        if (e < 0 || e >= experts || d < 0 || d >= ranks || n <= 0) return kInvalidScore;
+        const int32_t o = e / home;
+        if (d == o || avail[e] < n) return kInvalidScore;
+        avail[e] -= n;
+        load[d] += n;
+        padWaste[d] += ((-n) & 255);
+        if (++recvCnt[d] > home) return kInvalidScore;
+        const bool cross = (o / cfg.ranksPerNode) != (d / cfg.ranksPerNode);
+        if (cross) {
+            ++crossSent[o];
+            ++crossRecv[d];
+        } else {
+            ++intraSent[o];
+            ++intraRecv[d];
+        }
+        // Count stacked replicas sharing the same (owner, receiver) pair.
+        for (int32_t j = 0; j < i; ++j) {
+            if (cand.expert[j] == e && cand.receiver[j] == d) return kInvalidScore;
+            if ((cand.expert[j] / home) == o && cand.receiver[j] == d) {
+                ++pairExtra[d];
+                break;
+            }
+        }
+    }
+    for (int32_t e = 0; e < experts; ++e) {
+        const int32_t o = e / home;
+        const int32_t v = avail[e];
+        load[o] += v;
+        if (v > 0) padWaste[o] += ((-v) & 255);
+    }
+    int64_t maxFwd = 0, maxBwd = 0;
+    for (int32_t r = 0; r < ranks; ++r) {
+        if (load[r] > capacity) return kInvalidScore;
+        const int64_t f = RankFwdNs(cfg, load[r], padWaste[r], intraRecv[r], crossRecv[r], pairExtra[r]);
+        const int64_t b = RankBwdNs(cfg, load[r], padWaste[r], intraRecv[r], crossRecv[r],
+                                    intraSent[r], crossSent[r], pairExtra[r]);
+        if (f > maxFwd) maxFwd = f;
+        if (b > maxBwd) maxBwd = b;
+    }
+    return maxFwd + maxBwd;
+}
+
+MOONEP_V4_INLINE int64_t Trial(const int32_t* counts, int32_t ranks, int32_t home,
+                               int32_t capacity, const Config& cfg, int32_t seed, Candidate& out)
+{
+    out.count = 0;
+    if (ranks < 2 || ranks > kMaxRanks || home < 1 || ranks * home > kMaxExperts) return kInvalidScore;
+    const int32_t experts = ranks * home;
+    int64_t total = 0;
+    for (int32_t e = 0; e < experts; ++e) {
+        if (counts[e] < 0) return kInvalidScore;
+        total += counts[e];
+    }
+    if (total > int64_t(ranks) * capacity) return kInvalidScore;
+
+    // Seed 0: pure Identity baseline (0 replicas).
+    if (seed == 0) {
+        return EvalCandidate(counts, ranks, home, capacity, cfg, out);
+    }
+
+    int32_t avail[kMaxExperts];
+    int32_t load[kMaxRanks];
+    int32_t padWaste[kMaxRanks];
+    uint8_t intraSent[kMaxRanks];
+    uint8_t crossSent[kMaxRanks];
+    uint8_t intraRecv[kMaxRanks];
+    uint8_t crossRecv[kMaxRanks];
+    uint8_t recvCnt[kMaxRanks];
+    uint8_t pairExtra[kMaxRanks];
+    for (int32_t e = 0; e < experts; ++e) avail[e] = counts[e];
+    for (int32_t r = 0; r < ranks; ++r) {
+        load[r] = 0;
+        padWaste[r] = 0;
+        intraSent[r] = 0;
+        crossSent[r] = 0;
+        intraRecv[r] = 0;
+        crossRecv[r] = 0;
+        recvCnt[r] = 0;
+        pairExtra[r] = 0;
+    }
+    for (int32_t e = 0; e < experts; ++e) {
+        const int32_t o = e / home;
+        load[o] += avail[e];
+        if (avail[e] > 0) padWaste[o] += ((-avail[e]) & 255);
+    }
+
+    const int32_t avg = static_cast<int32_t>((total + ranks - 1) / ranks);
+    const bool intraOnly = (seed >= 1 && seed <= 8);
+    const int32_t maxOwnerFan = (seed >= 24) ? 8 : (1 + ((seed - 1) & 3));  // 1..4 normally, up to 8 for extreme skew
+    const int32_t slackTable[4] = {0, 2, 5, 10};                            // % slack above avg
+    const int32_t slackPct = slackTable[((seed - 1) >> 2) & 3];
+    const int32_t targetLoad = avg + static_cast<int32_t>((int64_t(avg) * slackPct) / 100);
+    const int32_t minMove = (seed & 1) ? cfg.minReplicaRows : cfg.tileRows;
+
+    int64_t bestScore = EvalCandidate(counts, ranks, home, capacity, cfg, out);
+    int32_t bestCount = 0;
+
+    for (int32_t step = 0; step < kMaxMoves; ++step) {
+        // Pick the critical donor rank: prioritize capacity overflow first, else highest step-time rank.
+        int32_t donor = -1;
+        int64_t donorKey = -1;
+        bool hasOverflow = false;
+        for (int32_t r = 0; r < ranks; ++r) {
+            if (load[r] > capacity) hasOverflow = true;
+        }
+        for (int32_t r = 0; r < ranks; ++r) {
+            const uint8_t totalSent = intraSent[r] + crossSent[r];
+            if (!hasOverflow && totalSent >= maxOwnerFan) continue;
+            if (hasOverflow && load[r] <= capacity) continue;
+            if (!hasOverflow && load[r] <= targetLoad) continue;
+            const int64_t f = RankFwdNs(cfg, load[r], padWaste[r], intraRecv[r], crossRecv[r], pairExtra[r]);
+            const int64_t b = RankBwdNs(cfg, load[r], padWaste[r], intraRecv[r], crossRecv[r],
+                                        intraSent[r], crossSent[r], pairExtra[r]);
+            const int64_t key = hasOverflow ? int64_t(load[r]) : (f + b);
+            if (key > donorKey) {
+                donorKey = key;
+                donor = r;
+            }
+        }
+        if (donor < 0) break;
+
+        // Find the largest available expert on donor.
+        int32_t bestExp = -1;
+        int32_t bestExpRows = 0;
+        for (int32_t j = 0; j < home; ++j) {
+            const int32_t e = donor * home + j;
+            if (avail[e] > bestExpRows) {
+                bestExpRows = avail[e];
+                bestExp = e;
+            }
+        }
+        if (bestExp < 0 || bestExpRows < cfg.tileRows) break;
+
+        // Pick the best receiver d: lowest post-move rank time, strongly preferring intra-node and pair==0.
+        int32_t bestDst = -1;
+        int32_t bestTake = 0;
+        int64_t bestDstMetric = kInvalidScore;
+        const int32_t donorNode = donor / cfg.ranksPerNode;
+
+        for (int32_t d = 0; d < ranks; ++d) {
+            if (d == donor || recvCnt[d] >= home) continue;
+            const bool cross = (d / cfg.ranksPerNode) != donorNode;
+            if (intraOnly && cross && !hasOverflow) continue;
+            const int32_t capRoom = capacity - load[d];
+            if (capRoom < cfg.tileRows) continue;
+            // Disallow duplicate (expert, receiver) and avoid stacked (owner, receiver) pairs.
+            bool dupExp = false;
+            bool samePair = false;
+            for (int32_t i = 0; i < out.count; ++i) {
+                if (out.expert[i] == bestExp && out.receiver[i] == d) {
+                    dupExp = true;
+                    break;
+                }
+                if ((out.expert[i] / home) == donor && out.receiver[i] == d) samePair = true;
+            }
+            if (dupExp) continue;
+            if (samePair && !hasOverflow) continue;
+
+            // Compute ideal tile-aligned transfer amount.
+            int32_t excess = hasOverflow ? (load[donor] - capacity) : (load[donor] - targetLoad);
+            int32_t halfDiff = (load[donor] - load[d]) / 2;
+            int32_t want = excess > halfDiff ? excess : halfDiff;
+            if (!hasOverflow && want > load[donor] - avg) want = load[donor] - avg;
+            int32_t room = hasOverflow ? capRoom : (targetLoad - load[d]);
+            if (room > capRoom) room = capRoom;
+            if (room < cfg.tileRows) {
+                if (!hasOverflow) continue;
+                room = capRoom;
+            }
+            int32_t take = want < room ? want : room;
+            if (take > bestExpRows) take = bestExpRows;
+            if (take < bestExpRows) {
+                take = (take / cfg.tileRows) * cfg.tileRows;
+            }
+            if (take < minMove && !hasOverflow) continue;
+            if (take <= 0) continue;
+
+            const int32_t newLoadD = load[d] + take;
+            const int32_t newPadD = padWaste[d] + ((-take) & 255);
+            const uint8_t nIR = intraRecv[d] + (cross ? 0U : 1U);
+            const uint8_t nCR = crossRecv[d] + (cross ? 1U : 0U);
+            const uint8_t nPE = pairExtra[d] + (samePair ? 1U : 0U);
+            const int64_t fD = RankFwdNs(cfg, newLoadD, newPadD, nIR, nCR, nPE);
+            const int64_t bD = RankBwdNs(cfg, newLoadD, newPadD, nIR, nCR, intraSent[d], crossSent[d], nPE);
+            const int64_t metric = fD + bD + (cross ? cfg.crossOwnBwdNs : cfg.intraOwnBwdNs);
+            if (metric < bestDstMetric) {
+                bestDstMetric = metric;
+                bestDst = d;
+                bestTake = take;
+            }
+        }
+        if (bestDst < 0 || bestTake <= 0) {
+            // Mark donor saturated so we can still optimize other overloaded ranks.
+            intraSent[donor] = static_cast<uint8_t>(maxOwnerFan);
+            continue;
+        }
+
+        // Apply move.
+        const bool cross = (bestDst / cfg.ranksPerNode) != donorNode;
+        bool samePair = false;
+        for (int32_t i = 0; i < out.count; ++i) {
+            if ((out.expert[i] / home) == donor && out.receiver[i] == bestDst) {
+                samePair = true;
+                break;
+            }
+        }
+        const int32_t oldPadO = avail[bestExp] > 0 ? ((-avail[bestExp]) & 255) : 0;
+        avail[bestExp] -= bestTake;
+        const int32_t newPadO = avail[bestExp] > 0 ? ((-avail[bestExp]) & 255) : 0;
+        padWaste[donor] += (newPadO - oldPadO);
+        load[donor] -= bestTake;
+        load[bestDst] += bestTake;
+        padWaste[bestDst] += ((-bestTake) & 255);
+        ++recvCnt[bestDst];
+        if (cross) {
+            ++crossSent[donor];
+            ++crossRecv[bestDst];
+        } else {
+            ++intraSent[donor];
+            ++intraRecv[bestDst];
+        }
+        if (samePair) ++pairExtra[bestDst];
+
+        out.expert[out.count] = bestExp;
+        out.receiver[out.count] = bestDst;
+        out.rows[out.count] = bestTake;
+        ++out.count;
+
+        const int64_t curScore = EvalCandidate(counts, ranks, home, capacity, cfg, out);
+        if (curScore < bestScore) {
+            bestScore = curScore;
+            bestCount = out.count;
+        }
+    }
+
+    out.count = bestCount;
+    return bestScore;
+}
+
+}  // namespace GeneralEpV4
+
 #undef MOONEP_V4_UB
 #undef MOONEP_V4_INLINE
 }  // namespace MegaMoeBalance

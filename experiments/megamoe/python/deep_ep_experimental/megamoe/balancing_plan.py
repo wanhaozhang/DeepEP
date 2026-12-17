@@ -294,6 +294,16 @@ def _locality_source_quota(source, destination):
     return quota
 
 
+def _build_source_quota(source, destination, quota_mode):
+    if quota_mode == "interval":
+        return _source_quota(source, destination)
+    if quota_mode == "proportional":
+        return _proportional_source_quota(source, destination)
+    if quota_mode == "locality":
+        return _locality_source_quota(source, destination)
+    raise ValueError(f"unsupported quota_mode: {quota_mode!r}")
+
+
 @dataclass(frozen=True)
 class V4StepTimeParams:
     """Live Ascend 950DT silicon-calibrated parameters for Unified v4 (1.33% Total MAPE)."""
@@ -890,6 +900,327 @@ def _v4_acyclic_pair_spread_start(totals, ep, home, max_slots, capacity, tile_ro
     return dest
 
 
+def _gen_ep_v4_make_config(ranks, hidden, ffn, fp32_dw, ranks_per_node=8):
+    rpn = ranks_per_node if (ranks_per_node > 0 and ranks >= ranks_per_node and ranks % ranks_per_node == 0) else ranks
+    h = int(hidden) if hidden > 0 else 3584
+    f = int(ffn) if ffn > 0 else 1792
+    fwd = (6 * h * f + 310000) // 620000
+    fwd_row_ns = fwd if fwd > 10 else 10
+    bwd_row_ns = 2 * fwd_row_ns
+    w_bytes = 3 * h * f
+    dw_bytes = w_bytes * (4 if fp32_dw else 2)
+    return {
+        "ranks_per_node": rpn,
+        "tile_rows": 256,
+        "min_replica_rows": 512,
+        "fwd_row_ns": fwd_row_ns,
+        "bwd_row_ns": bwd_row_ns,
+        "intra_recv_fwd_ns": w_bytes // 450 + 8000,
+        "cross_recv_fwd_ns": w_bytes // 180 + 15000,
+        "intra_recv_bwd_ns": w_bytes // 400 + 8000,
+        "cross_recv_bwd_ns": w_bytes // 160 + 15000,
+        "intra_own_bwd_ns": dw_bytes // 380 + 12000,
+        "cross_own_bwd_ns": dw_bytes // 170 + 25000,
+        "pair_contend_ns": 350000,
+    }
+
+
+def _gen_ep_v4_rank_fwd_ns(cfg, load, pad_waste, intra_recv, cross_recv, pair_extra):
+    return (
+        cfg["fwd_row_ns"] * (load + pad_waste // 2)
+        + intra_recv * cfg["intra_recv_fwd_ns"]
+        + cross_recv * cfg["cross_recv_fwd_ns"]
+        + pair_extra * cfg["pair_contend_ns"]
+    )
+
+
+def _gen_ep_v4_rank_bwd_ns(cfg, load, pad_waste, intra_recv, cross_recv, intra_sent, cross_sent, pair_extra):
+    return (
+        cfg["bwd_row_ns"] * (load + pad_waste // 2)
+        + intra_recv * cfg["intra_recv_bwd_ns"]
+        + cross_recv * cfg["cross_recv_bwd_ns"]
+        + intra_sent * cfg["intra_own_bwd_ns"]
+        + cross_sent * cfg["cross_own_bwd_ns"]
+        + pair_extra * (cfg["pair_contend_ns"] // 2)
+    )
+
+
+def _gen_ep_v4_eval(counts, ranks, home, capacity, cfg, moves):
+    k_invalid = (1 << 63) - 1
+    experts = ranks * home
+    avail = list(counts)
+    load = [0] * ranks
+    pad_waste = [0] * ranks
+    intra_sent = [0] * ranks
+    cross_sent = [0] * ranks
+    intra_recv = [0] * ranks
+    cross_recv = [0] * ranks
+    recv_cnt = [0] * ranks
+    pair_extra = [0] * ranks
+    rpn = cfg["ranks_per_node"]
+    for i, (e, d, n) in enumerate(moves):
+        if e < 0 or e >= experts or d < 0 or d >= ranks or n <= 0:
+            return k_invalid
+        o = e // home
+        if d == o or avail[e] < n:
+            return k_invalid
+        avail[e] -= n
+        load[d] += n
+        pad_waste[d] += (-n) & 255
+        recv_cnt[d] += 1
+        if recv_cnt[d] > home:
+            return k_invalid
+        if (o // rpn) != (d // rpn):
+            cross_sent[o] += 1
+            cross_recv[d] += 1
+        else:
+            intra_sent[o] += 1
+            intra_recv[d] += 1
+        for j in range(i):
+            ej, dj, _ = moves[j]
+            if ej == e and dj == d:
+                return k_invalid
+            if (ej // home) == o and dj == d:
+                pair_extra[d] += 1
+                break
+    for e in range(experts):
+        o = e // home
+        v = avail[e]
+        load[o] += v
+        if v > 0:
+            pad_waste[o] += (-v) & 255
+    max_fwd = 0
+    max_bwd = 0
+    for r in range(ranks):
+        if load[r] > capacity:
+            return k_invalid
+        f = _gen_ep_v4_rank_fwd_ns(cfg, load[r], pad_waste[r], intra_recv[r], cross_recv[r], pair_extra[r])
+        b = _gen_ep_v4_rank_bwd_ns(
+            cfg, load[r], pad_waste[r], intra_recv[r], cross_recv[r], intra_sent[r], cross_sent[r], pair_extra[r]
+        )
+        if f > max_fwd:
+            max_fwd = f
+        if b > max_bwd:
+            max_bwd = b
+    return max_fwd + max_bwd
+
+
+def _gen_ep_v4_trial(counts, ranks, home, capacity, cfg, seed):
+    k_invalid = (1 << 63) - 1
+    k_max_moves = 48
+    if ranks < 2 or ranks > 128 or home < 1 or ranks * home > 512:
+        return k_invalid, []
+    experts = ranks * home
+    if any(c < 0 for c in counts) or sum(counts) > ranks * capacity:
+        return k_invalid, []
+    if seed == 0:
+        return _gen_ep_v4_eval(counts, ranks, home, capacity, cfg, []), []
+
+    avail = list(counts)
+    load = [0] * ranks
+    pad_waste = [0] * ranks
+    intra_sent = [0] * ranks
+    cross_sent = [0] * ranks
+    intra_recv = [0] * ranks
+    cross_recv = [0] * ranks
+    recv_cnt = [0] * ranks
+    pair_extra = [0] * ranks
+    for e in range(experts):
+        o = e // home
+        load[o] += avail[e]
+        if avail[e] > 0:
+            pad_waste[o] += (-avail[e]) & 255
+
+    total = sum(counts)
+    avg = (total + ranks - 1) // ranks
+    intra_only = 1 <= seed <= 8
+    max_owner_fan = 8 if seed >= 24 else (1 + ((seed - 1) & 3))
+    slack_pct = (0, 2, 5, 10)[((seed - 1) >> 2) & 3]
+    target_load = avg + (avg * slack_pct) // 100
+    tile = cfg["tile_rows"]
+    min_move = cfg["min_replica_rows"] if (seed & 1) else tile
+    rpn = cfg["ranks_per_node"]
+
+    moves = []
+    best_score = _gen_ep_v4_eval(counts, ranks, home, capacity, cfg, moves)
+    best_count = 0
+
+    for _ in range(k_max_moves):
+        has_overflow = any(load[r] > capacity for r in range(ranks))
+        donor = -1
+        donor_key = -1
+        for r in range(ranks):
+            total_sent = intra_sent[r] + cross_sent[r]
+            if not has_overflow and total_sent >= max_owner_fan:
+                continue
+            if has_overflow and load[r] <= capacity:
+                continue
+            if not has_overflow and load[r] <= target_load:
+                continue
+            f = _gen_ep_v4_rank_fwd_ns(cfg, load[r], pad_waste[r], intra_recv[r], cross_recv[r], pair_extra[r])
+            b = _gen_ep_v4_rank_bwd_ns(
+                cfg, load[r], pad_waste[r], intra_recv[r], cross_recv[r], intra_sent[r], cross_sent[r], pair_extra[r]
+            )
+            key = load[r] if has_overflow else (f + b)
+            if key > donor_key:
+                donor_key = key
+                donor = r
+        if donor < 0:
+            break
+
+        best_exp = -1
+        best_exp_rows = 0
+        for j in range(home):
+            e = donor * home + j
+            if avail[e] > best_exp_rows:
+                best_exp_rows = avail[e]
+                best_exp = e
+        if best_exp < 0 or best_exp_rows < tile:
+            break
+
+        best_dst = -1
+        best_take = 0
+        best_metric = k_invalid
+        donor_node = donor // rpn
+        for d in range(ranks):
+            if d == donor or recv_cnt[d] >= home:
+                continue
+            cross = (d // rpn) != donor_node
+            if intra_only and cross and not has_overflow:
+                continue
+            cap_room = capacity - load[d]
+            if cap_room < tile:
+                continue
+            dup_exp = False
+            same_pair = False
+            for ej, dj, _ in moves:
+                if ej == best_exp and dj == d:
+                    dup_exp = True
+                    break
+                if (ej // home) == donor and dj == d:
+                    same_pair = True
+            if dup_exp or (same_pair and not has_overflow):
+                continue
+
+            excess = (load[donor] - capacity) if has_overflow else (load[donor] - target_load)
+            half_diff = (load[donor] - load[d]) // 2
+            want = excess if excess > half_diff else half_diff
+            if not has_overflow and want > load[donor] - avg:
+                want = load[donor] - avg
+            room = cap_room if has_overflow else (target_load - load[d])
+            if room > cap_room:
+                room = cap_room
+            if room < tile:
+                if not has_overflow:
+                    continue
+                room = cap_room
+            take = want if want < room else room
+            if take > best_exp_rows:
+                take = best_exp_rows
+            if take < best_exp_rows:
+                take = (take // tile) * tile
+            if take < min_move and not has_overflow:
+                continue
+            if take <= 0:
+                continue
+
+            new_load_d = load[d] + take
+            new_pad_d = pad_waste[d] + ((-take) & 255)
+            n_ir = intra_recv[d] + (0 if cross else 1)
+            n_cr = cross_recv[d] + (1 if cross else 0)
+            n_pe = pair_extra[d] + (1 if same_pair else 0)
+            f_d = _gen_ep_v4_rank_fwd_ns(cfg, new_load_d, new_pad_d, n_ir, n_cr, n_pe)
+            b_d = _gen_ep_v4_rank_bwd_ns(cfg, new_load_d, new_pad_d, n_ir, n_cr, intra_sent[d], cross_sent[d], n_pe)
+            metric = f_d + b_d + (cfg["cross_own_bwd_ns"] if cross else cfg["intra_own_bwd_ns"])
+            if metric < best_metric:
+                best_metric = metric
+                best_dst = d
+                best_take = take
+
+        if best_dst < 0 or best_take <= 0:
+            intra_sent[donor] = max_owner_fan
+            continue
+
+        cross = (best_dst // rpn) != donor_node
+        same_pair = any((ej // home) == donor and dj == best_dst for ej, dj, _ in moves)
+        old_pad_o = ((-avail[best_exp]) & 255) if avail[best_exp] > 0 else 0
+        avail[best_exp] -= best_take
+        new_pad_o = ((-avail[best_exp]) & 255) if avail[best_exp] > 0 else 0
+        pad_waste[donor] += new_pad_o - old_pad_o
+        load[donor] -= best_take
+        load[best_dst] += best_take
+        pad_waste[best_dst] += (-best_take) & 255
+        recv_cnt[best_dst] += 1
+        if cross:
+            cross_sent[donor] += 1
+            cross_recv[best_dst] += 1
+        else:
+            intra_sent[donor] += 1
+            intra_recv[best_dst] += 1
+        if same_pair:
+            pair_extra[best_dst] += 1
+        moves.append((best_exp, best_dst, best_take))
+        cur_score = _gen_ep_v4_eval(counts, ranks, home, capacity, cfg, moves)
+        if cur_score < best_score:
+            best_score = cur_score
+            best_count = len(moves)
+
+    return best_score, moves[:best_count]
+
+
+def plan_general_ep_v4_minimax(
+    source_counts,
+    *,
+    home_experts,
+    replica_slots,
+    max_recv_tokens,
+    hidden=3584,
+    ffn=1792,
+    dw_dtype="bf16",
+    ranks_per_node=8,
+    quota_mode="locality",
+    num_workers=32,
+):
+    """Bit-exact CPU mirror of MegaMoeBalance::GeneralEpV4 (2 <= EP <= 128, E <= 512)."""
+    source, home = _counts(source_counts, home_experts)
+    slots = _integer(replica_slots, "replica_slots", 0, 32)
+    capacity = _integer(max_recv_tokens, "max_recv_tokens", 1)
+    if quota_mode not in ("interval", "proportional", "locality"):
+        raise ValueError(f"unsupported quota_mode: {quota_mode!r}")
+    ep, experts = source.shape
+    totals = source.sum(axis=0).tolist()
+    cfg = _gen_ep_v4_make_config(ep, hidden, ffn, dw_dtype == "fp32", ranks_per_node)
+    max_w = min(int(num_workers), 32, (ep * experts) // 160)
+    best_score = (1 << 63) - 1
+    best_moves = None
+    if max_w >= 2:
+        for seed in range(max_w):
+            sc, mv = _gen_ep_v4_trial(totals, ep, home, capacity, cfg, seed)
+            if sc < best_score:
+                best_score = sc
+                best_moves = mv
+    if best_moves is None:
+        return plan_expert_balance(
+            source, home_experts=home, replica_slots=slots, max_recv_tokens=capacity, quota_mode=quota_mode
+        )
+    dest = np.zeros((experts, ep), dtype=np.int64)
+    for e in range(experts):
+        dest[e, e // home] = totals[e]
+    for e, d, n in best_moves:
+        dest[e, e // home] -= n
+        dest[e, d] += n
+    copies = np.full((ep, slots), -1, dtype=np.int32)
+    for r in range(ep):
+        reps = [(int(dest[e, r]), e) for e in range(experts) if e // home != r and dest[e, r] > 0]
+        reps.sort(key=lambda pair: (-pair[0], -pair[1]))
+        if len(reps) > slots:
+            raise ValueError("replica slot budget exceeded")
+        for idx, (_, e) in enumerate(reps):
+            copies[r, idx] = e
+    quota = _build_source_quota(source, dest, quota_mode)
+    return plan_from_quota(source, copies, quota, home_experts=home, max_recv_tokens=capacity)
+
+
 def plan_v4_minimax(
     source_counts,
     *,
@@ -930,6 +1261,17 @@ def plan_v4_minimax(
         raise ValueError("receive capacity is smaller than the global route count")
     if total_routes == 0 or ep < 2 or slots == 0:
         return identity_plan(source, home_experts=home, replica_slots=slots, max_recv_tokens=capacity)
+    if ep > 8:
+        return plan_general_ep_v4_minimax(
+            source,
+            home_experts=home,
+            replica_slots=slots,
+            max_recv_tokens=capacity,
+            hidden=hidden,
+            ffn=ffn,
+            dw_dtype=dw_dtype,
+            quota_mode=quota_mode,
+        )
 
     seq = max(1, int(round(total_routes / (ep * max(1, topk)))))
     cost_params = params if params is not None else V4StepTimeParams()
@@ -1079,12 +1421,7 @@ def plan_v4_minimax(
         for idx, (_, e) in enumerate(reps):
             copies[r, idx] = e
 
-    if quota_mode == "locality":
-        quota = _locality_source_quota(source, dest_arr)
-    elif quota_mode == "proportional":
-        quota = _proportional_source_quota(source, dest_arr)
-    else:
-        quota = _source_quota(source, dest_arr)
+    quota = _build_source_quota(source, dest_arr, quota_mode)
     return plan_from_quota(source, copies, quota, home_experts=home, max_recv_tokens=capacity)
 
 
@@ -1133,7 +1470,8 @@ def remap_physical_ids_fast(plan, source_rank, logical_ids):
 
 
 def plan_expert_balance(source_counts, *, home_experts, replica_slots, max_recv_tokens,
-                        tile_rows=256, min_transfer_rows=256, min_gain_rows=0):
+                        tile_rows=256, min_transfer_rows=256, min_gain_rows=0,
+                        quota_mode="interval"):
     """Build a deterministic greedy row plan, subject to a hard receive limit.
 
     Busy owners donate their largest remaining experts to the least loaded
@@ -1159,6 +1497,8 @@ def plan_expert_balance(source_counts, *, home_experts, replica_slots, max_recv_
     tile = _integer(tile_rows, "tile_rows", 1)
     minimum = _integer(min_transfer_rows, "min_transfer_rows", 1)
     gain = _integer(min_gain_rows, "min_gain_rows")
+    if quota_mode not in ("interval", "proportional", "locality"):
+        raise ValueError(f"unsupported quota_mode: {quota_mode!r}")
     ep, experts = source.shape
     totals = source.sum(axis=0)
     destination = np.zeros((experts, ep), dtype=np.int64)
@@ -1220,7 +1560,7 @@ def plan_expert_balance(source_counts, *, home_experts, replica_slots, max_recv_
     for rank, values in enumerate(replicas):
         ordered = sorted(values)
         copies[rank, :len(ordered)] = ordered
-    return plan_from_quota(source, copies, _source_quota(source, destination),
+    return plan_from_quota(source, copies, _build_source_quota(source, destination, quota_mode),
                            home_experts=home, max_recv_tokens=capacity)
 
 

@@ -157,18 +157,34 @@ __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, 
                        : ws.dispatchStaging + uint64_t(owner) * context.receiveRows * pitch;
     SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
     aclshmemx_submit_state_t state{};
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t token = scratch.validTopkIndexTensor.GetValue(indexOffset + i) / params.tilingData->topK;
+    const uint32_t topK = params.tilingData->topK;
+    const bool canCoalesce = (pitch == context.wireBytes) && (context.wireBytes <= 65536U);
+    uint32_t queued = 0U;
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t token = scratch.validTopkIndexTensor.GetValue(indexOffset + i) / topK;
+        uint32_t run = 1U;
+        if (canCoalesce) {
+            while (i + run < count &&
+                   (run + 1U) * context.wireBytes <= 65536U &&
+                   (scratch.validTopkIndexTensor.GetValue(indexOffset + i + run) / topK) == token + run) {
+                ++run;
+            }
+        }
         auto* src = params.peermemInfo.quantTokenScalePtr + uint64_t(token) * context.wireBytes;
         auto* dst = target + uint64_t(i) * pitch;
-        if (!scratch.wqeScratch || count == 1) {
-            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst, src, nullptr, context.wireBytes, peer, qp);
-        } else if (i + 1 == count || (i + 1) % slots == 0) {
-            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, context.wireBytes, peer, qp,
+        const uint32_t bytes = run * context.wireBytes;
+        i += run;
+        ++queued;
+        if (!scratch.wqeScratch || (queued == 1U && i == count)) {
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst, src, nullptr, bytes, peer, qp);
+            queued = 0U;
+        } else if (i == count || queued == slots) {
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, bytes, peer, qp,
                                                EVENT_ID7, aclshmemx_submit_t(state));
             state = {};
+            queued = 0U;
         } else {
-            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, context.wireBytes, peer, qp,
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, bytes, peer, qp,
                                                EVENT_ID7, aclshmemx_defer_t(state));
         }
     }

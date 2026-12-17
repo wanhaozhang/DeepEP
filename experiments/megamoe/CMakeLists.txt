@@ -112,6 +112,7 @@ set(bf16_definitions DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=${DEEPEP_MEGAMOE_BF16_
 # only the BF16 schedule macros the code consumes.
 set(megamoe_device_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
     --cce-auto-infer-kernel-type=false --cce-auto-sync=off -DL2_CACHE_HINT
+    -mllvm -cce-aicore-record-overflow=false
     -DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1
     -DASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP=1 -DENABLE_TENSOR_API
     -DNOT_DYNAMIC_COMPILE -DHIGH_PERFORMANCE=1 -DDETERMINISTIC_MODE=0)

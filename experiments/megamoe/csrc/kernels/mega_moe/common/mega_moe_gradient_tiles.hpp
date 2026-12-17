@@ -165,9 +165,10 @@ struct GradientTiles {
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
         const int32_t first = rank * home;
+        const auto* cachedMap = reinterpret_cast<const __gm__ int32_t*>(physicalMap);
         for (uint32_t p = 0; p < world; ++p) {
             for (uint32_t s = home; s < slots; ++s) {
-                const int32_t local = ReadGmByPassDCache(map + p * slots + s) - first;
+                const int32_t local = cachedMap[p * slots + s] - first;
                 if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes |= uint32_t(1) << local;
             }
         }

@@ -245,12 +245,13 @@ public:
 
         if constexpr (HpConsumer::enabled && !StoreGradZ) {
             const bool clipped = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
+            // Fuse dP product emission into single-pass ComputeContiguousGrad for both clipped
+            // and unclipped saved MXFP8 paths, eliminating the redundant ComputeForwardAux<true> pass.
             const bool fusedDp = params_.dpLow != nullptr && params_.savedGateUpMode == MegaMoeTrainW8A8::kSaveMxFp8 &&
-                                 (clipped || params_.fuseUnclippedDp) && rowStrideInPlane == singleN &&
-                                 singleN % 64U == 0;
+                                 rowStrideInPlane == singleN && singleN % 64U == 0;
             if (fusedDp) {
                 if (clipped) {
-                    SaveDpProducts<true>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
+                    SaveDpProducts<true, true>(rowBase_ + mLoc, nLoc, singleM, singleN, rowStrideInPlane);
                     AscendC::PipeBarrier<PIPE_V>();
                     ApplySavedClipGradientMask(singleM, singleN, rowStrideInPlane);
                 } else {

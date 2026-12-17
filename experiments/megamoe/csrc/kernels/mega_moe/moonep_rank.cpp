@@ -1302,6 +1302,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         (planner_mode == 1) && row_ns == 0 && !fixed_owner && R >= 2 && R <= MegaMoeBalance::kV4MaxRanks &&
         epn >= 1 && epn <= MegaMoeBalance::kV4MaxHome && logicalExperts <= MegaMoeBalance::kV4MaxExperts &&
         core_num >= MegaMoeBalance::kV4NumStarts;
+    const int32_t genV4MaxWorkers = (R * E) / MegaMoeBalance::GeneralEpV4::kRecordStride;
+    const int32_t genV4Workers = IntMin(IntMin(core_num, 32), genV4MaxWorkers);
+    const bool useGeneralEpV4 =
+        !useV4Device && (planner_mode == 1) && row_ns == 0 && !fixed_owner &&
+        R > MegaMoeBalance::kV4MaxRanks && R <= MegaMoeBalance::GeneralEpV4::kMaxRanks &&
+        epn >= 1 && logicalExperts <= MegaMoeBalance::GeneralEpV4::kMaxExperts &&
+        genV4Workers >= 2;
+    bool generalEpV4Solved = false;
 
     if (useV4Device) {
         // 2 concurrent multi-start groups (Start 0 Identity + Start 1 Acyclic Pair-Spread)
@@ -1483,7 +1491,86 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         RANK_STAMP(EXPERT_ALLOC);
         AscendC::SyncAll<true>();
         RANK_STAMP(ALLOC_JOIN);
-    } else {
+    } else if (useGeneralEpV4) {
+        // General-EP (9 <= EP <= 128, E <= 512) topology-aware fixed-point minimax solver.
+        // Parallel multi-seed search across up to 32 AIV workers with < 4.5 KiB scalar stack.
+        constexpr int32_t kStride = MegaMoeBalance::GeneralEpV4::kRecordStride;
+        if (core_idx < genV4Workers) {
+            int32_t genCounts[MegaMoeBalance::GeneralEpV4::kMaxExperts];
+            for (int32_t e = 0; e < logicalExperts; ++e) {
+                genCounts[e] = AscendC::ReadGmByPassDCache(base + ws.alloc + (e / epn) * E + e);
+            }
+            const auto genCfg = MegaMoeBalance::GeneralEpV4::MakeConfig(
+                R, hidden > 0 ? hidden : 3584, ffn > 0 ? ffn : 1792, fp32_dw, 8);
+            MegaMoeBalance::GeneralEpV4::Candidate choice;
+            const int64_t score = MegaMoeBalance::GeneralEpV4::Trial(
+                genCounts, R, epn, capacity, genCfg, core_idx, choice);
+            auto* record = expert_offsets + core_idx * kStride;
+            AscendC::WriteGmByPassDCache<int32_t>(record + 0, static_cast<int32_t>(score >> 32));
+            AscendC::WriteGmByPassDCache<int32_t>(record + 1, static_cast<int32_t>(score));
+            AscendC::WriteGmByPassDCache<int32_t>(record + 2, choice.count);
+            for (int32_t i = 0; i < choice.count; ++i) {
+                AscendC::WriteGmByPassDCache<int32_t>(record + 3 + 3 * i + 0, choice.expert[i]);
+                AscendC::WriteGmByPassDCache<int32_t>(record + 3 + 3 * i + 1, choice.receiver[i]);
+                AscendC::WriteGmByPassDCache<int32_t>(record + 3 + 3 * i + 2, choice.rows[i]);
+            }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        }
+        RANK_STAMP(DEST_QUOTA);
+        AscendC::SyncAll<true>();
+        RANK_STAMP(QUOTA_JOIN);
+
+        int32_t winner = -1;
+        int64_t bestScore = MegaMoeBalance::GeneralEpV4::kInvalidScore;
+        for (int32_t w = 0; w < genV4Workers; ++w) {
+            auto* record = expert_offsets + w * kStride;
+            const int64_t sc = (int64_t(AscendC::ReadGmByPassDCache(record + 0)) << 32) |
+                               uint32_t(AscendC::ReadGmByPassDCache(record + 1));
+            if (sc < bestScore) {
+                bestScore = sc;
+                winner = w;
+            }
+        }
+        if (winner >= 0) {
+            generalEpV4Solved = true;
+            auto* record = expert_offsets + winner * kStride;
+            const int32_t moveCount = AscendC::ReadGmByPassDCache(record + 2);
+            // Each core writes its disjoint slice of experts (all R destinations, zeroing any
+            // stale off-diagonal entries from prior steps) and builds alloc_cumsum in one pass.
+            int32_t winExp[MegaMoeBalance::GeneralEpV4::kMaxMoves];
+            int32_t winDst[MegaMoeBalance::GeneralEpV4::kMaxMoves];
+            int32_t winRows[MegaMoeBalance::GeneralEpV4::kMaxMoves];
+            for (int32_t i = 0; i < moveCount; ++i) {
+                winExp[i] = AscendC::ReadGmByPassDCache(record + 3 + 3 * i + 0);
+                winDst[i] = AscendC::ReadGmByPassDCache(record + 3 + 3 * i + 1);
+                winRows[i] = AscendC::ReadGmByPassDCache(record + 3 + 3 * i + 2);
+            }
+            for (int32_t e = core_idx; e < logicalExperts; e += core_num) {
+                const int32_t o = e / epn;
+                int32_t dstCount[MegaMoeBalance::GeneralEpV4::kMaxRanks];
+                for (int32_t d = 0; d < R; ++d) dstCount[d] = 0;
+                dstCount[o] = AscendC::ReadGmByPassDCache(base + ws.alloc + o * E + e);
+                for (int32_t i = 0; i < moveCount; ++i) {
+                    if (winExp[i] == e) {
+                        dstCount[o] -= winRows[i];
+                        dstCount[winDst[i]] += winRows[i];
+                    }
+                }
+                int32_t prefix = 0;
+                for (int32_t d = 0; d < R; ++d) {
+                    const int32_t v = dstCount[d];
+                    prefix += v;
+                    AscendC::WriteGmByPassDCache(base + ws.alloc + d * E + e, v);
+                    AscendC::WriteGmByPassDCache(alloc_cumsum + e * R + d, prefix);
+                }
+            }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            RANK_STAMP(EXPERT_ALLOC);
+            AscendC::SyncAll<true>();
+            RANK_STAMP(ALLOC_JOIN);
+        }
+    }
+    if (!useV4Device && !generalEpV4Solved) {
     if (core_idx == 0) {
         // The previous work_ub users have completed and synchronized here, so
         // the balance planner can reuse UB from offset 0 with a semantic name.

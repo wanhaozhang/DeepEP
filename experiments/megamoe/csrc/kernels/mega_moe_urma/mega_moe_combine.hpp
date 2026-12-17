@@ -68,19 +68,29 @@ __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8
                                       uint32_t rowBytes, uint32_t sendBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
                                       uint32_t eventId, DestinationRow destinationRow)
 {
-    constexpr uint32_t batchRows = 8;
-    for (uint32_t first = 0; first < rows; first += batchRows) {
-        const uint32_t count = rows - first < batchRows ? rows - first : batchRows;
-        aclshmemx_submit_state_t state{};
-        for (uint32_t i = first; i < first + count; ++i) {
-            auto* dst = symmetricDst + destinationRow(i) * rowBytes;
-            auto* source = src + uint64_t(i) * rowBytes;
-            if (i + 1 == first + count)
-                aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, sendBytes, peer, qp, eventId,
-                                                   aclshmemx_submit_t(state));
-            else
-                aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, sendBytes, peer, qp, eventId,
-                                                   aclshmemx_defer_t(state));
+    constexpr uint32_t batchWqes = 8;
+    const bool coalesce = (sendBytes == rowBytes);
+    aclshmemx_submit_state_t state{};
+    uint32_t queued = 0;
+    for (uint32_t i = 0; i < rows;) {
+        const uint64_t dstStart = destinationRow(i);
+        uint32_t run = 1U;
+        if (coalesce) {
+            while (i + run < rows && destinationRow(i + run) == dstStart + run) ++run;
+        }
+        auto* dst = symmetricDst + dstStart * rowBytes;
+        auto* source = src + uint64_t(i) * rowBytes;
+        const uint32_t bytes = coalesce ? (run * rowBytes) : sendBytes;
+        i += run;
+        ++queued;
+        if (i == rows || queued == batchWqes) {
+            aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, bytes, peer, qp, eventId,
+                                               aclshmemx_submit_t(state));
+            state = {};
+            queued = 0;
+        } else {
+            aclshmemx_udma_qp_put_nbi<uint8_t>(dst, source, scratch, bytes, peer, qp, eventId,
+                                               aclshmemx_defer_t(state));
         }
     }
     if constexpr (WaitForCompletion) aclshmemx_udma_qp_quiet(peer, qp);

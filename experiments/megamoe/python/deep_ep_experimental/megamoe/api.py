@@ -517,6 +517,10 @@ class SymmBuffer:
 
             route_log = DispatchQpRouteLog()
         udma_qps = ext.training_udma_qps() if udma_stages else 0
+        if w8a8_training and udma_qps > 0 and size <= ranks_per_node:
+            # Reserve +8 QPs for single-node port-symmetric QP 0 bypass (capped at 56),
+            # keeping multi-node EP > ranks_per_node at its original 32 token QPs.
+            udma_qps = max(udma_qps, min(udma_qps + 8, 56))
         if w8a8_training and flexbal and not flexbal_owner_push and udma_stages & 1:
             # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
             # Preserve every original token QP and use spare IDs for forward weights.
