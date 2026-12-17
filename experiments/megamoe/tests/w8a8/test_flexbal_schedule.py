@@ -29,7 +29,8 @@ def test_backward_device_cursors(tmp_path, fixture):
 
 
 @pytest.mark.parametrize("detail", [False, True])
-def test_backward_dp_overlap(tmp_path, detail):
+@pytest.mark.parametrize("train_only", [False, True])
+def test_backward_dp_overlap(tmp_path, detail, train_only):
     """Execute the actual page, donation, dX poll and scatter loops on the host."""
     stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
     vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
@@ -37,7 +38,8 @@ def test_backward_dp_overlap(tmp_path, detail):
     # Include the production dP cache and storage selection before the loops.
     first = vector.index("__aicore__ inline bool CacheDpProducts(")
     end = vector.index("\n}", vector.index("__aicore__ inline uint64_t DpHighPlane(")) + 2
-    definitions = [vector[first:end]]
+    definitions = ["#define DEEPEP_MEGAMOE_TRAIN_ONLY 1"] if train_only else []
+    definitions.append(vector[first:end])
     for source, name in ((send, "LoadFlexDpMaps"), (send, "SendFlexDpRows"), (vector, "ComputeFlexDp")):
         start = source.index(f"__aicore__ inline void FusedTrain::{name}(")
         definitions.append(source[start:source.index("\n}", start) + 2])

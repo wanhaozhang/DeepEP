@@ -103,7 +103,8 @@ set(bf16_include_dirs "${CMAKE_CURRENT_SOURCE_DIR}"
     "${ASCEND_HOME_PATH}/compiler/tikcpp" "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw"
     "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/interface" "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/impl"
     "${PROJECT_SOURCE_DIR}")
-# BF16 Host and device share the schedule and workspace definitions.
+# The Host writes forwardSchedule into tiling. Keep the device-side definition
+# at its original default so changing this Host option preserves device caches.
 set(bf16_definitions DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=${DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE})
 
 # One compile configuration for every entry: the training kernels align to
@@ -114,9 +115,10 @@ set(megamoe_device_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
     -DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1
     -DASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP=1 -DENABLE_TENSOR_API
     -DNOT_DYNAMIC_COMPILE -DHIGH_PERFORMANCE=1 -DDETERMINISTIC_MODE=0)
-foreach(definition IN LISTS megamoe_definitions bf16_definitions)
+foreach(definition IN LISTS megamoe_definitions)
     list(APPEND megamoe_device_flags "-D${definition}")
 endforeach()
+list(APPEND megamoe_device_flags -DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0)
 foreach(path IN LISTS quantized_include_dirs bf16_include_dirs)
     list(APPEND megamoe_device_flags "-I${path}")
 endforeach()
@@ -139,8 +141,8 @@ function(megamoe_device_object object source)
         DEPFILE "${object}.d" VERBATIM)
 endfunction()
 
-# Only the two W8A8 training entries use these policies. Inference and BF16
-# still compile with their existing matrix and pipeline policies.
+# Only the two W8A8 training entries use these policies. Keep inference,
+# BF16 and the two placement kernels independent of training switches.
 set(baseline_device_flags ${megamoe_device_flags})
 list(FILTER baseline_device_flags EXCLUDE REGEX "^-DDEEPEP_MEGAMOE_W8A8_")
 foreach(item IN ITEMS PIPELINED_UNPERMUTE INDEPENDENT_SCALE WEIGHT_ORDER FORWARD_ORDER PERSISTENT_WGRAD WEIGHT_PREFETCH)
@@ -148,47 +150,106 @@ foreach(item IN ITEMS PIPELINED_UNPERMUTE INDEPENDENT_SCALE WEIGHT_ORDER FORWARD
 endforeach()
 list(APPEND baseline_device_flags -DDEEPEP_MEGAMOE_W8A8_DATA_STAGES=2
     -DDEEPEP_MEGAMOE_W8A8_SCALE_K_BLOCKS=2)
-set(megamoe_entries mega_moe mega_moe_w8a8_forward mega_moe_w8a8_backward mega_moe_balance moonep_rank)
+set(DEEPEP_MEGAMOE_BUILD_MODE "full" CACHE STRING "MegaMoE entry points to build")
+set_property(CACHE DEEPEP_MEGAMOE_BUILD_MODE PROPERTY STRINGS full train w8a8_train bf16_train)
+if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(full|train|w8a8_train|bf16_train)$")
+    message(FATAL_ERROR "DEEPEP_MEGAMOE_BUILD_MODE must be full, train, w8a8_train or bf16_train")
+endif()
+set(build_inference 0)
+set(build_bf16_train 0)
+set(build_w8a8_train 0)
+set(megamoe_entries)
+if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "full")
+    set(build_inference 1)
+endif()
+if(NOT DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "w8a8_train")
+    set(build_bf16_train 1)
+    list(APPEND megamoe_entries mega_moe)
+endif()
+if(NOT DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "bf16_train")
+    set(build_w8a8_train 1)
+    list(APPEND megamoe_entries mega_moe_w8a8_forward mega_moe_w8a8_backward mega_moe_balance moonep_rank)
+    add_custom_target(megamoe_check_w8a8)
+    add_custom_target(megamoe_objects_w8a8)
+endif()
 set(megamoe_objects)
 foreach(entry IN LISTS megamoe_entries)
-    if(entry STREQUAL "mega_moe")
-        set(entry_flags ${baseline_device_flags})
-    else()
+    # Pin only unused settings to their normal values. Keep WEIGHT_ORDER
+    # on both sides because shared forward also includes the weight scheduler.
+    if(entry STREQUAL "mega_moe_w8a8_forward")
         set(entry_flags ${megamoe_device_flags})
+        list(TRANSFORM entry_flags REPLACE "^(-DDEEPEP_MEGAMOE_W8A8_PERSISTENT_WGRAD)=[01]$" "\\1=1")
+    elseif(entry STREQUAL "mega_moe_w8a8_backward")
+        set(entry_flags ${megamoe_device_flags})
+        list(TRANSFORM entry_flags REPLACE "^(-DDEEPEP_MEGAMOE_W8A8_(FORWARD_ORDER|PIPELINED_UNPERMUTE))=[0-8]$" "\\1=0")
+    else()
+        set(entry_flags ${baseline_device_flags})
     endif()
     set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/${entry}.cpp")
     set(object "${CMAKE_CURRENT_BINARY_DIR}/${entry}.o")
+    if(NOT build_inference AND entry MATCHES "^(mega_moe|mega_moe_w8a8_forward|mega_moe_w8a8_backward)$")
+        list(APPEND entry_flags -DDEEPEP_MEGAMOE_TRAIN_ONLY=1)
+    endif()
     megamoe_device_object("${object}" "${entry_source}" ${entry_flags})
+    if(entry MATCHES "^mega_moe_w8a8_(forward|backward)$")
+        # Developer-only. Use the actual flags for all three compiler passes.
+        # Do not publish a depfile, device object or object cache entry here.
+        set(check_target "megamoe_check_w8a8_${CMAKE_MATCH_1}")
+        add_custom_target(${check_target}
+            COMMAND "${BISHENG}" ${entry_flags} -fsyntax-only "${entry_source}"
+            VERBATIM)
+        add_dependencies(megamoe_check_w8a8 ${check_target})
+        # Reuse the production object rule, its depfile and its cache.
+        set(object_target "megamoe_objects_w8a8_${CMAKE_MATCH_1}")
+        add_custom_target(${object_target} DEPENDS "${object}")
+        add_dependencies(megamoe_objects_w8a8 ${object_target})
+    endif()
     list(APPEND megamoe_objects "${object}")
 endforeach()
 
-set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
-set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
-megamoe_device_object("${optimized_object}" "${optimized_entry}"
-    ${baseline_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1)
-list(APPEND megamoe_objects "${optimized_object}")
+if(build_inference)
+    set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
+    set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
+    megamoe_device_object("${optimized_object}" "${optimized_entry}"
+        ${baseline_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1)
+    list(APPEND megamoe_objects "${optimized_object}")
+endif()
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
+# A narrower mode may remove prerequisites without producing a newer object.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/megamoe.entries" CONTENT "${megamoe_objects}\n")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}
     "-L${ASCEND_HOME_PATH}/lib64" "-L${SHMEM_ROOT}/lib"
     -Wl,--no-as-needed -lruntime -lascendcl -lshmem -lgraph_base -ltiling_api -lplatform -lregister -ldl
     -Wl,--as-needed -lstdc++ -lm "-Wl,-rpath,$ORIGIN"
     -Wl,-soname,libmegamoe_kernel.so -o "${kernel_library}"
-    DEPENDS ${megamoe_objects} VERBATIM)
+    DEPENDS ${megamoe_objects} "${CMAKE_CURRENT_BINARY_DIR}/megamoe.entries" VERBATIM)
 add_custom_target(megamoe_device DEPENDS "${kernel_library}")
 add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_bf16.cpp
-    csrc/forward.cpp csrc/backward.cpp csrc/balance.cpp)
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/forward.cpp csrc/backward.cpp)
+if(build_w8a8_train)
+    target_sources(megamoe_ext PRIVATE csrc/plan_quantized.cpp csrc/balance.cpp)
+endif()
+if(build_bf16_train)
+    target_sources(megamoe_ext PRIVATE csrc/plan_bf16.cpp)
+endif()
+if(build_inference)
+    target_sources(megamoe_ext PRIVATE csrc/plan_optimized.cpp)
+endif()
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}
     ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include" "${torch_npu_root}/..")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions})
+target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions}
+    DEEPEP_MEGAMOE_BUILD_MODE="${DEEPEP_MEGAMOE_BUILD_MODE}"
+    DEEPEP_MEGAMOE_BUILD_INFERENCE=${build_inference}
+    DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN=${build_w8a8_train}
+    DEEPEP_MEGAMOE_BUILD_BF16_TRAIN=${build_bf16_train})
 option(DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER "Build the training profiler device-entry barrier" OFF)
 if(DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER)
     target_compile_definitions(megamoe_ext PRIVATE DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=1)

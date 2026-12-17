@@ -53,8 +53,15 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 
     LocalTensor<bfloat16_t> first{TPosition::VECIN, 0, 32768};
     LocalTensor<bfloat16_t> second{TPosition::VECIN, 65536, 32768};
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+    // ConsumeGradientTile assigns each AIV a single nonempty slice of at most 128 rows.
+    {
+        constexpr uint32_t base = 0;
+        const uint32_t batch = rows;
+#else
     for (uint32_t base = 0; base < rows; base += 128) {
         const uint32_t batch = rows - base < 128 ? rows - base : 128;
+#endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
         LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
@@ -460,8 +467,14 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     constexpr uint32_t kCachedReductionOffset = DpUb::alternate;
     constexpr uint32_t kMaxBatchRows = DpUb::batch;
     constexpr uint32_t kFloatBytes = sizeof(float);
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+    // FlexBal requires F divisible by 256. Recompute also caches both
+    // product planes in this case, with Gate as the high plane.
+    constexpr bool cachedProducts = true;
+#else
     const bool compressed = a.saveMode == kSaveMxFp8;
     const bool cachedProducts = CacheDpProducts(a);
+#endif
     const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
     const bool cachedProductsFit = a.balanceMap && cachedProducts && f % 256U == 0 &&
                                    fullBatchBytes > kGateOffset - kProductsOffset &&
@@ -485,6 +498,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
     LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + sendShift, kMaxBatchRows};
+#if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
     BwdSwi swi;
     BwdSwi::Arguments args;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
@@ -499,6 +513,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     swi.Init(args);
     swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
     swi.SetDpInput(Addr(a.db));
+#endif
 
     const auto loadCached = [&](LocalTensor<float> destination, uint32_t row, uint32_t take) __aicore__ {
         constexpr uint32_t kHalfTile = 128;
@@ -572,9 +587,14 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 loadCached(second ? products : alternate, next, rows - next < batch ? rows - next : batch);
             }
             second = !second;
+#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
+        } else {
+#else
         } else if (cachedProducts && f % 256U == 0) {
+#endif
             loadCached(products, row, take);
             SyncFunc<HardEvent::MTE2_V>();
+#if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
         } else {
             for (uint32_t col = 0; col < f; col += 256) {
                 const uint32_t cols = f - col < 256 ? f - col : 256;
@@ -596,6 +616,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                     swi.LoadDpProducts(row, col, take, cols, products);
                 }
             }
+#endif
         }
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
         const bool traceDp = timer_ && FlexPipeline(MegaMoeTransport::kFlexDp);

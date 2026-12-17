@@ -1438,6 +1438,7 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
                                                     void* persistentBlockMmadContext = nullptr,
                                                     bool allowWeightL2Bypass = false)
 {
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if constexpr (!IsShared && g_coreType == AIC) {
         if (gmmConfig.rowMajorWeight) {
             RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType,
@@ -1456,7 +1457,9 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
             epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
             gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
             allowWeightL2Bypass);
-    } else {
+    } else
+#endif
+    {
         RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
                        Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
             epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,

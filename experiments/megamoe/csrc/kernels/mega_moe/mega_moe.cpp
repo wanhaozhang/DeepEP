@@ -28,6 +28,7 @@
 
 using namespace AscendC;
 
+#if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
@@ -105,6 +106,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
             workspace, timer, tiling, ffts_addr, *shared, staging);
     }
 }
+#endif
 
 // The Host pass needs only the launch signatures and shared tiling layout.
 #include "mega_moe_bf16_tiling.hpp"

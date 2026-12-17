@@ -2163,10 +2163,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunShar
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmmPipeline()
 {
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (sharedExpertNum_ > 0) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM1);
         ProcessSharedExpertGmm1();
     }
+#endif
 
     // 等待所有 rank 完成本轮输入准备，再读取远端 dispatch 数据。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
@@ -2215,10 +2217,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         SyncAll<true>();
     }
 
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (sharedExpertNum_ > 0) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM2);
         ProcessSharedExpertGmm2();
     }
+#endif
     if (shared_) {
         if constexpr (g_coreType == AIC) {
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::ActivationDone), GetBlockNum());

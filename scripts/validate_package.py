@@ -174,6 +174,35 @@ def resolve_component_paths(env, source):
         env[name] = str(Path(env.get(name, default)).resolve())
 
 
+def megamoe_probe(config):
+    """Check the entry points of the installed extension without initializing a device."""
+    mode = config["build_mode"]
+    if mode not in ("full", "train", "w8a8_train", "bf16_train"):
+        raise RuntimeError(f"Unknown MegaMoE build mode: {mode!r}")
+    return f"""
+import pathlib, sys, torch, torch_npu
+from deep_ep_experimental.megamoe.api import _extension
+m = _extension()
+assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
+assert m.build_mode == {mode!r}
+assert m.timer_enabled is {config['timer']!r}
+assert m.inference_enabled is m.quantized_enabled is (m.build_mode == 'full')
+assert m.w8a8_training_enabled is (m.build_mode != 'bf16_train')
+assert m.bf16_training_enabled is m.bf16_enabled is (m.build_mode != 'w8a8_train')
+
+def has_entry(plan, method):
+    return callable(getattr(getattr(m, plan, None), method, None))
+
+assert has_entry('Plan', 'forward') is m.inference_enabled
+assert has_entry('Plan', 'training_forward') is m.w8a8_training_enabled
+assert has_entry('W8A8BackwardPlan', 'backward') is m.w8a8_training_enabled
+assert has_entry('BF16Plan', 'forward') is m.bf16_training_enabled
+assert has_entry('BF16Plan', 'backward') is m.bf16_training_enabled
+assert not torch.npu.is_initialized()
+print('Installed MegaMoE extension verified', m.build_mode)
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New, dedicated artifact directory")
@@ -280,6 +309,9 @@ def main():
     )
     wheel = one(output / "dist", "*.whl")
     info = inspect_wheel(wheel)
+    megamoe = info.get("megamoe", {})
+    if megamoe.get("enabled") and megamoe.get("build_mode") != env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full"):
+        raise RuntimeError("Wheel build mode does not match DEEPEP_MEGAMOE_BUILD_MODE")
     unpacked = output / "sdist"
     unpacked.mkdir()
     with tarfile.open(one(output / "dist", "*.tar.gz")) as archive:
@@ -354,17 +386,8 @@ def main():
             "assert not torch.npu.is_initialized(); print('Installed shared EP_GMM_FUSED runtime verified')"
         )
     run([python, "-I", "-c", probe], output, env, 120)
-    megamoe = info.get("megamoe", {})
     if megamoe.get("enabled"):
-        probe_megamoe = (
-            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
-            "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert m.quantized_enabled and m.bf16_enabled; "
-            "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
-            f"assert m.timer_enabled is {megamoe['timer']!r}; "
-            "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
-        )
-        run([python, "-I", "-c", probe_megamoe], output, env, 120)
+        run([python, "-I", "-c", megamoe_probe(megamoe)], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
     shutil.copytree(source / "tests", output / "tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(

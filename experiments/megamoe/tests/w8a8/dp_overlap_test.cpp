@@ -31,6 +31,7 @@ void WriteGmByPassDCache(int32_t* p, int32_t v) { assert(!*p); *p = v; }
 uint8_t ub[Catlass::Arch::Ascend950::UB_SIZE];
 using Batch = std::pair<uint32_t, uint32_t>;
 struct Recorder {
+    bool recompute = false;
     bool ticket[9][8]{};
     uint32_t width = 8, polls = 0, casts = 0, pollLimit = 0;
     uint32_t pendingBank = 0, mapBank = 0, vectorEvents = 0;
@@ -120,6 +121,10 @@ void DataCopyPad(LocalTensor<int32_t> dst, GlobalTensor<int32_t> src, DataCopyEx
 }
 void DataCopyPad(LocalTensor<float> dst, GlobalTensor<float> src, DataCopyExtParams p, DataCopyPadExtParams<float>)
 {
+    if (logDp.recompute) {
+        // a.hp aliases a.db on recompute. Only a.gate holds the high half.
+        assert((dst.base == DpUb::products + 128 * sizeof(float)) == (src.base >= hiBase));
+    }
     assert(p.blocks % 7 == 0 && p.bytes == 512);
     const uint32_t first = (src.base - (src.base >= hiBase ? hiBase : loBase)) / (F * 2);
     for (uint32_t i = 0; i < p.blocks / 7; ++i) dst.SetValue(i * F, float(first + i + 1));
@@ -129,7 +134,8 @@ template<class T> void DataCopyPad(GlobalTensor<T> dst, LocalTensor<T> src, Data
     const uint32_t row = ((dst.base - result) % rankBytes) / sizeof(T);
     assert(p.blocks == 1 && p.bytes == sizeof(T) && (dst.base - result) / rankBytes == PeerFor(row));
     assert(src.GetValue(0) == T(row + 1));
-    const uint32_t bank = (src.base - DpUb::padded - DpUb::sendShift) / DpUb::slot;
+    const uint32_t shift = logDp.recompute ? 0U : DpUb::sendShift;
+    const uint32_t bank = (src.base - DpUb::padded - shift) / DpUb::slot;
     assert(bank < 2 && !logDp.ticket[int(HardEvent::MTE3_S)][2 + bank]);
     // A live V_S credit is for the next batch. The issued row must come
     // from the opposite map/compact bank, never from a live vector result.
@@ -175,7 +181,7 @@ struct FusedTrain {
     uint8_t* Peer(uint32_t rank, int) const { return reinterpret_cast<uint8_t*>(result + rank * rankBytes); }
     uint32_t Total() const { return total; }
     uint32_t VCores() const { return 64; }
-    bool UsesEp32VectorPath() const { return true; }
+    bool UsesEp32VectorPath() const { return a.saveMode != kSaveNone; }
     bool UsesReplicaSchedule() const { return true; }
     bool FlexPipeline(uint32_t) const { return true; }
     bool SendNextDx(uint32_t& visit, uint32_t&, bool wait) {
@@ -197,16 +203,20 @@ struct FusedTrain {
 #include "dp_overlap_device.hpp"
 
 void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, uint32_t polls, bool wholePage,
-           bool owner = true, bool ready = true)
+           bool owner = true, bool ready = true, uint32_t saveMode = kSaveMxFp8)
 {
     FusedTrain train{};
     auto& a = train.a;
     train.total = rows;
     train.readyGrad_ = ready;
     a.experts = 16; a.topk = 8; a.ffn = F; a.hidden = 3584; a.mapStride = width;
-    a.saveMode = kSaveMxFp8; a.balanceMap = a.flexbalFastPath = 1; a.topkWeightType = fp32;
+    a.saveMode = saveMode; a.balanceMap = 1; a.flexbalFastPath = saveMode != kSaveNone; a.topkWeightType = fp32;
     a.backwardTransportFlags = enabled ? kDpOverlap : 0;
     a.db = loBase; a.hp = hiBase; a.maps = mapBase;
+    if (saveMode == kSaveNone) {
+        a.hp = a.db;
+        a.gate = hiBase;
+    }
     const auto home = rows > 8192 ? rows - 3300 : rows;
     train.flexDpPages_.Resume(home, rows, rows > 8192 && !wholePage ? 4U : 1U);
     std::vector<uint32_t> hits(rows);
@@ -215,6 +225,7 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
         FusedTrain::OwnerDpPair pair{&mine, &other, {}};
         for (uint32_t pass = 0; pass < 2; ++pass) {
             logDp = {};
+            logDp.recompute = saveMode == kSaveNone;
             logDp.width = width;
             logDp.pollLimit = polls;
             uint32_t visit = polls ? 0 : a.experts, seq = 0;
@@ -242,6 +253,8 @@ void Check(uint32_t rows, uint32_t width, bool enabled, bool fp32, bool donate, 
 }
 int main()
 {
+    Check(32771, 8, false, false, false, 0, false, false, false, kSaveNone);
+    Check(32771, 8, true, false, true, 3, false, true, true, kSaveBf16);
     for (auto width : {3U, 8U}) for (bool enabled : {false, true}) {
         Check(32768, width, enabled, false, false, 0, true);
         Check(32768, width, enabled, false, false, 3, false, false);

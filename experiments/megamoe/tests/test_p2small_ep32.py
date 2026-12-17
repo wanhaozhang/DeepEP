@@ -2,6 +2,7 @@
 
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,25 @@ NODES = ["10.0.0.4", "10.0.0.2", "10.0.0.1", "10.0.0.3"]
 def options(tmp_path, *extra):
     return launch.arguments(["--nodes", *NODES, "--output", str(tmp_path),
                              "--perf-wheel", "perf.whl", "--timer-wheel", "timer.whl", *extra])
+
+
+@pytest.mark.parametrize("capability", [None, True, False])
+def test_worker_checks_w8a8_before_device_access(tmp_path, monkeypatch, capability):
+    extension = SimpleNamespace(__file__=tmp_path / "_C.so", timer_enabled=False, api_protocol=16,
+                                training_udma_qps=True)
+    if capability is not None:
+        extension.w8a8_training_enabled = capability
+    monkeypatch.setenv("P2_WHEEL_ROOT", str(tmp_path))
+    monkeypatch.setenv("WORLD_SIZE", "32")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setattr(sys, "argv", ["worker", "run_training.py"])
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(__file__=tmp_path / "deep_ep.py"))
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe", SimpleNamespace(_C=extension))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(npu=SimpleNamespace(device_count=lambda: 0)))
+    error = "W8A8 training is disabled" if capability is False else "Expected 8 visible NPUs"
+    with pytest.raises(RuntimeError, match=error):
+        exec(launch.WORKER, {})
 
 
 def test_plan_uses_real_training_parser(monkeypatch, tmp_path):

@@ -278,17 +278,42 @@ AIV 写完本块 dO 后发布 ready。AIC 等本块就绪再算 dHp；SwiGLUGrad
 
 ## 2. 编译安装
 
-W4A8、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`，沿用根仓选定的 SHMEM 运行库。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
+默认配置下，W4A8、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`，沿用根仓选定的 SHMEM 运行库。以下命令默认构建完整包。只需要训练时，完成克隆和 CANN 环境加载后，直接用下一节的训练命令替换默认构建命令即可。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
 
 ```bash
-git clone https://github.com/lueelu/DeepEP.git
+git clone -b feature/xixing-megamoe-moon-ep32 https://github.com/WanhaoZhang/DeepEP.git
 cd DeepEP
 source /path/to/cann/set_env.sh
 bash experiments/megamoe/scripts/build.sh
-python -m pip show ascend-deepep
+"${PYTHON:-python3}" -m pip show ascend-deepep
 ```
 
 `build.sh` 默认开启 MegaMoE 和 UDMA，按发布配置关闭设备打点。脚本自动初始化锁定版本的 SHMEM/CATLASS 子模块，校验已有 SHMEM 或按需构建，再构建并安装 wheel。`PYTHON=/path/to/python` 可指定解释器。需要采集设备打点时设置 `DEEPEP_MEGAMOE_TIMER=ON`。已激活 Conda 时，脚本优先使用该环境的运行库。
+
+### 选择训练构建模式
+
+`DEEPEP_MEGAMOE_BUILD_MODE` 在构建时生效。日常只开发 W8A8 训练时，在仓库根目录执行
+
+```bash
+DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train bash experiments/megamoe/scripts/build.sh
+# 按构建脚本末尾提示设置 LD_LIBRARY_PATH，然后检查已安装的 wheel
+"${PYTHON:-python3}" -I -c 'from deep_ep_experimental.megamoe import build_mode; print(build_mode())'
+```
+
+| 取值 | W8A8 训练 | BF16 训练 | 推理 |
+| --- | --- | --- | --- |
+| `full`（默认） | 支持 | 支持 | 支持 |
+| `train` | 支持 | 支持 | 不含 |
+| `w8a8_train` | 支持 | 不含 | 不含 |
+| `bf16_train` | 不含 | 支持 | 不含 |
+
+训练构建用 `SymmBuffer(..., need_grad=True)` 选择训练接口。训练中的 `torch.no_grad()` 仍可用。推理或计算重放请用 `full`。仅改变运行环境变量不能恢复未编译的入口。直接构建 wheel 时还需 `DEEPEP_BUILD_MEGAMOE=ON`。同一环境安装另一模式会替换当前 wheel，可从 `build_mode()` 和 `deep_ep/_build_info.json` 核对实际安装的版本。
+
+`train` 和 `w8a8_train` 使用相同的 W8A8 训练设备代码。训练计划已将路由权重整理为统一布局，前向省去未使用的推理布局和旧共享分支。反向按实际 tile 大小及 dP 缓存条件裁剪冗余路径。W8A8 路由和共享专家保留 `none`、`bf16` 和 `mxfp8` 三种 GMM1 保存方式。原生融合仍支持 clamp 和 X 重传。内核保留原优化等级和内联策略，前反向调用没有新增检查或同步。
+
+### 增量编译
+
+构建脚本按模式分开保存 CMake 构建目录和打包目录。首次切换到某个模式需要构建，切回原模式可以继续使用它的增量目录。前反向会并行编译，整包耗时取决于最长的编译任务及后续链接和打包。仅删去其他入口不保证按对象数量等比例加速。
 
 在同一个源码目录重复执行 `build.sh` 会复用 CMake 构建目录。设备入口分别记录 Host、Cube 和 Vector 的头文件依赖。修改 W8A8 反向专用头时，只重编引用它的入口并重新链接。共享头、编译器或入口编译参数变化也会触发相应的重建。请保留 `build/` 并确保源文件修改时间准确。替换整个工具链或保留旧时间戳覆盖源码后，请改用全新的构建目录。
 
@@ -296,10 +321,36 @@ python -m pip show ascend-deepep
 
 ```bash
 export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/megamoe-cann92"
-PIP_VERBOSE=1 bash experiments/megamoe/scripts/build.sh
+DEEPEP_MEGAMOE_BUILD_MODE=w8a8_train PIP_VERBOSE=1 bash experiments/megamoe/scripts/build.sh
 ```
 
 详细日志里 `[MegaMoE] compile` 表示编译，`[MegaMoE] hit` 表示校验后恢复。CMake 判断入口已经是最新时，两种日志都不会出现。
+
+需要先检查 W8A8 训练的设备代码时，可以复用已配置为 `full`、`train` 或 `w8a8_train` 的 CMake 目录。先用 `find build -name CMakeCache.txt` 找到已开启 MegaMoE 的配置，取文件所在的目录作为 `BUILD_DIR`。确认缓存中的源码路径、CANN 和构建开关与本次一致。旧目录首次引入以下新目标时，在仓库根目录先执行一次 `cmake -S . -B "$BUILD_DIR"` 更新构建规则。
+
+```bash
+cmake --build "$BUILD_DIR" --target megamoe_check_w8a8 --parallel 2
+```
+
+只改一侧时可将目标换成 `megamoe_check_w8a8_forward` 或 `megamoe_check_w8a8_backward`。这三个目标用原编译参数加 `-fsyntax-only` 检查训练入口的 Host 包装、Cube 和 Vector 代码，不生成设备对象，不写对象缓存。独立的 Host 绑定、设备指令生成、栈和 UB 资源限制、链接及上卡验证仍需走正常构建。运行时调整 UDMA 调度或 FlexBal 策略标志无需重新打包。切换编译期开关后要重新配置。
+
+需要提前生成正式设备对象时，用 `megamoe_objects_w8a8_forward`、`megamoe_objects_w8a8_backward` 或 `megamoe_objects_w8a8`。例如只改了反向调度，可以执行
+
+```bash
+cmake --build "$BUILD_DIR" --target megamoe_objects_w8a8_backward
+```
+
+这些目标复用正式构建的编译规则和依赖检查，不单独链接库或更新已安装的 wheel。继续在同一构建目录生成完整包时，未变化的对象会被复用。上机前仍需完成构建和安装。
+
+| 修改内容 | 需要更新的设备对象 |
+| --- | --- |
+| 运行时的 UDMA Schedule、FlexBal 流水选择、clamp、GMM1 保存类型 | 不需要重新编译，按新配置重新创建计划或发起调用 |
+| `W8A8_FORWARD_ORDER`、`W8A8_PIPELINED_UNPERMUTE` | W8A8 训练前向 |
+| `W8A8_PERSISTENT_WGRAD` | W8A8 训练反向 |
+| `W8A8_WEIGHT_ORDER` | 保留训练前反向依赖 |
+| `BF16_FORWARD_SCHEDULE` | 仅更新 Host，调度值通过 tiling 传给设备 |
+
+表中编译选项省略了 `DEEPEP_MEGAMOE_` 前缀。更改编译选项后，Host 扩展和发布包仍要按新配置构建。切换 Timer 或变更前反向共用的布局、同步协议时，以真实依赖为准。
 
 W8A8 训练发布配置默认使用 `INDEPENDENT_SCALE=1`、`DATA_STAGES=3`、`SCALE_K_BLOCKS=16`、`WEIGHT_ORDER=1`、`PERSISTENT_WGRAD=1` 和 `WEIGHT_PREFETCH=1`，并编译一套训练前反向入口。
 

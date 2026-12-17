@@ -188,6 +188,8 @@ for module in (deep_ep, _C):
         raise RuntimeError(f"Wrong wheel: {module.__file__}")
 if bool(_C.timer_enabled) != ("--timer" in sys.argv):
     raise RuntimeError("Wrong Timer setting, check the selected wheel")
+if not getattr(_C, "w8a8_training_enabled", True):
+    raise RuntimeError("W8A8 training is disabled in this wheel. Use full, train or w8a8_train")
 if getattr(_C, "api_protocol", 0) < 16 or not hasattr(_C, "training_udma_qps"):
     raise RuntimeError("Use a matching W8A8 wheel with UDMA and shared GMM1 save support")
 if torch.npu.device_count() != 8:

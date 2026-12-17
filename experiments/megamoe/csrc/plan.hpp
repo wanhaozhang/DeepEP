@@ -33,7 +33,6 @@ class BalancePlan;
 
 
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts);
-void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
 void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub);
 void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub);

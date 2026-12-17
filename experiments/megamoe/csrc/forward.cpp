@@ -25,6 +25,7 @@
 #include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 
+#if DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN
 namespace deepep::megamoe {
 
 static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
@@ -47,6 +48,7 @@ static int64_t W8ForwardStagingBytes(const MegaMoeTilingData& t)
     return readyBytes + dispatchScratch;
 }
 
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
     torch::Tensor weight1, torch::Tensor weight2, torch::Tensor weight_scales1, torch::Tensor weight_scales2,
@@ -255,6 +257,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     return {y, expert_tokens};
 }
+#endif
 
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
                                 int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements,
@@ -486,7 +489,9 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
 }
 
 }  // namespace deepep::megamoe
+#endif
 
+#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
 namespace deepep::megamoe::bf16 {
 namespace {
 
@@ -612,3 +617,4 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
 }
 
 }  // namespace deepep::megamoe::bf16
+#endif

@@ -243,6 +243,43 @@ def test_beta_never_silently_enabled(build, value):
         build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_BUILD_MEGAMOE": value})
 
 
+@pytest.mark.parametrize("enabled,mode", [
+    ("ON", ""), ("ON", "TRAIN"), ("ON", "w8a8"), ("ON", "../train"), ("OFF", "train"),
+])
+def test_megamoe_mode_rejected_before_sdk(build, enabled, mode):
+    with pytest.raises(RuntimeError, match="DEEPEP_MEGAMOE_BUILD_MODE"):
+        build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_BUILD_MEGAMOE": enabled,
+                                   "DEEPEP_MEGAMOE_BUILD_MODE": mode})
+
+
+@pytest.mark.parametrize("timer,base", [("OFF", "megamoe"), ("ON", "megamoe-timer")])
+def test_megamoe_mode_isolates_wheel_staging_and_preserves_full_cache(build, monkeypatch, timer, base):
+    from setuptools import Distribution
+
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
+    monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer)
+    legacy = {"enabled": True, "timer": timer == "ON"}
+    keys = {"full": build.build_cache_key({"megamoe": legacy})}
+    for mode in (None, "train", "bf16_train", "w8a8_train", "full"):
+        if mode is None:
+            monkeypatch.delenv("DEEPEP_MEGAMOE_BUILD_MODE", raising=False)
+        else:
+            monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", mode)
+        command = build.VariantBuild(Distribution())
+        command.ensure_finalized()
+        assert Path(command.build_base).name == (base if mode in (None, "full") else f"{base}-{mode}")
+        selected = build.megamoe_build_mode(build.os.environ, True)
+        assert selected == (mode or "full")
+        config = {"megamoe": {**legacy, "build_mode": selected}}
+        key = build.build_cache_key(config)
+        assert config["megamoe"]["build_mode"] == selected
+        if selected == "full":
+            assert key == keys["full"]
+        else:
+            assert key not in keys.values()
+            keys[selected] = key
+
+
 @pytest.mark.parametrize("option,value", [
     ("PIPELINED_UNPERMUTE", "yes"), ("INDEPENDENT_SCALE", "2"),
     ("DATA_STAGES", "4"), ("SCALE_K_BLOCKS", "3"),
@@ -370,6 +407,7 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
             return
         result = build.build_configuration(env)
     assert result["cann"]["version"] == version
+    assert result["megamoe"]["build_mode"] == "full"
     assert bool(messages) == (fault is not None)
     assert all("continuing with SHMEM_ROOT=" in str(message.message) for message in messages)
     assert (
@@ -709,11 +747,13 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
 
 
 @pytest.mark.parametrize(
-    "beta,timer,inplace,schedule",
-    [(False, False, False, "0"), (True, False, False, "0"), (True, True, False, "1"), (False, False, True, "0")],
+    "beta,timer,inplace,schedule,mode",
+    [(False, False, False, "0", "full"), (True, False, False, "0", "full"), (True, True, False, "1", "full"),
+     (False, False, True, "0", "full"), (True, False, False, "0", "train"),
+     (True, False, False, "0", "w8a8_train"), (True, True, False, "1", "bf16_train")],
 )
 def test_packaging_uses_cmake_capabilities_and_removes_old_library(
-    build, monkeypatch, tmp_path, beta, timer, inplace, schedule
+    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, mode
 ):
     from setuptools import Distribution, Extension
 
@@ -724,7 +764,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     monkeypatch.setitem(sys.modules, "pybind11", pybind11)
 
     configuration = {
-        "megamoe": {"enabled": beta, "timer": timer, "bf16_forward_schedule": schedule},
+        "megamoe": {"enabled": beta, "timer": timer, "bf16_forward_schedule": schedule, "build_mode": mode},
         "CATLASS_ROOT": "/private/catlass" if beta else "",
         "source_sha256": "current",
         "source_version": "1",
@@ -782,6 +822,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert "-DCMAKE_BUILD_TYPE=RelWithDebInfo" in calls[0]
     assert "-DDEEPEP_DEVICE_JOBS=6" in calls[0]
     assert f"-DDEEPEP_BUILD_MEGAMOE={'ON' if beta else 'OFF'}" in calls[0]
+    assert f"-DDEEPEP_MEGAMOE_BUILD_MODE={mode}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_TIMER={'ON' if timer else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
     assert ("-DDEEPEP_MEGAMOE_UDMA=ON" in calls[0]) == beta

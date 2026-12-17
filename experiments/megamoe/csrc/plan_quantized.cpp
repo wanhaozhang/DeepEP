@@ -26,6 +26,7 @@ namespace {
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
 int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
     TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
@@ -38,6 +39,7 @@ int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t
     return AlignUp<int64_t>(MegaMoeImpl::EXCEPTION_DUMP_REGION_SIZE + MegaMoeImpl::CalcPeermemLeastSize(params),
                             2LL << 20);
 }
+#endif
 
 uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 {
@@ -268,15 +270,6 @@ uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t to
     return static_cast<uint32_t>(rows);
 }
 
-void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
-{
-    for (int64_t peer = 0; peer < world; ++peer) {
-        void* address = aclshmem_ptr(window, static_cast<int32_t>(peer));
-        TORCH_CHECK(address != nullptr, "MegaMoE cannot resolve SHMEM peer ", peer);
-        addresses[peer] = reinterpret_cast<uint64_t>(address);
-    }
-}
-
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
@@ -293,11 +286,15 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Invalid shared expert count for the selected MMA type");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
+#if !DEEPEP_MEGAMOE_BUILD_INFERENCE
+    TORCH_CHECK(w8a8_training, "MegaMoE inference requires DEEPEP_MEGAMOE_BUILD_MODE=full");
+#endif
     TORCH_CHECK(!w8a8_training || !is_a8w4, "Training requires W8A8");
     TORCH_CHECK(max_recv_tokens == 0 || (w8a8_training && max_recv_tokens > 0 && max_recv_tokens <= INT32_MAX),
                 "Invalid W8A8 max_recv_tokens");
     fits_bf16_dispatch_ = w8a8_training && symmetric_bytes >= w8a8_training_buffer_size(world, experts, max_tokens,
                                                                                         topk, example.size(1), true);
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
     const auto required = w8a8_training
                               ? w8a8_training_buffer_size(world, experts, max_tokens, topk, example.size(1), false)
                               : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
@@ -319,6 +316,11 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         local_buffer_ = torch::zeros({symmetric_bytes}, example.options().dtype(torch::kUInt8));
         symmetric_address = reinterpret_cast<uint64_t>(local_buffer_.data_ptr());
     }
+#else
+    TORCH_CHECK(local_rank == -1 && !route_weight_before_quant && !variable_token_counts,
+                "Local replay, pre-quant routing and variable token counts require inference");
+    const auto required = w8a8_training_buffer_size(world, experts, max_tokens, topk, example.size(1), false);
+#endif
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
@@ -343,6 +345,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
     int64_t workspace_bytes = info.workspaceSize;
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
     if (optimized_shape && symmetric_bytes >= optimized_required) {
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
@@ -353,6 +356,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     }
     TORCH_CHECK(!requires_optimized_ || optimized_available(),
                 "This MegaMoE mode requires a symmetric buffer sized for the optimized kernel");
+#endif
     const int64_t reserve = static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
     TORCH_CHECK(workspace_bytes >= 0 && workspace_bytes <= std::numeric_limits<int64_t>::max() - reserve,
                 "MegaMoE workspace size overflow");
@@ -405,6 +409,7 @@ int64_t w8a8_training_buffer_size(int64_t world, int64_t experts, int64_t tokens
                             2LL << 20);
 }
 
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized)
 {
@@ -418,5 +423,6 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     TORCH_CHECK(!require_optimized, "MegaMoE optimized SHMEM needs ", optimized_bytes, " bytes, limit is ", limit);
     return legacy_bytes;
 }
+#endif
 
 }  // namespace deepep::megamoe

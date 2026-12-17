@@ -313,6 +313,9 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       weight_before_gmm2_(weight_before_gmm2),
       ranks_per_node_(ranks_per_node)
 {
+#if !DEEPEP_MEGAMOE_BUILD_INFERENCE
+    TORCH_CHECK(weight_before_gmm2, "BF16 inference requires DEEPEP_MEGAMOE_BUILD_MODE=full");
+#endif
     TORCH_CHECK(address != 0 && bytes > 0 && bytes % kDeviceLargePageBytes == 0, "invalid borrowed training window");
     TORCH_CHECK(rank >= 0 && rank < world_size && world_size <= 1024, "invalid training rank/world size");
     TORCH_CHECK(
@@ -328,6 +331,9 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,
                     int64_t local_experts, int64_t max_recv, bool need_grad)
 {
+#if !DEEPEP_MEGAMOE_BUILD_INFERENCE
+    TORCH_CHECK(need_grad, "BF16 inference requires DEEPEP_MEGAMOE_BUILD_MODE=full");
+#endif
     MegaMoeBf16TilingData tiling{};
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
     const auto host = MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0,
