@@ -5,6 +5,8 @@ Modified by Joyce_An 2026
 
 # DeepEP
 
+本分支包含 [MegaMoE FlexBal EP32 S4 完整源码与复现指南](experiments/megamoe/results/ep32-shared-homes/README.md)。固定 P50-corr 负载的单批主核 MFU 为 69.36%。
+
 ---
 
 简体中文 | [English](readme_en.md)

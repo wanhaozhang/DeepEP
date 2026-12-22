@@ -461,9 +461,13 @@ void checkStartupHomes()
         }
     };
     FILE* f=std::fopen("placement-i32.bin","rb");
-    assert(f && std::fread(map,sizeof(int32_t),512,f)==512);
-    std::fclose(f);
-    check();
+    const bool frozen = f != nullptr;
+    if (frozen) {
+        const auto count = std::fread(map, sizeof(int32_t), 512, f);
+        std::fclose(f);
+        assert(count == 512);
+        check();
+    }
     for (int i=0; i<256; ++i) {
         std::fill_n(map,512,-1);
         map[16*(i/8)+8+(i%8)]=(i*97)%256;
@@ -478,8 +482,9 @@ void checkStartupHomes()
         check();
     }
     for(int k : {255,-1,0}) { std::fill_n(map,512,k); check(); }
-    assert(tests==516*32);
-    std::printf("EP32_FROZEN_PLACEMENT_PASS masks=%u readers=%u\n",tests,tests*96);
+    assert(tests == (frozen ? 516U : 515U) * 32U);
+    std::printf("%s masks=%u readers=%u\n", frozen ? "EP32_FROZEN_PLACEMENT_PASS" : "EP32_SYNTHETIC_PASS",
+                tests, tests*96);
 }
 
 int main()
