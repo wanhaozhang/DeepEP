@@ -2448,8 +2448,18 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         replica_.Bind(a.replica);
         replica_.weightSlotBase = a.dgradSlotBase;
         replica_.timer = timer_;
+        // The original later shared fence retires every reader before any
+        // BindUdma/PostOwnerSources. Never touch an active GET or remote window.
+        static_assert(MegaMoeBalance::StartupHomes::producers * MegaMoeBalance::StartupHomes::line
+                      <= kOwnerGetTileBytes);
+        const bool cooperative = a.world == 32 && a.experts == 16 && a.hidden == 3584 && a.ffn == 1792 &&
+                                 a.shared.f && a.fp32WeightGrad && !a.transposeWeightGrad &&
+                                 (a.backwardTransportFlags & kOwnerDwGet) && a.ownerDwScratch &&
+                                 !(a.ownerDwScratch & 63U) && GetBlockNum() == 32U;
+        GM_ADDR masks = cooperative ? Addr(a.ownerDwScratch) : nullptr;
         if constexpr (g_coreType == AIV) {
             if (VCore() % 2) replica_.ResetReady(VCore() / 2);
+            else if (masks) MegaMoeBalance::StartupHomes::Publish(Addr(a.balanceMap), masks, a.rank, VCore() / 2U);
             DataSyncBarrier<MemDsbT::ALL>();
         }
         SyncAll<false>();
@@ -2457,7 +2467,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                                    UsesReplicaSchedule();
         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
-                            (a.backwardTransportFlags & kPackedPartials) != 0U);
+                            (a.backwardTransportFlags & kPackedPartials) != 0U, masks);
         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
         gradientTiles_.reuseAssistContributors = (a.backwardTransportFlags & kReuseOwnerList) != 0;

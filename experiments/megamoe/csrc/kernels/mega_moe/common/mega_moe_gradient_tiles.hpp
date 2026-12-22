@@ -57,6 +57,31 @@ constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
 namespace MegaMoeBalance {
 using namespace AscendC;
 
+// Temporary, rank-local masks in owner GET scratch. All 32 rows (including
+// empty ones) are overwritten before the first mixed rendezvous.
+struct StartupHomes {
+    static constexpr uint32_t producers = 32;
+    static constexpr uint32_t line = 64;
+    __aicore__ static inline void Publish(GM_ADDR physicalMap, GM_ADDR scratch, uint32_t rank, uint32_t p)
+    {
+        auto* const guest = reinterpret_cast<__gm__ int32_t*>(physicalMap) + p * 16U + 8U;
+        uint32_t partial = 0;
+        for (uint32_t s = 0; s < 8; ++s) {
+            const uint32_t i = static_cast<uint32_t>(ReadGmByPassDCache(guest + s)) - rank * 8U;
+            if (i < 8U) partial |= 1U << i;
+        }
+        WriteGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(scratch + p * line), partial);
+    }
+    __aicore__ static inline uint32_t Read(GM_ADDR scratch)
+    {
+        uint32_t mask = 0;
+        for (uint32_t p = 0; p < producers; ++p) {
+            mask |= ReadGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(scratch + p * line));
+        }
+        return mask;
+    }
+};
+
 // The producer writes directly to its final local dW plane or its symmetric
 // replica partial plane. A unique cache line releases that tile after FIX.
 __aicore__ inline void PublishGradientTile(__gm__ uint64_t* flags, uint64_t epoch,
@@ -170,7 +195,7 @@ struct GradientTiles {
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
                                 uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed,
-                                bool packBf16 = false)
+                                bool packBf16 = false, GM_ADDR startupHomes = nullptr)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -194,6 +219,10 @@ struct GradientTiles {
         partialOffset[1] = layout.grad2Offset;
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
+        if (startupHomes != nullptr) {
+            sharedHomes |= StartupHomes::Read(startupHomes);
+            return;
+        }
         const int32_t first = rank * home;
         for (uint32_t p = 0; p < world; ++p) {
             for (uint32_t s = home; s < slots; ++s) {
