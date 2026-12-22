@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_dw1_ready.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
 
 namespace {

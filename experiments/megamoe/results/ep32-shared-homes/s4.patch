@@ -1,0 +1,88 @@
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp
+index e2183793ae5552ac883ad1ccd5a24f8f150b43f3..256c9d108f00e4881c584235c2f985cac9a79431 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_gradient_tiles.hpp
+@@ -57,6 +57,31 @@ constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
+ namespace MegaMoeBalance {
+ using namespace AscendC;
+
++// Temporary, rank-local masks in owner GET scratch. All 32 rows (including
++// empty ones) are overwritten before the first mixed rendezvous.
++struct StartupHomes {
++    static constexpr uint32_t producers = 32;
++    static constexpr uint32_t line = 64;
++    __aicore__ static inline void Publish(GM_ADDR physicalMap, GM_ADDR scratch, uint32_t rank, uint32_t p)
++    {
++        auto* const guest = reinterpret_cast<__gm__ int32_t*>(physicalMap) + p * 16U + 8U;
++        uint32_t partial = 0;
++        for (uint32_t s = 0; s < 8; ++s) {
++            const uint32_t i = static_cast<uint32_t>(ReadGmByPassDCache(guest + s)) - rank * 8U;
++            if (i < 8U) partial |= 1U << i;
++        }
++        WriteGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(scratch + p * line), partial);
++    }
++    __aicore__ static inline uint32_t Read(GM_ADDR scratch)
++    {
++        uint32_t mask = 0;
++        for (uint32_t p = 0; p < producers; ++p) {
++            mask |= ReadGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(scratch + p * line));
++        }
++        return mask;
++    }
++};
++
+ // The producer writes directly to its final local dW plane or its symmetric
+ // replica partial plane. A unique cache line releases that tile after FIX.
+ __aicore__ inline void PublishGradientTile(__gm__ uint64_t* flags, uint64_t epoch,
+@@ -170,7 +195,7 @@ struct GradientTiles {
+     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
+                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
+                                 uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed,
+-                                bool packBf16 = false)
++                                bool packBf16 = false, GM_ADDR startupHomes = nullptr)
+     {
+         if (physicalMap == nullptr) return;
+         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
+@@ -194,6 +219,10 @@ struct GradientTiles {
+         partialOffset[1] = layout.grad2Offset;
+         tileCount[0] = GradientTilesPerPlane(2 * f, h);
+         tileCount[1] = GradientTilesPerPlane(h, f);
++        if (startupHomes != nullptr) {
++            sharedHomes |= StartupHomes::Read(startupHomes);
++            return;
++        }
+         const int32_t first = rank * home;
+         for (uint32_t p = 0; p < world; ++p) {
+             for (uint32_t s = home; s < slots; ++s) {
+diff --git a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp
+index 1c90a00438b41d37c1c2b33705fc61be22dbbfca..c710e2ce401855f3815f3f59c67546b8bfa74023 100644
+--- a/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp
++++ b/experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp
+@@ -2448,8 +2448,18 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
+         replica_.Bind(a.replica);
+         replica_.weightSlotBase = a.dgradSlotBase;
+         replica_.timer = timer_;
++        // The original later shared fence retires every reader before any
++        // BindUdma/PostOwnerSources. Never touch an active GET or remote window.
++        static_assert(MegaMoeBalance::StartupHomes::producers * MegaMoeBalance::StartupHomes::line
++                      <= kOwnerGetTileBytes);
++        const bool cooperative = a.world == 32 && a.experts == 16 && a.hidden == 3584 && a.ffn == 1792 &&
++                                 a.shared.f && a.fp32WeightGrad && !a.transposeWeightGrad &&
++                                 (a.backwardTransportFlags & kOwnerDwGet) && a.ownerDwScratch &&
++                                 !(a.ownerDwScratch & 63U) && GetBlockNum() == 32U;
++        GM_ADDR masks = cooperative ? Addr(a.ownerDwScratch) : nullptr;
+         if constexpr (g_coreType == AIV) {
+             if (VCore() % 2) replica_.ResetReady(VCore() / 2);
++            else if (masks) MegaMoeBalance::StartupHomes::Publish(Addr(a.balanceMap), masks, a.rank, VCore() / 2U);
+             DataSyncBarrier<MemDsbT::ALL>();
+         }
+         SyncAll<false>();
+@@ -2457,7 +2467,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
+                                    UsesReplicaSchedule();
+         gradientTiles_.Init(Addr(a.balanceMap), a.balanceOffset, a.experts / 2, windows, a.rank, a.world,
+                             a.experts, a.hidden, a.ffn, prefetchOwner, a.fp32WeightGrad, a.transposeWeightGrad,
+-                            (a.backwardTransportFlags & kPackedPartials) != 0U);
++                            (a.backwardTransportFlags & kPackedPartials) != 0U, masks);
+         gradientTiles_.singleRemoteBf16 = (a.backwardTransportFlags & kOwnerSum) != 0;
+         gradientTiles_.ownerPrefetch = (a.backwardTransportFlags & kOwnerPrefetch) != 0;
+         gradientTiles_.reuseAssistContributors = (a.backwardTransportFlags & kReuseOwnerList) != 0;

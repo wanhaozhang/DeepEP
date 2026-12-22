@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include "mega_moe_transport.hpp"
+#include "mega_moe_w8a8_saved_layout.hpp"
 #include "mega_moe_balance_layout.hpp"
 #include "mega_moe_shared_bf16_args.hpp"
 
@@ -15,6 +16,16 @@ constexpr uint32_t kDxHalfColumns = kDxHalfTiles * 256;
 __host_aicore__
 #endif
 constexpr bool UsesSplitDxRows(uint32_t hidden) { return hidden == 2U * kDxHalfColumns; }
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool HasExternalSharedBackwardOperands(const MegaMoeImpl::SharedBF16Args& a)
+{
+    return !a.quantizeBackwardTokens && !a.useRoutedQuantizedInput &&
+           a.mxDy.data && a.mxDy.scale && a.mxXToken.data && a.mxXToken.scale &&
+           a.mxDyToken.data && a.mxDyToken.scale;
+}
 
 // The handoff cursor advances in complete batches of eight rows. Smaller
 // batches still use the ordinary dP drain, without publishing a prefix.
@@ -99,6 +110,19 @@ struct TrainParams {
 };
 static_assert(sizeof(TrainParams) == 584 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool UsesExternal200BReplay(const TrainParams& a)
+{
+    // Only use fields initialized before FlexBackwardTransport. The host
+    // installs replaySourceX and the dispatch pointers later in the launch.
+    return a.world == 32U && a.experts == 16U && a.tokens == 4096U && a.topk == 8U &&
+           a.hidden == 3584U && a.ffn == 1792U && a.shared.f == a.ffn && a.shared.m == a.tokens &&
+           a.flexbalFastPath && HasSavedGateUp(a.saveMode) && !a.shared.recompute &&
+           !a.transposeWeightGrad && !a.shared.transposeWeightGrad && HasExternalSharedBackwardOperands(a.shared);
+}
 
 struct PeerLayout {
     uint64_t signals, numTokens, xq, result, dp, replayX, total;

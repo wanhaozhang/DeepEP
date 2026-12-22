@@ -24,7 +24,9 @@ public:
     BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world, torch::Tensor like,
                 int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots);
 
+#ifndef DEEPEP_MEGAMOE_MOONEP_ONLY
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
+#endif
     void enable_rank_planner(const std::vector<int64_t>& cost_ns = {}, int32_t planner_mode = 0,
                              bool locality_quota = false, bool fp32_dw = true, bool has_shared = true);
     void set_v4_options(int32_t planner_mode, bool locality_quota, bool fp32_dw, bool has_shared);

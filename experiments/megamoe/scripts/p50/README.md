@@ -1,5 +1,48 @@
 # FlexBal 训练 · EP32 P50corr
 
+## 200B 和 1T 正式验收
+
+200B P50-corr 以 `flexbal_train` 为主。在 `p50.local.json` 将 `candidate.build_mode` 设为 `flexbal_train`。新跑默认 `--numeric-profile fp32`，使用完整 FP32 路由权重、BF16 路由及共享 GMM1 保存、FP32 四份 dW、clamp 10 和五段 UDMA。镜像需含 `cann_ops_nn` 和 `ninja` 供独立精度参考使用。
+
+| 测试 | `--train-policy` | 容量 | 路由缩放 | 权重准备 | 前向 / 反向调度标志 |
+| --- | --- | ---: | ---: | --- | --- |
+| 200B 原版 `9ce76a87` 同数值对照 | `fp32_bf16_baseline` | 37888 | 2.5 | Slot 0 分阶段 | 14839 / 2494980 |
+| 200B 更新版，默认 | `fp32_bf16_replay` | 37888 | 2.5 | Slot 0 分阶段 | 15607 / 2208527 |
+| 200B 更新版单层 | `single` | 78080 | 1 | 前反向预注册 | 15607 / 2208527 |
+| 1T 更新版单层 | `single` | 78080 | 1 | 前反向预注册 | 7415 / 2560516 |
+
+Slot 0 回放按整网调用方式执行一层。前向准备 `phase="forward"`，反向通过 `backward_weights_provider` 在同一槽位刷新 `phase="backward"`。容量由算子自动给出，脚本核对实际值。路由缩放只在生成权重时乘一次。调度标志是期望的观测值，脚本不会通过环境变量强制开启这些路径。
+
+以下命令在 `experiments/megamoe/scripts/p50/` 下执行。在相同控制器、镜像和同序节点上依次执行。切换版本时分别绑定对应 commit、tree、wheel 和独立发布目录。可将 `--perf-only` 换为 `--probe --probe-kind perf` 先做无卡探测，去掉 `--perf-only` 即连续执行性能与打点。
+
+```bash
+# 原版 9ce76a87
+bash p50.sh --model 200b --train-policy fp32_bf16_baseline --production-policy --perf-only
+# 更新版
+bash p50.sh --model 200b --train-policy fp32_bf16_replay --production-policy --perf-only
+# 为当前轮次补图
+bash p50.sh --timer-only --reference "$RUN_ID"
+# 单层预注册
+bash p50.sh --model 200b --train-policy single --production-policy --perf-only
+bash p50.sh --model 1t --train-policy single --production-policy --perf-only
+```
+
+对 `flexbal_train` 的 200B P50，使用自动流水和 device planner 且无逐项干预时，默认选更新版 Slot 0。也可以用站点配置顶层 `train_policy` 设定，命令行优先。`flexbal_dev` 和 `w8a8_train` 使用单层路径。手动消融请用 `flexbal_train` 或 `w8a8_train` 配合 `--train-policy single`。省略构建模式时，自动构建沿用 `full`。
+
+新 FP32 主核测量时，每轮预热和正式采样的前向、反向分别等待上次本卡工作完成、暂停 2 ms、组内同步，随后在同流设备 barrier 后启动。只统计目标 kernel。Timer 快照使用相同的主机间隔。完整 Event 保留连续调用，包含 Slot 0 的权重准备，排除本次新增的间隔和入核 barrier。比较主核和 Event 时分别列出两种结果。
+
+对原版和候选版使用同一控制端、同一组节点及相同命令，站点配置分别锁定各自的源码和 wheel。站点配置设 `timer_detail=false`。补图从已通过的正式运行继承模型、节点顺序和策略。
+
+机器频繁切换时，可显式指定同柜四节点并加 `--wait-for-idle 300`。控制器先完成本次无设备探测，然后在前台等待，重新验证节点环境和设备空闲后启动。此选项适用于正式性能和补图。
+
+两种模型使用相同的 `dev_p50_corr` 单帧。200B 为 H3584/F1792，1T 为 H7168/F2560。两者每卡 M4096、全局 E256、Top8、一个共享专家。按 864 TFLOP/s/卡计算，理想 F+B 为 4.9325 和 14.0929 ms。
+
+200B 的设备规划在跨节点搬运时允许每个 owner 保留总计最多 256 行的小片段。1T 的该预算为零。独立 CPU 模型按原始 Top8 计算 1T 的分配，再逐槽核对设备结果。此冻结输入的 200B 和 1T 分别有 28 和 33 个副本，峰值接收量分别为 32928 和 32768 行。
+
+每种模型通过 `compare.py` 校验配对。至少传入三组 `--ab 原版目录 候选目录`，每个参数引用一个独立的已通过运行。原版波动由配对中的多个原版结果估计，也可另传 `--aa 原版目录 原版目录` 提供独立对照。各组保持同一输入、物理放置和八项输出。结果记录主核与完整 Event 的 P50/P95 时延变化、原版波动和验收判定。
+
+## 历史诊断选项
+
 反向按块就绪的代码改动、传输开关和验收口径见 [EP32 反向流水交接](READY_GRAD.md)。
 
 在已部署的 Linux Share 目录前台运行。控制端只需要 Python 3.11、Bash 和系统 OpenSSH。使用本人账号，按系统提示完成各节点登录，密码不写入代码或配置。用户离开或需要让机时按 Ctrl+C，控制器只收回本轮带唯一标签的容器。
@@ -20,15 +63,15 @@ bash p50.sh --bwd-qp4 --bwd-w1-mte
 
 每行是一个独立命令。默认 `auto` 使用 `device` 加 proportional，按顺序启动正式版和详细打点版。单次验收用第一条即可。若只需补图，传入已通过且设备释放完整的正式版本运行 ID。补图校验提交、树、协议文件哈希、镜像、同序节点、路由、放置及输出。脚本改过也会拒绝复用。默认不补跑旧版对照。
 
-反向传输开关只适用于 `auto` 或 `optimized`，默认均关闭。控制器向容器明确传入 0 或 1。单独补图时，未指定的开关沿用 `--reference` 中的值，显式指定的值必须与其一致。每卡 `*/raw/report.json` 的 `native.backward_transport_flags` 来自精度阶段的实际反向发射，`transport_samples` 在 Event、主核或 Timer 采样窗口结束后各读取一次最后一次发射。QP4 占位 0，W1 MTE 占位 1，双开值为 3。流水掩码保持 31/15。无卡探测只检查接口和容器设置。
+反向传输开关只适用于 `auto` 或 `optimized`。默认自动调度时由算子选路。手动消融时控制器向容器明确传入 0 或 1，未选择的开关按关闭处理。单独补图时，未指定的开关沿用 `--reference` 中的值，显式指定的值必须与其一致。每卡 `*/raw/report.json` 的 `native.backward_transport_flags` 来自精度阶段的实际反向发射，`transport_samples` 在 Event、主核或 Timer 采样窗口结束后各读取一次最后一次发射。QP4 占位 0，W1 MTE 占位 1，双开值为 3。流水掩码保持 31/15。无卡探测只检查接口和容器设置。
 
 ## 如何判断本轮是否有效
 
 1. 所有节点须能写同一个 NFS 目录，数据网卡、地址及镜像通过检查。只从一个机柜选 4 台，每台 8 卡，排除 04。两段作业分别检查设备健康、npu-smi、fuser 和驱动预留。找不到合格节点会返回 75，不在后台轮询。运行中出现外部占用即让机。单次设备容器限时 600 秒，编译和离线解析另计。
 2. `--probe` 不映射 NPU，用 CPU 容器加载两份 wheel，校验源码、二进制、冻结输入、辅助函数和四端共享读写。可在设备繁忙时使用。成功只说明环境已准备好。检查期间请保留终端，不要用断开式会话启动。
-3. 测试为 V2.3 `dev_p50_corr` 单帧。EP32，每卡 M4096，H3584，F1792，E256，Top8，本地 8 个归属专家及 1 个同宽融合共享专家。接收容量 78080。使用 MXFP8 2D、BF16 master/dW/TopK，UDMA 掩码 31，SwiGLU，clipping 0，scaling 1。冻结路由覆盖输入生成函数的占位 IDs。
+3. 测试为 V2.3 `dev_p50_corr` 单帧。EP32，每卡 M4096，H3584，F1792，E256，Top8，本地 8 个归属专家及 1 个同宽融合共享专家。接收容量见上表。使用 2D MXFP8、BF16 master、完整 FP32 TopK 权重，路由及共享 GMM1 保存 BF16，四份 dW 直接写回 FP32，UDMA 掩码 31，SwiGLU clamp 10，缩放见上表。冻结路由覆盖输入生成函数的占位 IDs。
 4. 每个 rank 在预热前核对同一物理放置的 8 项输出，包括共享专家两个梯度。每个归属专家再与不拆分的 dW1、dW2 比较，相对 L2 上限 2%。CPU 根据实际物理槽重建整张分配矩阵。只比较副本总数不足以通过。
-5. 正式版关闭 Timer，完整 Event 和带发射前同步的主核 Profiler 独立采样，各自 5 次预热、30 轮有效样本。每轮先在同卡配对 F+B，再取 32 卡最大，最后计算 P50/P95。主核排除同步，Event 包含完整层边界。每卡峰值 864 TFLOP/s，有效前向 FLOPs 为 `6 × 4096 × 9 × 3584 × 1792`，反向为其两倍。主核和 Event 分别报告，以 P50 为 MFU 分母。
+5. 正式版关闭 Timer，完整 Event 和带发射前同步的主核 Profiler 独立采样，各自 5 次预热、30 轮有效样本。每轮先在同卡配对 F+B，再取 32 卡最大，最后计算 P50/P95。每次主核前向和反向先同步本卡，等待 2 ms，再做组内 barrier，包括预热和 Timer。主核排除等待和同步，Event 保留原有完整层边界。每卡峰值 864 TFLOP/s，有效前向 FLOPs 为 `6 × 4096 × 9 × 3584 × 1792`，反向为其两倍。主核和 Event 分别报告，以 P50 为 MFU 分母。
 6. Timer 版打开 Detail。精度、Profiler、无插桩及设备入口对照之外，只对一套匹配的 F+B 使用 TimerCapture。校验 32 卡同一放置和全部结果摘要，解析 96 条轨道/卡，拒绝缺卡、缺轨、非法时间和溢出。每卡独立归零。软件提交窗口不能直接解释为链路耗时。
 7. 打开 `results/<run_id>/index.html`。完整验收要看到 `status=passed`、正式成绩可用、`timer_rendered=true`、两阶段释放通过。单独 `probe passed`、单独正式版或中途退出都不构成完整验收。主核 80% 对应前向 2.0552 ms、反向 4.1104 ms、配对 6.1656 ms，目标与实测分开记录。
 
@@ -89,3 +132,8 @@ python -B -m pytest -q tests/w8a8 tests/bf16 tests/commbench
 ```
 
 `FLEXBAL_TEST_META` 可传多个按系统路径分隔符连接的 npz，附加到 C++ 与 NumPy 的 Planner 对照。Timer 的合成二进制只用于协议和可视化回归。真实设备是否执行了新流水、精度如何及 MFU 是否达标必须查看同一次正式验收记录。
+### 旧数值协议
+
+- `--train-policy single --numeric-profile legacy --production-policy` 保留旧单层 BF16 舍入路由、MXFP8 路由保存、BF16 共享保存、BF16 dW 和 clamp 0。
+- 旧 `fp32_baseline` 和 `fp32_replay` 表示早期 BF16 舍入路由、MXFP8 路由保存、clamp 10 和 FP32 dW 的 Slot 0 实验。仍只接受性能或性能包探测。未标注新版配置的历史报告按原协议读取。
+- `compare.py` 允许显式 `fp32_bf16_baseline` 对 `fp32_bf16_replay` 的预期调度差异。两侧仍须通过各自的调度和精度校验，且路由、物理放置、数值、计时、镜像和 256 项输出证据必须一致。不同容量、缩放、权重准备方式和计时协议的结果分开报告。

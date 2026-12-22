@@ -2,6 +2,7 @@
 // Tile publication and FP32 Owner SUM, adapted from FlexBal's mega_moe_gradient_pipe.h.
 #pragma once
 #include "mega_moe_peer_slots.hpp"
+#include "mega_moe_flexbal_training.hpp"
 
 namespace MegaMoeBalance {
 // One writer (AIV0) decides both the remaining SUM suffix and the second
@@ -14,6 +15,17 @@ __host_aicore__
 constexpr int32_t OwnerReplyFor(bool share, bool dualFold)
 {
     return share ? AssistSum : dualFold ? OwnerBusy : OwnerComplete;
+}
+
+// One unit is one plane of one ready 128x256 tile. A helper that must
+// still fold dX/dP cannot start SUM immediately. Leave short suffixes
+// on the owner to overlap that second fold and avoid rebuilding the queue.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool WorthOwnerAssist(uint64_t planes, bool secondFold)
+{
+    return planes >= (secondFold ? 10U : 4U);
 }
 
 // One round-robin over all active (projection, home) queues. The exact
@@ -57,30 +69,44 @@ constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
 namespace MegaMoeBalance {
 using namespace AscendC;
 
-// Temporary, rank-local masks in owner GET scratch. All 32 rows (including
-// empty ones) are overwritten before the first mixed rendezvous.
-struct StartupHomes {
-    static constexpr uint32_t producers = 32;
-    static constexpr uint32_t line = 64;
-    __aicore__ static inline void Publish(GM_ADDR physicalMap, GM_ADDR scratch, uint32_t rank, uint32_t p)
-    {
-        auto* const guest = reinterpret_cast<__gm__ int32_t*>(physicalMap) + p * 16U + 8U;
-        uint32_t partial = 0;
-        for (uint32_t s = 0; s < 8; ++s) {
-            const uint32_t i = static_cast<uint32_t>(ReadGmByPassDCache(guest + s)) - rank * 8U;
-            if (i < 8U) partial |= 1U << i;
+#if defined(__DAV_C310_VEC__)
+// Each 64-element slice reads the home (or +0) and one or two BF16
+// contributors. Preserve contributor order and round exactly once.
+template <bool Local, bool TwoReplicas = false>
+__simd_vf__ inline void AddReplicaInRegisters(__ubuf__ bfloat16_t* value, __ubuf__ bfloat16_t* other)
+{
+    static constexpr Reg::CastTrait expand{Reg::RegLayout::ZERO, Reg::SatMode::UNKNOWN,
+                                           Reg::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+    static constexpr Reg::CastTrait round{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
+                                          Reg::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    for (uint16_t i = 0; i < 128U * 256U / 64U; ++i) {
+        const uint32_t col = uint32_t(i) * 64U;
+        auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+        Reg::RegTensor<bfloat16_t> a, b, out;
+        Reg::RegTensor<float> x, y, sum;
+        if constexpr (Local) {
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(a, value + col);
+            Reg::Cast<float, bfloat16_t, expand>(x, a, mask);
+        } else {
+            Reg::Duplicate(x, 0.0f, mask);
         }
-        WriteGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(scratch + p * line), partial);
-    }
-    __aicore__ static inline uint32_t Read(GM_ADDR scratch)
-    {
-        uint32_t mask = 0;
-        for (uint32_t p = 0; p < producers; ++p) {
-            mask |= ReadGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(scratch + p * line));
+        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b, other + col);
+        Reg::Cast<float, bfloat16_t, expand>(y, b, mask);
+        Reg::Add(sum, x, y, mask);
+        if constexpr (TwoReplicas) {
+            Reg::RegTensor<bfloat16_t> c;
+            Reg::RegTensor<float> z, result;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(c, other + 128U * 256U + col);
+            Reg::Cast<float, bfloat16_t, expand>(z, c, mask);
+            Reg::Add(result, sum, z, mask);
+            Reg::Cast<bfloat16_t, float, round>(out, result, mask);
+        } else {
+            Reg::Cast<bfloat16_t, float, round>(out, sum, mask);
         }
-        return mask;
+        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(value + col, out, mask);
     }
-};
+}
+#endif
 
 // The producer writes directly to its final local dW plane or its symmetric
 // replica partial plane. A unique cache line releases that tile after FIX.
@@ -123,7 +149,7 @@ __aicore__ inline void WriteGradientTilePairFlags(__gm__ uint64_t* flags, uint64
 // One interval for a continuous polling spell, even when a producer is
 // many scans away. Stop before borrowing work or entering tile service.
 struct GradientPoll {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+#ifdef DEEPEP_MEGAMOE_TIMER
     int index = -1;
     MegaMoeTrainTimerDevice* active = nullptr;
     MegaMoeTrainTimer::DynamicTimingType stage{};
@@ -131,7 +157,7 @@ struct GradientPoll {
     __aicore__ inline void Start(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::DynamicTimingType type,
                                  uint32_t expert, uint32_t row, uint32_t rows, uint32_t flags)
     {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+#ifdef DEEPEP_MEGAMOE_TIMER
         if (active || !timer || !timer->Enabled()) return;
         active = timer;
         stage = type;
@@ -143,7 +169,7 @@ struct GradientPoll {
     }
     __aicore__ inline void Stop()
     {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+#ifdef DEEPEP_MEGAMOE_TIMER
         if (active) active->EndPassiveInterval(stage, index);
         active = nullptr;
 #endif
@@ -156,7 +182,7 @@ struct GradientTiles {
     uint32_t rank = 0, world = 0, home = 0, slots = 0, hidden = 0, ffn = 0;
     uint64_t epochOffset = 0, activeOffset = 0, flagOffset = 0, partialOffset[2]{};
     uint64_t tileCount[2]{};
-    uint32_t sharedHomes = 0;
+    HomeMask sharedHomes;
     bool prefetchRemote = false, fp32 = false, packedPartials = false;
     bool singleRemoteBf16 = false;
     bool ownerPrefetch = false;
@@ -183,7 +209,7 @@ struct GradientTiles {
     // its token QP and performs any donated SUM work via MTE.
     __aicore__ inline void BindUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers, uint32_t laneLimit)
     {
-        if (!scratch || !sharedHomes || worker >= laneLimit || !fp32 || !packedPartials || !prefetchRemote) return;
+        if (!scratch || !sharedHomes.Any() || worker >= laneLimit || !fp32 || !packedPartials || !prefetchRemote) return;
         const uint32_t qp = workers + worker;
         if (qp >= aclshmemi_udma_qp_info_fetch()->qp_num) return;
         ownerWorker = worker;
@@ -192,12 +218,13 @@ struct GradientTiles {
     }
 #endif
 
-    __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
+    // True defers sharedHomes to the caller's existing mixed-core fence.
+    __aicore__ inline bool Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
                                 uint32_t physical, uint32_t h, uint32_t f, bool prefetch, bool fp32Gradient, bool transposed,
-                                bool packBf16 = false, GM_ADDR startupHomes = nullptr)
+                                bool packBf16 = false, bool allowSnapshot = false)
     {
-        if (physicalMap == nullptr) return;
+        if (physicalMap == nullptr) return false;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
         rank = rankId;
         world = ranks;
@@ -219,17 +246,70 @@ struct GradientTiles {
         partialOffset[1] = layout.grad2Offset;
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
-        if (startupHomes != nullptr) {
-            sharedHomes |= StartupHomes::Read(startupHomes);
-            return;
-        }
+        if (allowSnapshot && world == 32U && home == 8U && slots == 16U &&
+            h == 3584U && f == 1792U && !fp32Gradient && (reinterpret_cast<uint64_t>(map) & 31U) == 0 &&
+            (reinterpret_cast<uint64_t>(regions[rank] + epochOffset) & 63U) == 0) return true;
         const int32_t first = rank * home;
         for (uint32_t p = 0; p < world; ++p) {
             for (uint32_t s = home; s < slots; ++s) {
                 const int32_t local = ReadGmByPassDCache(map + p * slots + s) - first;
-                if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes |= uint32_t(1) << local;
+                if (local >= 0 && static_cast<uint32_t>(local) < home) sharedHomes.Set(local);
             }
         }
+        return false;
+    }
+
+    // With replicas WindowLayout reserves 64 bytes before activeOffset.
+    // +0 stays the peer-visible generation. +8 is local to this rank.
+    __aicore__ inline __gm__ uint64_t* HomeMaskWord() const
+    {
+        return reinterpret_cast<__gm__ uint64_t*>(regions[rank] + epochOffset + sizeof(uint64_t));
+    }
+
+    // Local part of the existing 64-byte epoch line. The header holds a
+    // mask and a count. Six words hold four 16-bit (home, guest index)
+    // entries each, in ascending peer/slot order. Overflow uses Collect's
+    // original scan. Only the mapping is cached, never peer activation.
+    static constexpr uint32_t kIndexedGuests = 24U;
+    uint32_t indexedGuests = UINT32_MAX;
+
+    // Only AIV0 worker 0, after Begin. Read the eight guest IDs in each
+    // 16-slot row into UB [16,17) KiB, disjoint from Zero's first 16 KiB.
+    __aicore__ inline void PublishHomeMask() const
+    {
+        GlobalTensor<int32_t> guests;
+        guests.SetGlobalBuffer(map + 8U);
+        LocalTensor<int32_t> ids{TPosition::VECIN, 16U * 1024U, 32U * 8U};
+        DataCopyPad(ids, guests, DataCopyExtParams{32, 32, 32, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        SyncFunc<HardEvent::MTE2_S>();
+        uint32_t mask = 0, count = 0;
+        uint64_t word = 0;
+        auto* header = HomeMaskWord();
+        for (uint32_t i = 0; i < 32U * 8U; ++i) {
+            const uint32_t local = static_cast<uint32_t>(ids.GetValue(i)) - rank * 8U;
+            if (local >= 8U) continue;
+            mask |= 1U << local;
+            if (count < kIndexedGuests) {
+                word |= uint64_t((local << 8U) | i) << (16U * (count % 4U));
+                if (count % 4U == 3U) {
+                    WriteGmByPassDCache(header + 1U + count / 4U, word);
+                    word = 0;
+                }
+            }
+            ++count;
+        }
+        if (count <= kIndexedGuests && count % 4U)
+            WriteGmByPassDCache(header + 1U + count / 4U, word);
+        WriteGmByPassDCache(header, (uint64_t(count) << 32U) | mask);
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+
+    __aicore__ inline void LoadHomeMask()
+    {
+        const uint64_t header = ReadGmByPassDCache(HomeMaskWord());
+        sharedHomes.bits[0] = static_cast<uint32_t>(header);
+        indexedGuests = static_cast<uint32_t>(header >> 32U);
     }
 
     __aicore__ inline uint64_t Epoch() const
@@ -247,7 +327,7 @@ struct GradientTiles {
     }
     __aicore__ inline bool SharedHome(uint32_t expert) const
     {
-        return (sharedHomes & (uint32_t(1) << expert)) != 0;
+        return sharedHomes.Has(expert);
     }
     __aicore__ inline GM_ADDR Partial(uint32_t peer, uint32_t slot, uint32_t matrix) const
     {
@@ -326,8 +406,8 @@ struct GradientTiles {
 
     struct Contributors {
         PeerSlots ids;
-        uint32_t offsets[kMaxHomeExperts + 1]{};
-        uint32_t localRows = 0;
+        uint32_t offsets[kTrainingHomeCapacity + 1]{};
+        HomeMask localRows;
     };
 
     __aicore__ inline void Collect(Contributors& table) const
@@ -335,7 +415,18 @@ struct GradientTiles {
         uint32_t next = 0;
         for (uint32_t e = 0; e < home; ++e) {
             if (SharedHome(e)) {
-                if (ReadGmByPassDCache(Active(rank) + e)) table.localRows |= uint32_t(1) << e;
+                if (ReadGmByPassDCache(Active(rank) + e)) table.localRows.Set(e);
+                if (indexedGuests <= kIndexedGuests) {
+                    uint64_t word = 0;
+                    for (uint32_t j = 0; j < indexedGuests; ++j, word >>= 16U) {
+                        if (j % 4U == 0U) word = ReadGmByPassDCache(HomeMaskWord() + 1U + j / 4U);
+                        if (((word >> 8U) & 0xffU) != e) continue;
+                        const uint32_t p = (word & 0xffU) / 8U, s = 8U + (word & 7U);
+                        if (ReadGmByPassDCache(Active(p) + s)) table.ids.Set(next++, p * slots + s);
+                    }
+                    table.offsets[e + 1] = next;
+                    continue;
+                }
                 for (uint32_t p = 0; p < world; ++p) {
                     for (uint32_t s = home; s < slots; ++s) {
                         if (ReadGmByPassDCache(map + p * slots + s) == static_cast<int32_t>(rank * home + e) &&
@@ -402,6 +493,21 @@ struct GradientTiles {
         CopyBf16Partial<kGradTileM>(partial, remote, row, col, cols);
         if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
         Fence<HardEvent::MTE2_V>();
+#if defined(__DAV_C310_VEC__)
+        if (indexedGuests != UINT32_MAX) {
+            static_assert(tile == 128U * 256U);
+            auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr());
+            auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(partial.GetPhyAddr());
+            if (local) {
+                __VEC_SCOPE__ { AddReplicaInRegisters<true>(dst, src); }
+            } else {
+                __VEC_SCOPE__ { AddReplicaInRegisters<false>(dst, src); }
+            }
+            Store<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+            Fence<HardEvent::MTE3_S>();
+            return;
+        }
+#endif
         for (uint32_t i = 0; i < tile; i += vectorElements) {
             if (local) Cast(sum, value[i], RoundMode::CAST_NONE, vectorElements);
             else Duplicate(sum, 0.0f, vectorElements);
@@ -417,6 +523,36 @@ struct GradientTiles {
         Store<kGradTileM, bfloat16_t, true>(value, output, start, cols);
         Fence<HardEvent::MTE3_S>();
     }
+
+#if defined(__DAV_C310_VEC__)
+    // The 128x256 home and two replica planes exactly occupy the existing
+    // 192 KiB workspace. TileReady acquired all three writers before entry.
+    __aicore__ inline void SumTwoRemoteBf16(const Contributors& table, uint32_t first, bool local, uint32_t matrix,
+                                           GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
+    {
+        constexpr uint32_t tile = kGradTileM * kGradTileN;
+        constexpr uint32_t plane = tile * sizeof(bfloat16_t);
+        static_assert(tile == 128U * 256U && 3 * plane == 192U * 1024U);
+        LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, tile);
+        LocalTensor<bfloat16_t> partials(TPosition::VECCALC, plane, 2 * tile);
+        const uint64_t start = uint64_t(row) * cols + col;
+        const uint32_t lhs = table.ids.Get(first), rhs = table.ids.Get(first + 1U);
+        Fence<HardEvent::V_MTE2>();
+        CopyBf16Partial<kGradTileM>(partials, Partial(lhs / slots, lhs % slots, matrix), row, col, cols);
+        CopyBf16Partial<kGradTileM>(partials[tile], Partial(rhs / slots, rhs % slots, matrix), row, col, cols);
+        if (local) CopyToUb<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+        Fence<HardEvent::MTE2_V>();
+        auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr());
+        auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(partials.GetPhyAddr());
+        if (local) {
+            __VEC_SCOPE__ { AddReplicaInRegisters<true, true>(dst, src); }
+        } else {
+            __VEC_SCOPE__ { AddReplicaInRegisters<false, true>(dst, src); }
+        }
+        Store<kGradTileM, bfloat16_t, true>(value, output, start, cols);
+        Fence<HardEvent::MTE3_S>();
+    }
+#endif
 
     template <uint32_t Rows, bool Prefetch>
     __aicore__ inline void SumTileStrips(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
@@ -643,6 +779,11 @@ struct GradientTiles {
         } else if ((KnownPrefetch || prefetchRemote) && singleRemoteBf16 && table.offsets[e + 1] - table.offsets[e] == 1U) {
             const uint32_t id = table.ids.Get(table.offsets[e]);
             SumSingleRemoteBf16(Partial(id / slots, id % slots, matrix), local, output, row, col, cols);
+#if defined(__DAV_C310_VEC__)
+        } else if ((KnownPrefetch || prefetchRemote) && singleRemoteBf16 && indexedGuests != UINT32_MAX &&
+                   table.offsets[e + 1] - table.offsets[e] == 2U) {
+            SumTwoRemoteBf16(table, table.offsets[e], local, matrix, output, row, col, cols);
+#endif
         } else if ((KnownPrefetch || prefetchRemote)) {
             SumTileStrips<2 * vectorRows, true>(table, e, local, matrix, output, row, col, cols);
         } else {
@@ -813,12 +954,23 @@ struct GradientTiles {
     __aicore__ inline void StartDrain(OwnerDrain& drain, uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
                                   bool dw2First, DrainPart part = DrainPart::All) const
     {
-        if (!sharedHomes) return;
+        if (!sharedHomes.Any()) return;
         drain.started = true;
         auto& table = drain.table;
         table.ids.Init(regions[rank], WindowLayout(world, hidden, ffn, home, slots - home), worker + (part == DrainPart::Trailing ? workers : 0));
         Collect(table);
         drain.epoch = Epoch();
+        QueueHomes(drain, worker, workers, dw1, dw2, dw2First, part, 0);
+    }
+
+    // Reuse one bounded pair of queues per home. The contributor snapshot
+    // and its epoch stay immutable until the final rank fence.
+    __aicore__ inline void QueueHomes(OwnerDrain& drain, uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
+                                      bool dw2First, DrainPart part, uint32_t firstHome) const
+    {
+        const auto& table = drain.table;
+        drain.count = drain.next = 0;
+        const uint32_t stop = firstHome + kMaxHomeExperts < home ? firstHome + kMaxHomeExperts : home;
         const bool rotate = balanceOwner && part == DrainPart::All && workers == 32U &&
                             tileCount[0] >= workers && tileCount[1] >= workers;
         uint64_t preceding = 0;
@@ -832,8 +984,8 @@ struct GradientTiles {
             const uint64_t begin = worker + (part == DrainPart::Trailing ? cut : 0);
             const uint64_t end = part == DrainPart::Leading ? cut : tileCount[m];
             if (begin >= end) continue;
-            for (uint32_t e = 0; e < home; ++e) {
-                const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
+            for (uint32_t e = firstHome; e < stop; ++e) {
+                const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * ElementBytes();
                 const uint64_t first = rotate ? OwnerQueueStart(worker, preceding) : begin;
@@ -858,7 +1010,7 @@ struct GradientTiles {
                                                     GM_ADDR dw1, GM_ADDR dw2, bool dw2First,
                                                     __gm__ int32_t* midBase, uint64_t midStrideInts) const
     {
-        if (!sharedHomes) return;
+        if (home > kMaxHomeExperts || !sharedHomes.Any()) return;
         auto& table = drain.table;
         const WindowLayout layout(world, hidden, ffn, home, slots - home);
         // The caller acquired AssistSum and set assisting from the same flex flag.
@@ -866,7 +1018,7 @@ struct GradientTiles {
         if (reuseAssistContributors && drain.assisting && layout.listStride) {
             table.ids.Init(regions[rank], layout, worker);
             auto* snapshot = reinterpret_cast<__gm__ uint32_t*>(midBase);
-            table.localRows = ReadGmByPassDCache(snapshot + 1);
+            table.localRows.bits[0] = ReadGmByPassDCache(snapshot + 1);
             table.offsets[0] = 0;
             for (uint32_t e = 0; e < home; ++e)
                 table.offsets[e + 1] = ReadGmByPassDCache(snapshot + uint64_t(e) * midStrideInts + 2);
@@ -885,7 +1037,7 @@ struct GradientTiles {
             const uint64_t end = tileCount[m];
             if (worker >= end) continue;
             for (uint32_t e = 0; e < home; ++e) {
-                const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
+                const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 const uint64_t begin =
                     static_cast<uint64_t>(ReadGmByPassDCache(midBase + uint64_t(qi) * midStrideInts));
@@ -902,6 +1054,7 @@ struct GradientTiles {
     // Early drains are created only under the full replica schedule, whose
     // Init already sets prefetchRemote. Final drains also support the fallback.
     template <bool KnownPrefetch = false>
+    DEEPEP_MEGAMOE_FLEX_STAGE
     __aicore__ inline bool DrainReady(OwnerDrain& drain, uint32_t workers, bool wait,
                                       MegaMoeTrainTimerDevice* timer,
                                       const AdaptiveHandoff* handoff = nullptr,
@@ -925,8 +1078,8 @@ struct GradientTiles {
                               !fp32 && packedPartials && prefetchRemote && singleRemoteBf16;
         GradientPoll poll;
         while (pending != 0) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            if (early || drain.assisting || (handoff && handoff->flex)) {
+#ifdef DEEPEP_MEGAMOE_TIMER
+            {
                 const auto& q = drain.queues[next];
                 const auto type = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT
                                            : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT;
@@ -947,7 +1100,7 @@ struct GradientTiles {
                         work += ((q.limit - cut + workers - 1U) / workers) * (copies + 1U);
                     }
                 }
-                const bool share = !handoff->flex || work >= 4U;
+                const bool share = !handoff->flex || WorthOwnerAssist(work, handoff->fold);
                 for (uint32_t qi = 0; share && qi < count; ++qi) {
                     auto& q = drain.queues[qi];
                     const uint64_t safeHead = q.head + 8ULL * workers;
@@ -975,7 +1128,7 @@ struct GradientTiles {
                 if (share && reuseAssistContributors && handoff->flex &&
                     WindowLayout(world, hidden, ffn, home, slots - home).listStride) {
                     auto* snapshot = reinterpret_cast<__gm__ uint32_t*>(handoff->midBase);
-                    WriteGmByPassDCache(snapshot + 1, table.localRows);
+                    WriteGmByPassDCache(snapshot + 1, table.localRows.bits[0]);
                     for (uint32_t e = 0; e < home; ++e)
                         WriteGmByPassDCache(snapshot + uint64_t(e) * handoff->midStrideInts + 2, table.offsets[e + 1]);
                 }
@@ -1030,6 +1183,20 @@ struct GradientTiles {
                     const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
                                                 : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
                     poll.Stop();
+#ifdef DEEPEP_MEGAMOE_TIMER
+                    // P0-1 diagnostic: all contributors ready for this owner tile.
+                    if (timer != nullptr && timer->Enabled()) {
+                        const auto before = timer->SaveMetadataContext();
+                        {
+                            MegaMoeTrainTimerPassiveScope ready(
+                                timer, q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT
+                                                : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT,
+                                q.expert, row, kGradTileM, col, kGradTileM, kGradTileN, 0, q.cols,
+                                q.matrix ? 0x4507 : 0x4506);
+                        }
+                        timer->RestoreMetadataContext(before);
+                    }
+#endif
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
                     if (early && !inbound && stagedMask) {
                         const auto issue = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_WAIT

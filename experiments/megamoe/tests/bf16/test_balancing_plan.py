@@ -51,6 +51,21 @@ class BalancingPlanContract(_PlanAssertions, unittest.TestCase):
         np.testing.assert_array_equal(planner._proportional_source_quota(source, dest),
                                       np.full((8, 1, 8), 512))
 
+    def test_wide_device_snapshot_reaches_physical_slot_511(self):
+        for ep in (2, 4):
+            home = 256 // ep
+            source = np.ones((ep, 256), dtype=np.int32)
+            quota = np.zeros((ep, 256, ep), dtype=np.int32)
+            copies = np.arange(256, dtype=np.int32).reshape(ep, home)
+            copies = np.roll(copies, 1, axis=0)
+            for dest in range(ep):
+                quota[:, copies[dest], dest] = 1
+            plan = planner.plan_from_quota(source, copies, quota, home_experts=home, max_recv_tokens=256)
+            self.assert_conserved(plan)
+            self.assertEqual(plan.physical_slots * ep - 1, 511)
+            self.assertEqual(plan.physical_to_logical.flat[511], copies[-1, -1])
+            self.assertEqual(plan.execution_counts.flat[511], ep)
+
     def test_identity_has_fixed_homes_and_free_replica_slots(self):
         source = np.array([[3, 4, 0, 1], [1, 0, 2, 5]], dtype=np.int32)
         plan = planner.identity_plan(source, home_experts=2, replica_slots=2, max_recv_tokens=8)

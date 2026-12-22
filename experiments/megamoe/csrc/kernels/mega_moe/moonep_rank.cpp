@@ -973,7 +973,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     for (int d = 0; d < R; ++d)
         regions[d] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[d]) + symmetric_offset;
     const int32_t tpe_off = window.counts / sizeof(int32_t);
-    const int32_t owner_reduce_tile_elems = epn;
+    // ReduceTpeOwnerRowsReg consumes one vector of int32 lanes. EP2/E256
+    // must run two independent tiles and accumulate both owner totals.
+    const int32_t owner_reduce_tile_elems = IntMin(epn, kTpeReduceExpertsPerCore);
     const MegaMoeBalance::RankWorkspace ws(E, R);
     auto base = reinterpret_cast<__gm__ int32_t*>(work);
     auto alloc_cumsum = base + ws.boundaries;

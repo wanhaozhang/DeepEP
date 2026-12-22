@@ -14,6 +14,7 @@ Use the same MASTER_ADDR (node 0 IPv4), MASTER_PORT and P1_RUN_ID on all nodes.
 Run build once, then run on all eight nodes with NODE_RANK 0 through 7.
 Activate a Torch/torch_npu Python environment and source the CANN environment first.
 Optional: PYTHON, P1_UDMA_MASK (default 31), P1_TRACE_RANKS (default 0-7).
+Use P1_TOPK_WEIGHT_DTYPE=bf16 for historical routing weights (default fp32).
 The base port and the following five ports are reserved for this run.
 EOF
 }
@@ -159,7 +160,7 @@ args=(
     --weight-quant 2d --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --no-save-dispatched-x
     --shared-expert fused --shared-backward fused --shared-precision mxfp8
     --shared-activation fsdpturbo-clipped --save-shared-gate-up
-    --topk-weight-dtype bf16 --topk-weight-values bf16-rounded
+    --topk-weight-dtype "${P1_TOPK_WEIGHT_DTYPE:-fp32}" --weight-grad-dtype fp32 --weight-grad-out
     --swiglu-limit 10 --routed-scaling-factor 2.5 --skip precision
 )
 stages=(forward-dispatch forward-combine backward-redispatch backward-dispatch backward-combine)

@@ -126,7 +126,7 @@ void BuildWaves(const uint32_t (&rows)[slots], WaveEnd (&waves)[23])
 // The same QP cannot carry two owners or projections across quiet. Track
 // submitted and visible prefixes independently to detect gaps and rewrites.
 void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_t count,
-           uint32_t ffn, uint32_t hidden, uint32_t workers, bool r22 = false)
+           uint32_t ffn, uint32_t hidden, uint32_t workers, bool r22 = false, uint32_t shortNode = UINT32_MAX)
 {
     uint32_t lines[slots][2][cubes]{};
     for (uint32_t worker = 0; worker < workers; ++worker) {
@@ -148,7 +148,14 @@ void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_
                     assert(a % 256 == 0 && b % 256 == 0);
                     assert(pending == UINT32_MAX || pending == 2 * s + m);
                     if (before) assert(s < required);
-                    if (s >= required) assert(b - a <= (m ? 8U : 2U) * 256);
+                    const uint32_t rows = m ? hidden : ffn;
+                    if (s < required) {
+                        assert(b == rows);  // Force the outstanding projection's full tail.
+                    } else {
+                        const bool local = shortNode != UINT32_MAX && uint32_t(e) / home / 8 == shortNode;
+                        const uint32_t step = local ? (m ? 1024U : 256U) : (m ? 2048U : 512U);
+                        assert(b == (a + step < rows ? a + step : rows));
+                    }
                     if (m) assert(visible[s][0] == ffn);
                     for (uint32_t i = home; i < s; ++i) {
                         if (lookup(i) >= 0) assert(visible[i][1] == hidden);
@@ -166,7 +173,7 @@ void Check(const int32_t (&experts)[slots - home], const WaveEnd* waves, uint32_
                         lines[s][m][line] = b / 256;
                     });
                 };
-                window.Advance(before, end.slot, end.row, slots, ffn, hidden, lookup, submit, retire);
+                window.Advance(before, end.slot, end.row, slots, ffn, hidden, lookup, submit, retire, shortNode);
                 if (r22 && wave == 5 && before) {
                     assert(visible[8][0] == ffn && issued[8][1] == hidden);
                     assert(issued[9][0] == 0 && issued[9][1] == 0);
@@ -222,11 +229,30 @@ int main()
     BuildWaves({239, 288, 301, 29, 1046, 911, 9486, 6, 13051, 7411}, r6);
     assert(r22[5].slot == home && r22[5].row == 512);
     assert(r6[8].slot == home && r6[8].row == 0);
+    using MegaMoeBalance::ForwardReplicaShortNode;
+    constexpr auto node = ForwardReplicaShortNode(true, 32, 18, 8, home, slots, 3584, 1792);
+    static_assert(node == 2);
+    static_assert(ForwardReplicaShortNode(false, 32, 18, 8, home, slots, 3584, 1792) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 32, 18, 8, home, slots, 7168, 2560) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 16, 12, 8, 16, 32, 3584, 1792) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 32, 18, 4, home, slots, 3584, 1792) == UINT32_MAX);
+    // P50corr rank 18 has enough home work to prefetch both full projections.
+    WaveEnd r18[23];
+    BuildWaves({774, 6241, 1567, 7032, 4087, 2569, 7548, 2312, 638}, r18);
+    // Synthetic local/remote transitions across holes. Force W2 of the first
+    // and W1 of the last guest, including the exact half-open slot boundary.
+    constexpr int32_t mixed[] = {-1, 174, -1, 192, -1, -1, 191, -1};
+    constexpr WaveEnd mixedWaves[] = {
+        {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}, {9, 1536},
+        {9, 3072}, {9, 4608}, {9, 6144}, {11, 0}, {11, 1536}, {14, 0}, {16, 0}};
     constexpr WaveEnd shortPrefix[] = {{8, 0}, {8, 1}, {12, 0}, {16, 0}};
     constexpr WaveEnd oneWave[] = {{16, 0}};
     constexpr int32_t holes[] = {1, -1, 522, 1016, -1, -1, -1, 9};
     for (uint32_t workers = 1; workers <= cubes; ++workers) {
         CheckGuestPrefixes(workers);
+        Check({174, -1, -1, -1, -1, -1, -1, -1}, r18, 23, 1792, 3584, workers, false, node);
+        Check(mixed, mixedWaves, 16, 1792, 3584, workers, false, node);
+        Check(mixed, mixedWaves, 16, 1792, 3584, workers);
         CheckGetRanges(workers, 3584, 1792);
         CheckGetRanges(workers, 7168, 2304);
         CheckGetRanges(workers, 8192, 1024);

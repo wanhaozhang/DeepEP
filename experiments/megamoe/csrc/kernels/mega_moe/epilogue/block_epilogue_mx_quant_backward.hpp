@@ -11,13 +11,14 @@
 #include "common/mega_moe_w8a8_saved_layout.hpp"
 
 namespace MegaMoeTrainW8A8Vec {
-// Paired selects the UB storage contract. Tiny-group rounding is independent:
-// single-plane Hp/requantization tiles still use training quantization.
-template <class Layout_, bool Paired = true, bool ZeroTinyGroups = true>
+// Paired selects the UB layout. With scaleAlg=1 only exact-zero groups use a zero multiplier.
+template <class Layout_, bool Paired = true, bool ZeroTinyGroups = false>
 class TrainMxQuantWithLayout {
     using Layout = Layout_;
     using DataTypeOut = fp8_e4m3fn_t;
     static constexpr uint16_t MAX_EXP_FOR_BF16 = 0x7f80;
+    static constexpr uint16_t ABS_MASK_FOR_BF16 = 0x7fff;
+    static constexpr uint16_t FP8_CEIL_OFFSET_BF16 = 0x001f;
     static constexpr uint16_t MAX_EXP_FOR_FP8 = 0xff;
     static constexpr uint16_t BF16_EXP_BIAS = 0x7f00;
     // CANN ShiftRights requires a signed int16_t scalar shift count.
@@ -334,7 +335,7 @@ private:
             AscendC::Reg::RegTensor<uint16_t> vdExpExtract1;
 
             AscendC::Reg::RegTensor<uint16_t> expMaskBF16;
-            AscendC::Reg::Duplicate(expMaskBF16, MAX_EXP_FOR_BF16);
+            AscendC::Reg::Duplicate(expMaskBF16, ABS_MASK_FOR_BF16);
 
             AscendC::Reg::RegTensor<uint16_t> vdMaxExp;
             AscendC::Reg::MaskReg scaleMask1;
@@ -374,26 +375,29 @@ private:
             AscendC::Reg::RegTensor<uint16_t> vdMaxExp;
             AscendC::Reg::RegTensor<bfloat16_t> vdExp0, vdExp1;
             AscendC::Reg::MaskReg cmpResult, zeroMask, cmpResultSub, preMaskScale;
-            AscendC::Reg::RegTensor<uint16_t> maxExpValue, zeroRegTensor, nanRegTensor, specialExpRegTensor;
+            AscendC::Reg::RegTensor<uint16_t> maxExpValue, zeroRegTensor, nanRegTensor, specialExpRegTensor, ceilOffsetReg;
             AscendC::Reg::Duplicate(maxExpValue, fpEmax_);      // 0x0400 大小：128 对应 E4M3 的最大指数 8
             AscendC::Reg::Duplicate(scaleBias, BF16_EXP_BIAS);  // 0x7f00 大小：128
             AscendC::Reg::Duplicate(fp8NanRegTensor, MAX_EXP_FOR_FP8);  // 0x00ff 大小：128
             AscendC::Reg::Duplicate(zeroRegTensor, 0);                  // 0 大小：128
             AscendC::Reg::Duplicate(nanRegTensor, NAN_CUSTOMIZATION);   // 0x7f81 大小：128
+            AscendC::Reg::Duplicate(ceilOffsetReg, FP8_CEIL_OFFSET_BF16);
             AscendC::Reg::MaskReg invalidDataMask, specialDataMask;
             AscendC::Reg::Duplicate(specialExpRegTensor, SPECIAL_EXP_THRESHOLD);    // 0x0040 大小：128
             for (uint16_t i = 0; i < loopNumScale; i++) {                           // 8
                 preMaskScale = AscendC::Reg::UpdateMask<uint16_t>(totalScaleInUB);  // 128*8
                 AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
                     vdMaxExp, maxExpAddr, vlForHalfNumber_);  // 每次搬运128个数到vdMaxExp
-                // 得到不等于INF的结果掩码 cmpResult
-                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(cmpResult, vdMaxExp, expMask,
-                                                                      preMaskScale);  // INF/NAN
+                // 得到小于INF的结果掩码 cmpResult
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LT>(cmpResult, vdMaxExp, expMask,
+                                                                      preMaskScale);  // finite
                 if constexpr (!ZeroTinyGroups) {
                     // Inference uses the raw BF16 exponent, including normal groups below 2^-118.
                     AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(zeroMask, vdMaxExp, zeroRegTensor,
                                                                           preMaskScale);
                 }
+                AscendC::Reg::Add(sharedExp, vdMaxExp, ceilOffsetReg, preMaskScale);
+                AscendC::Reg::And(vdMaxExp, sharedExp, expMask, preMaskScale);
                 // 得到小于或等于0x0400的结果掩码 invalidDataMask
                 AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(invalidDataMask, vdMaxExp, maxExpValue,
                                                                       preMaskScale);

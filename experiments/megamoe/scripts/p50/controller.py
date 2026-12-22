@@ -24,8 +24,9 @@ import time
 from pathlib import Path, PurePosixPath
 
 from protocol import (
-    CAPACITY, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, EXTRA_BWD_FLAGS, FWD_FLAGS, P90_ROUTE_SHA256, workload,
-    commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof,
+    TRAIN_CAPACITY, TRAIN_POLICIES, CURRENT_TRAIN_POLICIES, CURRENT_REPLAY, current_auto_flags,
+    CAPACITY, MODEL_SHAPES, NODE_PATTERN, PROTOCOL_FILES, RUN_PATTERN, EXTRA_BWD_FLAGS, FWD_FLAGS, P90_ROUTE_SHA256,
+    commit_id, expected_transport_flags, identity, json_bytes, node_order, rack, require, validate_proof, workload,
     validate_reference,
 )
 from verify import PERFORMANCE_COLUMNS
@@ -220,6 +221,7 @@ def content_index(summary):
         nav = f'<a href="../{escape(ref)}/index.html">对应正式成绩</a>' + nav
     feature = " · ".join(f"{escape(name)} {'启用' if enabled else '关闭'}" for name, enabled in summary["features"].items())
     label = "P90" if source.get("route_sha256") == P90_ROUTE_SHA256 else "P50corr"
+    model = escape(source.get("model", "200b").upper())
     capture = "Detail ON" if source.get("timer_detail", True) else "Detail OFF，未采集的细粒度事件不能按零次解释"
     return f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -233,14 +235,13 @@ table{{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numer
 th,td{{padding:10px;border-bottom:1px solid #e1e8ee;text-align:right}}th:first-child{{text-align:left}}
 td b{{color:#00796a}}a{{color:#085691;text-decoration:none;background:#e2edf8;border-radius:8px;padding:6px 11px}}
 a:hover{{background:#bedcf8}}nav{{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}}small{{color:#58748a}}
-</style><main><header><b>FLEXBAL　/　200B · EP32　/　{escape(summary['status'])}</b>
+</style><main><header><b>FLEXBAL　/　{model} · EP32　/　{escape(summary['status'])}</b>
 <h1>{label}　前反向训练</h1><p>{escape(' → '.join(source.get('nodes', [])))}　·　{escape(source.get('pipeline', ''))}　·　{escape(source.get('planner', ''))}</p>
 <code>{escape(summary['run_id'])}　算子 {escape(source.get('commit',''))}<br>
 控制端 {escape(summary.get('controller_commit') or source.get('protocol', ''))}</code>
 <p>{escape(summary.get('error', ''))}</p></header>
 <nav>{nav}</nav><section><h2>正式性能</h2>{table}
-<small>32 卡每轮先按同卡配对再取最大，统计 30 轮分位数。最常拖尾列显示成为最慢卡次数最多的 rank。MFU 按 864 TFLOP/s/卡及 P50 计算。</small>
-<p>历史参考　2b90836 主核前向 64.17% · 反向 58.49% · 配对 60.36% · 完整 Event 配对 56.39%。版本不同，本轮未重跑基线。</p></section>
+<small>32 卡每轮先按同卡配对再取最大，统计 30 轮分位数。最常拖尾列显示成为最慢卡次数最多的 rank。MFU 按 864 TFLOP/s/卡及 P50 计算。</small></section>
 <section><h2>精度与启动路径</h2>{''.join(checks) or '<p>尚无通过验收的设备阶段。</p>'}
 <p>{feature}</p><small>开关来自实际发射参数。配套 Timer 为 {capture}。Timer 各卡独立归零，包含软件提交区间，不能当作正式成绩。</small></section></main></html>
 """.encode()
@@ -255,12 +256,14 @@ class Benchmark:
         case = "p90" if config["inputs"]["route_sha256"] == P90_ROUTE_SHA256 else "p50"
         require(case == "p50" or args.perf_only or args.status or (args.probe and args.probe_kind == "perf"),
                 "P90 supports formal performance and perf probes only")
-        self.run_id = f"{stamp}-ep32-{case}-{self.token}"
+        model_suffix = f"-{args.model}" if args.model else ""
+        self.run_id = f"{stamp}-ep32-{case}{model_suffix}-{self.token}"
         self.root = config["root"]
         self.run = self.root + "/results/" + self.run_id
         self.host_digest = hashlib.sha256((HERE / "host.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         self.nodes, self.lead, self.reference, self.lock = [], None, None, None
         self.phase_data, self.release_results, self.verified = {}, {}, {}
+        self.admission_environment = {}
         self.logs = temp / "logs"
         self.logs.mkdir()
         self.created, self.timer_rendered = False, False
@@ -274,6 +277,7 @@ class Benchmark:
         values.update(extra)
         if self.lock:
             values.update(pipeline=self.lock["pipeline"], planner=self.lock["planner"],
+                          automatic_transport=self.lock.get("automatic_transport", False),
                           bwd_qp4=self.lock["bwd_qp4"], bwd_w1_mte=self.lock["bwd_w1_mte"],
                           **{key: self.lock.get(key, False) for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS)})
         if task in ("verify", "render"):
@@ -338,6 +342,11 @@ class Benchmark:
             prior = json.loads(self.read("source_lock.json", self.reference))
             self.args.pipeline = self.args.pipeline or prior["pipeline"]
             self.args.planner = self.args.planner or prior["planner"]
+            self.args.model = self.args.model or prior.get("model", "200b")
+            if self.args.numeric_profile is None:
+                self.args.numeric_profile = prior.get("numeric_profile", "legacy")
+            if self.args.automatic_transport is None:
+                self.args.automatic_transport = prior.get("automatic_transport", False)
             expected_transport_flags(prior)
             for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS):
                 if getattr(self.args, key) is None:
@@ -348,9 +357,10 @@ class Benchmark:
         else:
             prior = None
             requested = self.args.nodes
-        self.nodes = select_cohort(states, requested, self.args.probe)
+        self.nodes = select_cohort(states, requested, self.args.probe or self.args.wait_for_idle > 0)
         if self.args.status:
             return
+        self.admission_environment = {node: states[node]["environment"] for node in self.nodes}
         # The SSH host serving the shared directory need not be HCCL rank 0.
         # The data-plane order always comes from self.nodes.
         io_host = self.config.get("share_host")
@@ -360,6 +370,8 @@ class Benchmark:
         self.lock = dict(
             commit=self.config["candidate"]["commit"], tree=self.config["candidate"]["tree"], nodes=self.nodes,
             image=self.config["image"], pipeline=self.args.pipeline or "auto", planner=self.args.planner or "device",
+            model=self.args.model or "200b", numeric_profile=self.args.numeric_profile,
+            automatic_transport=self.args.automatic_transport,
             bwd_qp4=self.args.bwd_qp4, bwd_w1_mte=self.args.bwd_w1_mte,
             controller_commit=self.config.get("controller_commit"),
             **{key: getattr(self.args, key) for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS)},
@@ -367,8 +379,38 @@ class Benchmark:
             protocol=hashlib.sha256(json_bytes(hashes)).hexdigest(), files=hashes, route_sha256=self.config["inputs"]["route_sha256"],
             meta_sha256=self.config["inputs"]["meta_sha256"], frames=1, capacity=CAPACITY,
         )
+        # A Timer-only capture inherits its performance run, including a deliberate
+        # single-layer selection in an otherwise eligible flexbal_train wheel.
+        train = self.args.train_policy or self.config.get("train_policy")
+        if train is None and prior:
+            train = prior.get("train_policy", "single")
+        eligible = (self.config["candidate"].get("build_mode") == "flexbal_train"
+                    and self.lock["model"] == "200b" and self.lock["pipeline"] == "auto"
+                    and self.lock["planner"] == "device" and self.lock["route_sha256"] != P90_ROUTE_SHA256)
+        if train is None and eligible and self.args.automatic_transport and not self.args.transport_override:
+            train = CURRENT_REPLAY
+        if train and train != "single":
+            require(train in TRAIN_POLICIES and eligible and not self.args.transport_override,
+                    "Train replay requires flexbal_train, 200B P50, device planner and automatic transport")
+            current = train in CURRENT_TRAIN_POLICIES
+            profile = "fp32" if current else "legacy"
+            require(self.args.explicit_profile in (None, profile), "Numeric profile conflicts with train policy")
+            require(current or self.args.perf_only or (self.args.probe and self.args.probe_kind == "perf"),
+                    "Historical train policies require --perf-only or --probe --probe-kind perf")
+            self.lock.update(train_policy=train, capacity=TRAIN_CAPACITY, numeric_profile=profile,
+                             automatic_transport=True)
+            # Record the wheel's expected bits without injecting diagnostic overrides.
+            forward, backward = TRAIN_POLICIES[train]
+            for bit, key in enumerate(FWD_FLAGS, start=1):
+                self.lock[key] = bool(forward & (1 << bit))
+            for bit, key in enumerate(("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS)):
+                self.lock[key] = bool(backward & (1 << bit))
+        if self.lock["numeric_profile"] == "fp32":
+            self.lock["kernel_gap_ms"] = 2
         if prior:
             validate_reference(self.lock, prior)
+        require(self.lock["model"] != "1t" or self.lock["planner"] == "device",
+                "The 1T workload requires the device placement policy")
         self.prepare(files, states)
 
     def prepare(self, files, states):
@@ -433,6 +475,9 @@ class Benchmark:
             raise RuntimeError(result.stderr.decode(errors="replace").strip() or f"{kind} release read failed")
         proof = proof_from_bytes(result.stdout)
         validate_proof(proof, self.lock)
+        if "build_mode" in self.config["candidate"]:
+            require(proof["build"]["megamoe"]["build_mode"] == self.config["candidate"]["build_mode"],
+                    f"{kind} wheel mode differs from candidate.build_mode, check the release directory")
         data = dict(kind=kind, proof_sha256=hashlib.sha256(result.stdout).hexdigest(),
                     wheel_sha256=proof["wheel_sha256"], native_payload=proof["native_payload"],
                     release=self.config["candidate"][kind + "_release"])
@@ -452,11 +497,30 @@ class Benchmark:
         results = parallel(self.nodes, lambda node: self.cpu_action(kind, "probe", node))
         failed = [str(result) for result in results.values() if isinstance(result, Exception)]
         require(not failed, "; ".join(failed))
+        window = None
         for node in self.nodes:
             marker = json.loads(self.read(f"{kind}/raw/probe-{node}.json"))
             require(marker["source"] == identity(self.lock) and marker["wheel_sha256"] ==
                     self.phase_data[kind]["wheel_sha256"], f"Missing or inconsistent shared probe marker for {node}")
-        print(f"{kind}: no-device probe passed on all four nodes", flush=True)
+            layout = marker["window"]
+            require(type(layout["symmetric_window_bytes"]) is int and layout["symmetric_window_bytes"] > 0
+                    and (window is None or window == layout), f"Invalid or inconsistent window layout on {node}")
+            window = layout
+        print(f"{kind}: no-device probe passed on all four nodes, "
+              f"symmetric window {window['symmetric_window_bytes'] / (1 << 20):.0f} MiB per rank", flush=True)
+
+    def wait_for_idle(self):
+        deadline = time.monotonic() + self.args.wait_for_idle
+        print("Waiting for the probed cohort to become idle", flush=True)
+        while time.monotonic() < deadline:
+            states = parallel(self.nodes, lambda node: self.host_json(node, "status"))
+            if time.monotonic() >= deadline:
+                break
+            if all(isinstance(states[node], dict) and idle(states[node])
+                   and states[node]["environment"] == self.admission_environment[node] for node in self.nodes):
+                return
+            time.sleep(max(0, min(6, deadline - time.monotonic())))
+        raise BusyError("The probed cohort did not become idle before the wait limit")
 
     def supervise(self, kind):
         attempts = {}
@@ -545,8 +609,6 @@ class Benchmark:
         summary["features"] = {}
         if self.timer_rendered:
             summary["observed_timer_events"] = json.loads(self.read("timer/activity.json"))
-        summary["historical_reference"] = {"commit": "2b90836", "fresh_baseline": False,
-            "kernel_mfu_pct": [64.17, 58.49, 60.36], "event_paired_mfu_pct": 56.39}
         for entry in self.verified.values():
             native = entry.get("native")
             if native:
@@ -556,6 +618,8 @@ class Benchmark:
                                     ("backward_transport_flags", ["BWD_QP4", "BWD_W1_MTE", *(key.upper() for key in EXTRA_BWD_FLAGS)])):
                     for index, label in enumerate(labels):
                         summary["features"][label] = bool(native[key] & (1 << index))
+                for bit, label in ((17, "BWD_MIXED_W1_PULL"), (18, "BWD_OWNER_DW_GET"), (21, "BWD_REUSE_OWNER_LIST")):
+                    summary["features"][label] = bool(native["backward_transport_flags"] & (1 << bit))
         if error:
             summary["error"] = str(error)
         table = io.StringIO(newline="")
@@ -584,6 +648,8 @@ class Benchmark:
                 self.probe(kind)
             if not self.args.probe:
                 for kind in kinds:
+                    if self.args.wait_for_idle:
+                        self.wait_for_idle()
                     self.supervise(kind)
                     self.cpu_action(kind, "verify", self.lead)
                     self.verified[kind] = json.loads(self.read(f"{kind}/verified.json"))
@@ -613,6 +679,9 @@ class Benchmark:
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nodes", help="Four distinct node names in rank order, e.g. lab1-1,lab1-2,lab1-5,lab1-6")
+    parser.add_argument("--wait-for-idle", type=int, default=0, metavar="SECONDS",
+                        help="Probe the specified cohort on CPU before waiting in the foreground for it to become idle")
+    parser.add_argument("--model", choices=MODEL_SHAPES, help="Width preset. Timer inherits it from the performance run.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="Validate both wheels and frozen inputs without devices")
     mode.add_argument("--status", action="store_true", help="Check idle cohort without staging or building")
@@ -620,6 +689,12 @@ def arguments(argv=None):
     mode.add_argument("--perf-only", action="store_true", help="Run the formal Timer OFF benchmark only")
     mode.add_argument("--timer-only", action="store_true", help="Capture Timer against an accepted performance run")
     parser.add_argument("--reference", metavar="RUN_ID", help="Pass an accepted run ID with --timer-only")
+    parser.add_argument("--train-policy", choices=(*TRAIN_POLICIES, "single"),
+                        help="Automatic Slot-0 P50 replay for flexbal_train, or single for preregistered weights")
+    parser.add_argument("--numeric-profile", choices=("fp32", "legacy"),
+                        help="Default FP32 routing/dW, BF16 saves, clamp 10. Legacy replays BF16 routing/dW and clamp 0.")
+    parser.add_argument("--production-policy", action="store_true",
+                        help="Use the locked FlexBal training configuration for baseline and release")
     parser.add_argument("--pipeline", choices=("auto", "legacy", "optimized"))
     parser.add_argument("--planner", choices=("device", "owner_cost"))
     for name, help_text in (("bwd-qp4", "Rotate backward token QPs"), ("bwd-w1-mte", "Use MTE for replica W1"),
@@ -655,6 +730,27 @@ def arguments(argv=None):
         switch.add_argument("--" + name, action="store_true", default=None, help=help_text)
         switch.add_argument("--no-" + name, dest=name.replace("-", "_"), action="store_false", default=None)
     args = parser.parse_args(argv)
+    args.explicit_profile = args.numeric_profile
+    if not args.timer_only or args.production_policy:
+        args.numeric_profile = args.numeric_profile or "fp32"
+    overrides = any(getattr(args, key) is not None for key in ("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS, *FWD_FLAGS))
+    args.transport_override = overrides
+    args.automatic_transport = None if args.timer_only and not overrides else False
+    if args.production_policy:
+        if args.pipeline not in (None, "auto") or args.planner not in (None, "device"):
+            parser.error("Production requires the automatic pipeline and device planner")
+    if args.production_policy or (not args.timer_only and not overrides and args.numeric_profile == "fp32"
+                                  and args.pipeline in (None, "auto")):
+        args.automatic_transport = args.numeric_profile == "fp32"
+        fwd, bwd = current_auto_flags(args.model or "200b") if args.automatic_transport else (16119, 111407)
+        for keys, flags, start in (
+            (FWD_FLAGS, fwd, 1), (("bwd_qp4", "bwd_w1_mte", *EXTRA_BWD_FLAGS), bwd, 0),
+        ):
+            for bit, key in enumerate(keys, start=start):
+                enabled = bool(flags & (1 << bit))
+                if getattr(args, key) not in (None, enabled):
+                    parser.error(f"Production policy fixes {key} at {enabled}")
+                setattr(args, key, enabled)
     if args.bwd_dx_32 and args.bwd_dx_wide:
         parser.error("Wide dX window and 32-row dX groups are mutually exclusive")
     if args.fwd_shared_early and not (args.fwd_final_packed or args.timer_only):
@@ -689,6 +785,10 @@ def arguments(argv=None):
                 or not all(re.fullmatch(NODE_PATTERN, node) for node in args.nodes)
                 or len({rack(node) for node in args.nodes}) != 1):
             parser.error("--nodes requires four distinct eligible nodes from one rack in rank order")
+    if args.wait_for_idle < 0 or args.wait_for_idle > 900:
+        parser.error("--wait-for-idle must be in 0..900 seconds")
+    if args.wait_for_idle and (not args.nodes or args.probe or args.status):
+        parser.error("--wait-for-idle requires explicit --nodes and a device run")
     return args
 
 

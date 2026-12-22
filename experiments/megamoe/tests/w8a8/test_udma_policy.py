@@ -8,8 +8,8 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize("udma", [False, True])
-def test_training_udma_policy(tmp_path, udma):
+@pytest.mark.parametrize("udma,product", [(False, False), (True, False), (True, True)])
+def test_training_udma_policy(tmp_path, udma, product):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig and os.name != "nt":
@@ -106,6 +106,16 @@ void checkRows(const Backward& a) {
 // The same weight-gradient schedules are used with and without UDMA.
 void checkWeightGradSchedule() {
     using namespace MegaMoeTrainW8A8;
+    // MX K tails of 64, 128 and 192 include the new scale block after K4096.
+    for (uint32_t k : {64U, 128U, 192U, 256U, 4032U, 4096U, 4160U, 4224U, 4288U}) {
+        assert(UseDualNWeightTile(256, 256, k));
+        assert(UseDualNWeightTile(256, 128, k));
+        assert(!UseDualNWeightTile(128, 256, k));
+        assert(!UseDualNWeightTile(256, 64, k));
+        assert(!UseDualNWeightTile(256, 256, k - 32));
+    }
+    assert(!UseDualNWeightTile(256, 256, 0));
+
     // dW1 cycles through active experts only. A missing expert can change
     // the phase even when the nominal expert count stays the same.
     assert(Dw1RotationPhase(196, 8, 32) == 0);
@@ -215,8 +225,9 @@ void check_backward_transport(int expected, bool defaults = false) {
     // Geometry filtering is independent of the exhaustive environment
     // parser. Exercise disabled and maximal compatible flag sets here.
     if (!expected || expected == 111407 || expected == (131071 ^ 16) || expected == (131071 ^ 1024)) {
-        for (auto world : {8U, 16U, 32U, 64U, 128U}) {
+        for (auto world : {8U, 16U, 32U, 64U, 128U}) for (auto fp32Topk : {0U, 1U}) {
             other = a;
+            other.topkWeightType = fp32Topk;
             other.world = world;
             other.ranksPerNode = 4U;
             other.experts = 512U / world;
@@ -226,7 +237,32 @@ void check_backward_transport(int expected, bool defaults = false) {
             assert(FlexBackwardTransport(other) == mask);
             other.fp32WeightGrad = 1;
             if (defaults && kW8A8Default == 31U) {
-                assert(FlexBackwardTransport(other) == 2494980U);
+                assert(FlexBackwardTransport(other) == 2560516U);
+                if (world == 32U) {
+                    auto train = other;
+                    train.tokens = train.shared.m = 4096;
+                    train.topk = 8; train.limit = 10; train.flexbalFastPath = 1;
+                    train.saveMode = kSaveMxFp8;
+                    train.shared.fp32WeightGrad = 1;
+                    train.shared.quantizeBackwardTokens = 0;
+                    train.shared.mxDy.data = train.shared.mxDy.scale = 1;
+                    train.shared.mxXToken = train.shared.mxDyToken = train.shared.mxDy;
+                    auto policy = (flexbal::kBackwardPolicy & ~kOwnerSum) | kReuseOwnerList;
+                    assert(FlexBackwardTransport(train) == policy && policy == 2208527U);
+                    train.saveMode = kSaveBf16;
+                    assert(FlexBackwardTransport(train) == policy);
+                    train.saveMode = kSaveNone;
+                    assert(FlexBackwardTransport(train) == 2560516U);
+                    train.saveMode = kSaveBf16;
+                    train.shared.transposeWeightGrad = 1;
+                    assert(FlexBackwardTransport(train) == 2560516U);
+                    train.shared.transposeWeightGrad = 0;
+                    train.shared.recompute = 1;
+                    assert(FlexBackwardTransport(train) == 2560516U);
+                    train.shared.recompute = 0;
+                    train.shared.mxXToken.scale = 0;
+                    assert(!FlexBackwardTransport(train));
+                }
                 other.transposeWeightGrad = 1;
                 assert(!(FlexBackwardTransport(other) & kOwnerDwGet));
             } else {
@@ -486,6 +522,89 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
 }
 
 int main(int argc, char** argv) {
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    using namespace deepep::megamoe;
+    using namespace MegaMoeTransport;
+    using namespace MegaMoeTrainW8A8;
+    static_assert(!flexbal::FitsTrainingShape(2, 128, 4096, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(4, 256, 4096, 8, 3584, 1792));
+    static_assert(!flexbal::FitsTrainingShape(32, 16, 4096, 8, 3584, 2560));
+    for (uint32_t world : {2, 4, 8, 16, 32, 64, 128}) {
+        for (bool large : {false, true}) {
+            TrainParams a{};
+            a.shared.quantizeBackwardTokens = 1;
+            a.experts = 512 / world;
+            a.hidden = large ? 7168 : 3584;
+            a.ffn = large ? 2560 : 1792;
+            a.mapStride = 8;
+            assert(flexbal::FitsTrainingShape(world, a.experts, 4096, 8, a.hidden, a.ffn));
+            auto cap = FlexForwardCapabilities(world, a.experts, 4096, 8, a.hidden, a.ffn, 32, 6, true);
+            auto fw = FlexLaunch(31, false, true, true, false, cap);
+            a.udmaStages = FlexLaunch(31, true, true, true);
+            assert((fw & 31U) == 31U && (a.udmaStages & 31U) == 31U);
+            assert(flexForwardMask == 31U && flexBackwardMask == 15U);
+            uint32_t expectedFwd = large ? 7927U : 16119U;
+            if (world > 32) expectedFwd &= ~2048U;
+            assert(flexForwardTransportFlags == expectedFwd);
+            constexpr auto finalFold = kFlexFold | kFlexFinalPacked;
+            assert((fw & finalFold) == finalFold && !(fw & kFlexFoldCutoff));
+            // A partial custom mask must never enter the fused kernel.
+            // This includes the asymmetric case where fold alone survives.
+            for (auto missing : {uint32_t(kFlexFold), kFlexFinalPacked}) {
+                try {
+                    (void)FlexLaunch(31, false, true, true, false, cap & ~missing);
+                    assert(false);
+                } catch (const std::runtime_error&) {}
+            }
+            uint32_t expectedBwd = large ? 78639U : 111407U;
+            if (world < 8) expectedBwd = kRotateTokenQp4 | kReplicaW1Mte | kOwnerSum | kHpPipe;
+            if (world == 128) expectedBwd &= ~(kOwnerBalance | kOwnerFold);
+            assert(FlexBackwardTransport(a) == expectedBwd);
+            // BF16 saved activations have no MXFP8 batch to store. Neither
+            // activation clipping nor FP32 probabilities disables transfer overlap.
+            const auto bf = FlexForwardCapabilities(world, a.experts, 4096, 8, a.hidden, a.ffn, 32, 6, false);
+            const auto launch = FlexLaunch(31, false, true, true, false, bf, true);
+            assert(launch == (fw & ~kFlexSaveBatch));
+            assert(flexForwardTransportFlags == (expectedFwd & ~(kFlexSaveBatch >> 16U)));
+            auto fp = a;
+            fp.world = world;
+            fp.limit = 10.0f;
+            fp.topkWeightType = 1;
+            assert(FlexBackwardTransport(fp) == expectedBwd);
+            fp.fp32WeightGrad = 1;
+            uint32_t expectedFp32 = world < 8 ? 2490880U : 2560516U;
+            assert(FlexBackwardTransport(fp) == expectedFp32);
+            assert(!(expectedFp32 & (kOwnerSum | kReplicaW1Mte)));
+            fp.transposeWeightGrad = 1;
+            assert(FlexBackwardTransport(fp) == (expectedFp32 & ~kOwnerDwGet));
+            if (world == 32 && !large) {
+                a.shared.quantizeBackwardTokens = 0;
+                a.shared.mxDy = {1, 2};
+                a.shared.mxXToken = {3, 4};
+                a.shared.mxDyToken = {5, 0};
+                assert(FlexBackwardTransport(a) == 0);
+                a.shared.mxDyToken.scale = 6;
+                assert(FlexBackwardTransport(a) == expectedBwd);
+                fp.transposeWeightGrad = 0;
+                fp.tokens = 4096; fp.topk = 8; fp.flexbalFastPath = 1;
+                fp.shared = a.shared;
+                fp.shared.f = fp.ffn; fp.shared.m = fp.tokens; fp.shared.fp32WeightGrad = 1;
+                for (auto saved : {kSaveBf16, kSaveMxFp8}) {
+                    fp.saveMode = saved;
+                    assert(FlexBackwardTransport(fp) == 2208527U);
+                }
+                assert(flexForwardTransportFlags == 15607U);
+                a.shared.useRoutedQuantizedInput = 1;
+                assert(FlexBackwardTransport(a) == 0);
+            }
+        }
+    }
+    try {
+        (void)FlexLaunch(30, true, true, true);
+        assert(false);
+    } catch (const std::runtime_error&) {}
+    return 0;
+#endif
     using namespace MegaMoeTransport;
     if (argc == 2) {
         if (std::string_view(argv[1]) == "defaults") {
@@ -651,6 +770,12 @@ int main(int argc, char** argv) {
             assert(bool(fwd & kFlexDeferQuiet) == (active && scheduled));
             assert(flexForwardTransportFlags == (active && scheduled ? 14839U : 0U));
             if (active && scheduled) {
+                const auto caps = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, true);
+                FlexLaunch(mask, false, true, true, false, caps, true);
+                assert(flexForwardTransportFlags == 16119U);
+                const auto bf = FlexForwardCapabilities(32, 16, 4096, 8, 3584, 1792, 32, 6, false);
+                FlexLaunch(mask, false, true, true, false, bf, true);
+                assert(flexForwardTransportFlags == 15607U);
                 const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
                 const auto reduced = FlexLaunch(mask, false, true, true, false, p1);
                 assert(!(reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)));
@@ -710,6 +835,8 @@ int main(int argc, char** argv) {
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     output = tmp_path / ("policy.exe" if os.name == "nt" else "policy")
     flags = ["-DDEEPEP_MEGAMOE_UDMA"] if udma else []
+    if product:
+        flags.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
     if compiler or zig:
         driver = [compiler] if compiler else [zig, "c++"]
         cmd = [*driver, "-std=c++17", *flags, f"-I{tmp_path}", f"-I{csrc}", "-iquote", str(csrc.parents[2]),
@@ -729,6 +856,11 @@ int main(int argc, char** argv) {
     schedule = "DEEPEP_MEGAMOE_W8A8_UDMA_SCHEDULE"
     prefix = "DEEPEP_MEGAMOE_FLEXBAL_"
     clean = {k: v for k, v in os.environ.items() if not k.startswith(prefix) and k not in (tuning, schedule)}
+    if product:
+        # Diagnostic environment settings must not affect a production launch.
+        env = {**clean, prefix + "PIPELINE": "legacy", prefix + "BWD_W1_MTE": "0", tuning: "0", schedule: "0"}
+        subprocess.run([str(output)], env=env, check=True, timeout=10)
+        return
     for qp4, mte, expected in ((None, None, "defaults"), ("0", "0", 0), ("1", "0", 1), ("0", "1", 2),
                                ("1", "1", 3), ("bad", "1", -1), ("1", "bad", -1)):
         env = clean.copy()

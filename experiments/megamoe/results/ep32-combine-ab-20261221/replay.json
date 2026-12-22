@@ -1,0 +1,35 @@
+{
+  "plain8": {
+    "eligible_groups": 3692,
+    "groups": 4237,
+    "active_slices": 135062,
+    "rows": 1048576,
+    "remote_rows": 1015941,
+    "wqe": 1012078,
+    "peer_runs": 138252,
+    "runs_gt8": 0,
+    "submit_batches": 138252
+  },
+  "paired8": {
+    "eligible_groups": 3692,
+    "groups": 4237,
+    "active_slices": 75990,
+    "rows": 1048576,
+    "remote_rows": 1015941,
+    "wqe": 1011831,
+    "peer_runs": 81433,
+    "runs_gt8": 56791,
+    "submit_batches": 138224
+  },
+  "paired16": {
+    "eligible_groups": 3692,
+    "groups": 4237,
+    "active_slices": 75990,
+    "rows": 1048576,
+    "remote_rows": 1015941,
+    "wqe": 1011831,
+    "peer_runs": 81433,
+    "runs_gt8": 56791,
+    "submit_batches": 81433
+  }
+}

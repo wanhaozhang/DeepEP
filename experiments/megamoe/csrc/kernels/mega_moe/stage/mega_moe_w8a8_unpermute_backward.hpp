@@ -45,7 +45,7 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
     }
 }
 
-__aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t worker, uint32_t workers)
+__aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t worker, uint32_t workers, bool splitOwner)
 {
     // Fit two complete tokens in the original 240 KiB UB. Each slot holds
     // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
@@ -81,10 +81,15 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             if (!merged) DataCopy(input[routed + h], up[token * h], h);
             SetFlag<HardEvent::MTE2_V>(id);
         };
-        const uint32_t stride = workers;
+        // A donated second fold can run on either lane. In owner mode the
+        // first logical partition alone handles dX. Keep both partitions
+        // for CopyTopkGradient, including a late handoff on the same AIV.
+        const uint32_t stride = GetBlockNum();
+        const uint32_t first = splitOwner ? (worker < stride ? worker : a.tokens)
+                                          : ((worker & 1U) ? a.tokens : worker / 2U);
         uint32_t slot = 0;
-        if (worker < a.tokens) issue(0U, worker);
-        for (uint64_t token = worker; token < a.tokens; token += stride, slot ^= 1U) {
+        if (first < a.tokens) issue(0U, first);
+        for (uint64_t token = first; token < a.tokens; token += stride, slot ^= 1U) {
             if (token + stride < a.tokens) issue(slot ^ 1U, token + stride);
             const auto id = slot ? EVENT_ID1 : EVENT_ID0;
             const uint32_t base = slot * kTokenBytes;

@@ -16,6 +16,35 @@ constexpr uint32_t kMaxWorld = 128;
 constexpr uint32_t kMoonEpWorld = 8;
 constexpr uint32_t kMaxHomeExperts = 32;
 constexpr uint32_t kMaxReplicaSlots = 32;
+// The EP8 planner, local PeerSlots and per-worker owner queues keep their
+// original capacities. E256 can use 64/128 homes at EP4/2, respectively:
+// world * replicas is still 256. These layouts require a matching device build.
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+constexpr uint32_t kTrainingHomeCapacity = 128;
+#else
+constexpr uint32_t kTrainingHomeCapacity = kMaxHomeExperts;
+#endif
+
+MEGAMOE_BALANCE_HD constexpr bool FitsBalanceSlots(int64_t world, int64_t home, int64_t copies)
+{
+    if (home <= 0 || copies < 0) return false;
+    if (home <= kMaxHomeExperts && copies <= kMaxReplicaSlots) return true;
+    return (world == 2 || world == 4) && home == 256 / world && copies == home && home <= kTrainingHomeCapacity;
+}
+static_assert(kMoonEpWorld * kMaxReplicaSlots >= 256, "small-world local contributor list too short");
+
+struct HomeMask {
+    uint32_t bits[kTrainingHomeCapacity / 32U]{};
+    MEGAMOE_BALANCE_HD constexpr void Set(uint32_t e) { bits[e / 32U] |= 1U << (e % 32U); }
+    MEGAMOE_BALANCE_HD constexpr bool Has(uint32_t e) const { return bits[e / 32U] & (1U << (e % 32U)); }
+    MEGAMOE_BALANCE_HD constexpr bool Any() const
+    {
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < kTrainingHomeCapacity / 32U; ++i) used |= bits[i];
+        return used != 0;
+    }
+};
+
 constexpr uint32_t kMaxVectorCores = 256;
 constexpr uint32_t kReadyLineInts = 16;
 constexpr uint32_t kForwardDescriptorWords = 16;

@@ -86,7 +86,7 @@ __aicore__
 constexpr bool FitsFlexFold(uint32_t world, uint32_t slots, uint32_t tokens, uint32_t topk, uint32_t hidden)
 {
     return MegaMoeBalance::SupportsWorldSize(world) && slots && slots % 2U == 0U &&
-           slots / 2U <= MegaMoeBalance::kMaxHomeExperts && slots / 2U <= MegaMoeBalance::kMaxReplicaSlots &&
+           MegaMoeBalance::FitsBalanceSlots(world, slots / 2U, slots / 2U) &&
            tokens && tokens <= 32U * kFlexFoldRows && topk && topk <= 32U &&
            uint64_t(tokens) * topk <= 65536U && hidden && hidden % 256U == 0U;
 }
@@ -102,7 +102,7 @@ constexpr uint32_t FlexForwardCapabilities(uint32_t world, uint32_t slots, uint3
                                             bool saveMx)
 {
     if (!MegaMoeBalance::SupportsWorldSize(world) || !slots || slots % 2U ||
-        slots / 2U > MegaMoeBalance::kMaxHomeExperts || slots / 2U > MegaMoeBalance::kMaxReplicaSlots ||
+        !MegaMoeBalance::FitsBalanceSlots(world, slots / 2U, slots / 2U) ||
         !tokens || !topk || !hidden || !ffn || hidden % 256U || ffn % 256U || !cubes || !groups) return 0U;
     // Both BF16 and MXFP8 consume canonical runs. Only MXFP8 encodes its
     // data, scales and optional clip masks in batches.

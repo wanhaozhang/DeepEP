@@ -31,11 +31,63 @@ def test_dispatch_receive_layout(tmp_path):
 #include <cassert>
 #include <vector>
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
+#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include <cstdio>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 using namespace MegaMoeImpl;
 
+void checkTrainingWindows()
+{
+    using namespace MegaMoeBalance;
+    for (uint32_t world : {2, 4, 8, 16, 32, 64, 128}) for (bool large : {false, true}) {
+        const uint32_t home = 256 / world, slots = 2 * home;
+        const uint32_t h = large ? 7168 : 3584, f = large ? 2560 : 1792;
+        const auto rows = std::min(78080U, 4096U * world * std::min(8U, slots));
+        const PeermemSizeParams params{4096, 8, h, slots, world, 2, 1, true, false, TOPO_TYPE_MTE, true};
+        const uint64_t forward = Align(EXCEPTION_DUMP_REGION_SIZE + CalcPeermemLeastSize(params) + 4096 * 8 * 4, 2 << 20);
+        const MegaMoeTrainW8A8::PeerLayout backward(world, 4096, h, 8, slots, 1, true);
+        const WindowLayout balance(world, h, f, home, home);
+        const auto symmetric = Align(forward + backward.total + balance.totalBytes + RankWindow(world, home).bytes, 2 << 20);
+        const uint64_t data = uint64_t(home) * h * f;
+        const uint64_t registered = data * 6 * 33 / 32;
+        assert(balance.grad1Offset + data * 4 <= balance.grad2Offset);
+        assert(balance.grad2Offset + data * 2 <= balance.totalBytes);
+        assert(backward.replayX + 2ULL * 4096 * h <= backward.total);
+        assert(world * slots == 512 && (!balance.listStride || balance.listStride >= world * home * sizeof(int32_t)));
+        if (world == 2 && large) assert(data * 2 > UINT32_MAX && registered > UINT32_MAX);
+#if defined(__linux__)
+        // Reserve only virtual address space, never initialize a multi-GiB tensor.
+        constexpr size_t bytes = 4ULL << 30;
+        auto* base = static_cast<uint8_t*>(mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        assert(base != MAP_FAILED);
+        MegaMoeTilingData t{};
+        t.bs = t.numMaxTokensPerRank = 4096;
+        t.h = h; t.hiddenDim = 2 * f; t.topK = 8; t.topkWeightsPrefetch = 1;
+        t.aicNum = 32; t.blockAivNum = 64; t.mGroupsPerWave = large ? 4 : 6;
+        t.epWorldSize = world; t.moeExpertPerRank = slots; t.maxOutputSize = rows;
+        t.maxTilesPerExpert = ((rows + 255) / 256) * (f / 256);
+        t.groupedMatmulMode = GROUPED_MATMUL_MODE_GENERAL;
+        t.topoType = TOPO_TYPE_MTE;
+        t.combineQuantMode = COMBINE_NO_QUANT;
+        const WorkspaceInfo ws(base, &t);
+        assert(ws.workspaceSize > 0 && uint64_t(ws.workspaceSize) <= bytes);
+        assert(ws.gmm2MmadResPtr + uint64_t(rows) * h * 2 <= ws.gmm1TileStatusPtr);
+        assert(ws.gmm1TileStatusPtr + ws.gmm1TileStatusElementCount * 4 <= base + ws.workspaceSize);
+        std::printf("EP%u H%u rows=%u symmetric=%llu registered=%llu workspace=%llu\n",
+                    world, h, rows, (unsigned long long)symmetric, (unsigned long long)registered,
+                    (unsigned long long)ws.workspaceSize);
+        assert(!munmap(base, bytes));
+#endif
+    }
+}
+
 int main()
 {
+    checkTrainingWindows();
     // Avoid forming non-zero pointers relative to nullptr under host sanitizers.
     std::vector<uint8_t> arena(32U * 1024U * 1024U);
     MegaMoeTilingData t{};

@@ -367,6 +367,8 @@ def placement(reports):
 
 
 def render_phase(raw, out, phase, report, proto, parser, template):
+    config = report["config"]
+    shape = [config[k] for k in ("seq", "hidden", "ffn", "topk")]
     names, waits, origins, audit = {}, set(), [], []
     counts = {False: 0, True: 0}
     totals = Counter()
@@ -388,7 +390,7 @@ def render_phase(raw, out, phase, report, proto, parser, template):
             require(header["phase"] == phase and header["lanes"] == LANES and
                     header["capture_revision"] == 1 and header["detail"] is report["config"]["timer_detail"] and
                     header["bytes"] == before.st_size and
-                    [header[k] for k in ("M", "H", "F", "topk")] == [4096, 3584, 1792, 8],
+                    [header[k] for k in ("M", "H", "F", "topk")] == shape,
                     f"Invalid Timer header in {path}")
             if not header["detail"]:
                 expected = ({"AIC_GMM1", "AIC_GMM2"} if phase == "forward" else
@@ -491,7 +493,7 @@ def run(raw, out, source):
         if report["config"]["timer_detail"] and report["source"]["pipeline"] != "legacy":
             fwd, bwd = activity["forward"], activity["backward"]
             if not report["source"].get("fwd_final_packed"):
-                require(fwd["EARLY_FOLD"] + fwd["POST_FENCE_FOLD"] == EP * 4096 // 4,
+                require(fwd["EARLY_FOLD"] + fwd["POST_FENCE_FOLD"] == EP * report["config"]["seq"] // 4,
                         "Missing or repeated group receipts in optimized forward")
             require(fwd["COMBINE_QUIET"] and bwd["DX_QUIET"] and bwd["DP_PRODUCTS_REDUCE"],
                     "Missing optimized communication or reduction evidence")

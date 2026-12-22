@@ -389,7 +389,7 @@ public:
     }
 
     /// Perform a block-scoped matrix multiply-accumulate
-    template <class TensorA, class TensorB, class TensorC, class TensorMxScaleA = EmptyClass,
+    template <bool DualN = false, class TensorA, class TensorB, class TensorC, class TensorMxScaleA = EmptyClass,
               class TensorMxScaleB = EmptyClass, class TensorBias = EmptyClass>
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorB& tensorB, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
@@ -764,118 +764,128 @@ public:
             auto tensorL1MxScaleB =
                 tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
 
-            uint32_t const l0kOffset = L1_TILE_K * (kL1Idx % L1_SCALE_FACTOR_K);
-
-            // Get the loop nums on L0
-            uint32_t kL0Loop = CeilDiv<L0_TILE_K>(kL1Actual);
-            for (uint32_t kL0Idx = 0; kL0Idx < kL0Loop; kL0Idx++) {
-                uint32_t kL0Actual = (kL0Idx < kL0Loop - 1) ? L0_TILE_K : (kL1Actual - kL0Idx * L0_TILE_K);
-                // mmad k must be multiples of 64 when mx type
-                kL0Actual = RoundUp<MX_BASEK_FACTOR>(kL0Actual);
-
-                // Locate the current tile on L0A
-                auto layoutAInL0 = tla::MakeLayout<ElementA, LayoutTagL0A>(mL1Actual, kL0Actual);
-                auto tensorL0A = tla::MakeTensor(l0ATensorList[l0AListId], layoutAInL0, Arch::PositionL0A{});
-                // Locate the current tile of matrix A on L1
-                auto tensorTileL1A =
-                    GetTile(tensorL1A, tla::MakeCoord(0, kL0Idx * L0_TILE_K), tla::MakeShape(mL1Actual, kL0Actual));
-                // Locate the current tile of matrix mxScaleA on L1
-                auto tensorTileL1MxScaleA =
-                    GetTile(tensorL1MxScaleA, tla::MakeCoord(0, (l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
-                            tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
-
-                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
-                if (kL0Idx == 0) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
-                }
-
-                // Locate the current tile on L0B
-                auto layoutBInL0 = tla::MakeLayout<ElementB, LayoutTagL0B>(kL0Actual, nL1Actual);
-                auto tensorL0B = tla::MakeTensor(l0BTensorList[l0BListId], layoutBInL0, Arch::PositionL0B{});
-                // Locate the current tile of matrix B on L1
-                auto tensorTileL1B =
-                    GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
-                // Locate the current tile of matrix mxScaleB on L1
-                auto tensorTileL1MxScaleB =
-                    GetTile(tensorL1MxScaleB, tla::MakeCoord((l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
-                            tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
-
-                if constexpr (INDEPENDENT_SCALE &&
-                              std::is_same_v<LayoutTagL1A, layout::zN> &&
-                              std::is_same_v<LayoutTagL1B, layout::nZ> &&
-                              sizeof(ElementA) == 1 && sizeof(ElementB) == 1) {
-                    CopyMxDataToL0<true>(tensorL0A, tensorTileL1A);
-                    CopyMxDataToL0<false>(tensorL0B, tensorTileL1B);
-                    if (kL0Idx == kL0Loop - 1)
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-                    if (kL0Idx == 0 && kL1Idx % L1_SCALE_FACTOR_K == 0)
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
-                    CopyMxScaleToL0<true>(tensorL0A, tensorTileL1MxScaleA);
-                    CopyMxScaleToL0<false>(tensorL0B, tensorTileL1MxScaleB);
+            if constexpr (DualN) {
+                // Preserve the fixed two-slot loop on complete tiles. Only the last
+                // L1 tile can have one short slot or a 128 + 64 pair.
+                if (kL1Actual == L1_TILE_K) {
+                    RunDualNBlock<true>(tensorL1A, tensorL1B, tensorL1MxScaleA, tensorL1MxScaleB,
+                                        tensorC, copyL0CToDst, nL1Actual, kL1Idx, kL1Loop, L1_TILE_K);
                 } else {
-                    if constexpr (INDEPENDENT_SCALE) {
-                        if (kL0Idx == 0 && kL1Idx % L1_SCALE_FACTOR_K == 0)
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
+                    RunDualNBlock<false>(tensorL1A, tensorL1B, tensorL1MxScaleA, tensorL1MxScaleB,
+                                         tensorC, copyL0CToDst, nL1Actual, kL1Idx, kL1Loop, kL1Actual);
+                }
+            } else {
+                const uint32_t l0kOffset = L1_TILE_K * (kL1Idx % L1_SCALE_FACTOR_K);
+                const uint32_t kL0Loop = CeilDiv<L0_TILE_K>(kL1Actual);
+                for (uint32_t kL0Idx = 0; kL0Idx < kL0Loop; kL0Idx++) {
+                    uint32_t kL0Actual = (kL0Idx < kL0Loop - 1) ? L0_TILE_K : (kL1Actual - kL0Idx * L0_TILE_K);
+                    // mmad k must be multiples of 64 when mx type
+                    kL0Actual = RoundUp<MX_BASEK_FACTOR>(kL0Actual);
+
+                    // Locate the current tile on L0A
+                    auto layoutAInL0 = tla::MakeLayout<ElementA, LayoutTagL0A>(mL1Actual, kL0Actual);
+                    auto tensorL0A = tla::MakeTensor(l0ATensorList[l0AListId], layoutAInL0, Arch::PositionL0A{});
+                    // Locate the current tile of matrix A on L1
+                    auto tensorTileL1A =
+                        GetTile(tensorL1A, tla::MakeCoord(0, kL0Idx * L0_TILE_K), tla::MakeShape(mL1Actual, kL0Actual));
+                    // Locate the current tile of matrix mxScaleA on L1
+                    auto tensorTileL1MxScaleA =
+                        GetTile(tensorL1MxScaleA, tla::MakeCoord(0, (l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
+                                tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
+
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    if (kL0Idx == 0) {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
                     }
-                    copyL1ToL0A(tensorL0A, tensorTileL1A, tensorTileL1MxScaleA);
-                    if constexpr (!INDEPENDENT_SCALE) {
+
+                    // Locate the current tile on L0B
+                    auto layoutBInL0 = tla::MakeLayout<ElementB, LayoutTagL0B>(kL0Actual, nL1Actual);
+                    auto tensorL0B = tla::MakeTensor(l0BTensorList[l0BListId], layoutBInL0, Arch::PositionL0B{});
+                    // Locate the current tile of matrix B on L1
+                    auto tensorTileL1B =
+                        GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
+                    // Locate the current tile of matrix mxScaleB on L1
+                    auto tensorTileL1MxScaleB =
+                        GetTile(tensorL1MxScaleB, tla::MakeCoord((l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
+                                tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
+
+                    if constexpr (INDEPENDENT_SCALE &&
+                                  std::is_same_v<LayoutTagL1A, layout::zN> &&
+                                  std::is_same_v<LayoutTagL1B, layout::nZ> &&
+                                  sizeof(ElementA) == 1 && sizeof(ElementB) == 1) {
+                        CopyMxDataToL0<true>(tensorL0A, tensorTileL1A);
+                        CopyMxDataToL0<false>(tensorL0B, tensorTileL1B);
                         if (kL0Idx == kL0Loop - 1)
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
-                        if (kL0Idx == 0)
-                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
-                    }
-                    copyL1ToL0B(tensorL0B, tensorTileL1B, tensorTileL1MxScaleB);
-                    if (kL0Idx == kL0Loop - 1)
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
-                }
-
-                bool initC = segment != MxKSegment::Last && kL1Idx == 0 && kL0Idx == 0;
-                if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
-                    if (initC) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
-                        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
-                        auto l1Bias = l1BiasTensor.template ReinterpretCast<ElementBias>();
-                        auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
-                        auto tensorTileL1Bias = GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(nL1Actual));
-                        // Load bias to l0 biastable
-                        copyL1ToBT(tensorL0Bias, tensorTileL1Bias);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
-                    }
-                }
-
-                // Notify to do mmad
-                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
-
-                // If the unit flag is enabled, the unit flag is set according to the calculation progress
-                uint8_t unitFlag = 0b00;
-                if constexpr (ENABLE_UNIT_FLAG) {
-                    if (segment != MxKSegment::First && kL1Idx == kL1Loop - 1 && kL0Idx == kL0Loop - 1) {
-                        unitFlag = 0b11;
+                        if (kL0Idx == 0 && kL1Idx % L1_SCALE_FACTOR_K == 0)
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
+                        CopyMxScaleToL0<true>(tensorL0A, tensorTileL1MxScaleA);
+                        CopyMxScaleToL0<false>(tensorL0B, tensorTileL1MxScaleB);
                     } else {
-                        unitFlag = 0b10;
+                        if constexpr (INDEPENDENT_SCALE) {
+                            if (kL0Idx == 0 && kL1Idx % L1_SCALE_FACTOR_K == 0)
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
+                        }
+                        copyL1ToL0A(tensorL0A, tensorTileL1A, tensorTileL1MxScaleA);
+                        if constexpr (!INDEPENDENT_SCALE) {
+                            if (kL0Idx == kL0Loop - 1)
+                                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+                            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
+                            if (kL0Idx == 0)
+                                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
+                        }
+                        copyL1ToL0B(tensorL0B, tensorTileL1B, tensorTileL1MxScaleB);
+                        if (kL0Idx == kL0Loop - 1)
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
                     }
-                }
 
-                if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
-                    if (initC) {
-                        tileMmad(tensorL0C, tensorL0A, tensorL0B, tensorL0Bias, mL1Actual, nL1Actual, kL0Actual, initC,
-                                 unitFlag);
-                        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+                    bool initC = segment != MxKSegment::Last && kL1Idx == 0 && kL0Idx == 0;
+                    if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
+                        if (initC) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
+                            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+                            auto l1Bias = l1BiasTensor.template ReinterpretCast<ElementBias>();
+                            auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
+                            auto tensorTileL1Bias = GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(nL1Actual));
+                            // Load bias to l0 biastable
+                            copyL1ToBT(tensorL0Bias, tensorTileL1Bias);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
+                        }
+                    }
+
+                    // Notify to do mmad
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
+
+                    // If the unit flag is enabled, the unit flag is set according to the calculation progress
+                    uint8_t unitFlag = 0b00;
+                    if constexpr (ENABLE_UNIT_FLAG) {
+                        if (segment != MxKSegment::First && kL1Idx == kL1Loop - 1 && kL0Idx == kL0Loop - 1) {
+                            unitFlag = 0b11;
+                        } else {
+                            unitFlag = 0b10;
+                        }
+                    }
+
+                    if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
+                        if (initC) {
+                            tileMmad(tensorL0C, tensorL0A, tensorL0B, tensorL0Bias, mL1Actual, nL1Actual, kL0Actual, initC,
+                                     unitFlag);
+                            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+                        } else {
+                            tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
+                        }
                     } else {
                         tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
                     }
-                } else {
-                    tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
+
+                    // Notify to move the next L0B tile
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
+                    l0BListId = (l0BListId + 1 < L0B_STAGES) ? (l0BListId + 1) : 0;
+
+                    if constexpr (!INDEPENDENT_SCALE) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    l0AListId = (l0AListId + 1 < L0A_STAGES) ? (l0AListId + 1) : 0;
                 }
-
-                // Notify to move the next L0B tile
-                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
-                l0BListId = (l0BListId + 1 < L0B_STAGES) ? (l0BListId + 1) : 0;
-
-                if constexpr (!INDEPENDENT_SCALE) AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
-                l0AListId = (l0AListId + 1 < L0A_STAGES) ? (l0AListId + 1) : 0;
             }
             l1AListId = l1AListIdNext;
             l1BListId = l1BListIdNext;
@@ -889,6 +899,7 @@ public:
             }
         }
 
+        if constexpr (DualN) return;
         // Both data and scale stages have retired. Keep the same accumulator
         // for the next K segment, including when the F tile has a short tail.
         if (segment == MxKSegment::First) return;
@@ -905,6 +916,81 @@ public:
     }
 
 protected:
+    template <bool Full, class A, class B, class SA, class SB, class C, class Store>
+    CATLASS_DEVICE void RunDualNBlock(A& tensorL1A, B& tensorL1B, SA& tensorL1MxScaleA, SB& tensorL1MxScaleB,
+                                     C& tensorC, Store& copyL0CToDst, uint32_t nL1Actual, uint32_t kL1Idx,
+                                     uint32_t kL1Loop, uint32_t kL1Actual)
+    {
+        // FP32 dW shares the original L1 and L0 allocations. Keep each N128
+        // half in its own 128 KiB L0C region so FIX can start on the first
+        // half while the second finishes its reduction in the same K order.
+        static_assert(INDEPENDENT_SCALE && ENABLE_UNIT_FLAG && !HAS_BIAS &&
+            L1_TILE_M == 256 && L1_TILE_N == 256 && L1_TILE_K == 256 &&
+            L0_TILE_K == 128 && L0A_STAGES == 2 && L0B_STAGES == 2 &&
+            sizeof(ElementAccumulator) == 4 && !TWO_STEP_LOOKAHEAD);
+        static_assert(std::is_same_v<LayoutTagL1A, layout::zN> &&
+                      std::is_same_v<LayoutTagL1B, layout::nZ>);
+        constexpr uint32_t partN = 128U;
+        constexpr uint32_t partM = 256U;
+        constexpr uint32_t partK = L0_TILE_K;
+        static_assert(MX_BASEK_FACTOR == 64 && partK % MX_SCALE_GROUP_NUM == 0);
+        const uint32_t l0kOffset = L1_TILE_K * (kL1Idx % L1_SCALE_FACTOR_K);
+        const uint32_t slots = Full ? 2U : CeilDiv<partK>(kL1Actual);
+        // Each M_MTE1 credit belongs to one K128 slot. At the first
+        // N half, wait for its last use on the prior K256. At the
+        // second half, reuse A/SA unchanged, overwrite only B/SB.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
+        for (uint32_t nOff = 0; nOff < nL1Actual; nOff += partN) {
+            // TileMmadTla uses tensor.data(), not its TLA coordinate.
+            auto accum = l0CTensorList[0][nOff * partM];
+            auto cc = tla::MakeTensor(accum, tla::MakeLayoutL0C(partM, partN), Arch::PositionL0C{});
+            for (uint32_t slot = 0; slot < slots; ++slot) {
+                const uint32_t kOff = slot * partK;
+                const uint32_t scaleOff = (l0kOffset + kOff) / MX_SCALE_GROUP_NUM;
+                // The caller passes the logical K padded to 64, including the short last slot.
+                const uint32_t validK = Full ? partK : min(partK, kL1Actual - kOff);
+                const uint32_t countSF = validK / MX_SCALE_GROUP_NUM;
+                const bool lastSlot = slot + 1U == slots;
+                auto aa = tla::MakeTensor(l0ATensorList[slot], tla::MakeLayout<ElementA, LayoutTagL0A>(
+                                          partM, validK), Arch::PositionL0A{});
+                auto bb = tla::MakeTensor(l0BTensorList[slot], tla::MakeLayout<ElementB, LayoutTagL0B>(
+                                          validK, partN), Arch::PositionL0B{});
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[slot]);
+                if (nOff == 0U) {
+                    auto aPart = GetTile(tensorL1A, tla::MakeCoord(0U, kOff), tla::MakeShape(partM, validK));
+                    CopyMxDataToL0<true>(aa, aPart);
+                }
+                auto bPart = GetTile(tensorL1B, tla::MakeCoord(kOff, nOff), tla::MakeShape(validK, partN));
+                CopyMxDataToL0<false>(bb, bPart);
+                if (lastSlot && nOff + partN == nL1Actual) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
+                }
+                if (nOff == 0U) {
+                    if (slot == 0U && kL1Idx % L1_SCALE_FACTOR_K == 0U)
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(SF_EVENT_BASE + l1MxScaleAListId);
+                    auto sfA = GetTile(tensorL1MxScaleA, tla::MakeCoord(0U, scaleOff),
+                                       tla::MakeShape(partM, countSF));
+                    CopyMxScaleToL0<true>(aa, sfA);
+                }
+                auto sfB = GetTile(tensorL1MxScaleB, tla::MakeCoord(scaleOff, nOff),
+                                   tla::MakeShape(countSF, partN));
+                CopyMxScaleToL0<false>(bb, sfB);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(slot);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(slot);
+                const bool init = kL1Idx == 0U && slot == 0U;
+                const bool last = kL1Idx + 1U == kL1Loop && lastSlot;
+                tileMmad(cc, aa, bb, partM, partN, validK, init, static_cast<uint8_t>(last ? 3U : 2U));
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[slot]);
+                if (last) {
+                    // The GM subview retains the parent row stride.
+                    // Enqueue the first FIX before the second N half.
+                    auto dst = GetTile(tensorC, tla::MakeCoord(0U, nOff), tla::MakeShape(partM, partN));
+                    copyL0CToDst(dst, cc, 0b11);
+                }
+            }
+        }
+    }
+
     // Same zN/nZ and zZ/nN coordinates as CATLASS's combined MX LoadData,
     // issued separately so the data pipe need not wait for the SF request.
     template <bool IsA, class Dst, class Src>

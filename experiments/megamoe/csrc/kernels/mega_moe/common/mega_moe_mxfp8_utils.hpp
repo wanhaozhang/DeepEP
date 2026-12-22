@@ -15,7 +15,7 @@ using namespace AscendC;
 
 namespace Mxfp8 {
 
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
 constexpr bool kTrainingDispatch = true;
 #else
 constexpr bool kTrainingDispatch = false;
@@ -27,7 +27,8 @@ __aicore__ inline void ComputeFp8Token(__ubuf__ InputType* srcAddr, __ubuf__ uin
                                        __ubuf__ int8_t* outDataAddr, uint32_t processLen, uint32_t scaleNum)
 {
     Quant::ComputeMaxExp(srcAddr, maxExpAddr, processLen);
-    constexpr bool zeroTiny = TrainingDispatch && AscendC::IsSameType<Fp8Type, fp8_e4m3fn_t>::value;
+    // Match CANN scaleAlg=1: only exact-zero groups use a zero multiplier.
+    constexpr bool zeroTiny = false;
     Quant::ComputeScale<Fp8Type, zeroTiny>(maxExpAddr, mxScaleAddr, halfScaleAddr, scaleNum);
     Quant::ComputeFp8Data<InputType, Fp8Type, AscendC::RoundMode::CAST_TRUNC, AscendC::RoundMode::CAST_RINT>(
         srcAddr, halfScaleAddr, outDataAddr, processLen);

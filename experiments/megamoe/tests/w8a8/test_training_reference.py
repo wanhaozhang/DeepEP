@@ -32,6 +32,21 @@ def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
     assert samples["redispatch"] == [1, 2, 3, 1, 2, 3]
 
 
+@pytest.mark.parametrize("width,cancel,residual", [(256, 128, 64), (1792, 1024, 512), (3968, 2048, 512), (4096, 512, 1024)])
+def test_dual_axis_dp_folds_each_row_in_fp32(width, cancel, residual):
+    # The small residual would be lost if it were added before the cancelling pair.
+    products = torch.zeros(9, width, dtype=torch.float32)
+    products[:, :64] = 2.0**30
+    products[:, cancel : cancel + 64] = -(2.0**30)
+    # Every lane contributes a small exact integer after cancellation.
+    values = (torch.arange(9 * 64).reshape(9, 64) % 13 + 1).float()
+    products[:, residual : residual + 64] = values
+    expected = values.sum(dim=1)
+    for chunk in (1, 3, 8, 9):
+        actual = torch.cat([reference._dual_axis_dp(rows) for rows in products.split(chunk)])
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
 def make_inputs(p_dtype):
     g = torch.Generator().manual_seed(39)
     x = torch.randn(33, 256, generator=g).to(torch.bfloat16) / 16
@@ -102,10 +117,12 @@ def test_routed_forward_swiglu_bf16_rounding(limit):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
-    # The split FP32 division hits the BF16 midpoint (2.6328125) after route weighting.
+    # H rounds to 6.9375 before weighting; weighting in FP32 first would give 2.640625.
     gate_up = torch.tensor([[3.0625, 2.375], [3.0625, -2.375]], dtype=torch.bfloat16, device="npu")
-    hp = (reference._routed_forward_swiglu(gate_up, limit) * 0.37890625).bfloat16().cpu()
-    assert torch.equal(hp, torch.tensor([[2.640625], [-2.640625]], dtype=torch.bfloat16))
+    h = reference._routed_forward_swiglu(gate_up, limit)
+    assert h.dtype == torch.bfloat16
+    hp = (h.float() * 0.37890625).bfloat16().cpu()
+    assert torch.equal(hp, torch.tensor([[2.625], [-2.625]], dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize("save_mode", ["mxfp8", "bf16", "none"])
@@ -1037,7 +1054,7 @@ def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype)
 
     def cpu_quant(value):
         blocks = value.float().reshape(*value.shape[:-1], -1, 32)
-        exp = blocks.abs().amax(dim=-1).clamp_min(1e-20).log2().floor()
+        exp = (blocks.abs().amax(dim=-1) / 448.0).log2().ceil().clamp_min(-127)
         data = (blocks * torch.exp2(-exp[..., None])).reshape_as(value).to(torch.float8_e4m3fn)
         scale = (exp + 127).byte().reshape(*value.shape[:-1], -1, 2).view(torch.float8_e8m0fnu)
         return data, scale
@@ -1130,7 +1147,7 @@ def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
                 q, scale, _ = block_quant(matrix)
             else:
                 q, scale = torch_npu.npu_dynamic_mx_quant(
-                    matrix, axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn
+                    matrix, axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, scale_alg=1
                 )
             for actual, expected in zip(pair, (q, scale)):
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

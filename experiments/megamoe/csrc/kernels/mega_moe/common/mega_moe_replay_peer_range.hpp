@@ -2,6 +2,43 @@
 #pragma once
 
 namespace MegaMoeImpl {
+struct ReplayPeerSpan {
+    uint32_t begin, end;
+};
+
+// Rows of an expert are sorted by source rank. Share the GM probes of
+// lower_bound(source) and lower_bound(source+1) until the searches diverge.
+template <class SourceAt>
+__aicore__ inline ReplayPeerSpan FindReplayPeerSpan(uint32_t rows, uint32_t source, uint32_t world,
+                                                  const SourceAt& at)
+{
+    uint32_t lo = 0, hi = rows;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2U;
+        const uint32_t rank = at(mid);
+        if (rank < source) {
+            lo = mid + 1U;
+        } else if (rank > source) {
+            hi = mid;
+        } else {
+            uint32_t left = source == 0U ? 0U : mid;
+            while (lo < left) {
+                const uint32_t m = lo + (left - lo) / 2U;
+                if (at(m) < source) lo = m + 1U;
+                else left = m;
+            }
+            uint32_t right = source + 1U == world ? rows : mid + 1U;
+            while (right < hi) {
+                const uint32_t m = right + (hi - right) / 2U;
+                if (at(m) == source) right = m + 1U;
+                else hi = m;
+            }
+            return {lo, right};
+        }
+    }
+    return {lo, lo};
+}
+
 // Partition one expert in its canonical peer order; small EP splits a peer across workers.
 template <class Boundary, class Visit>
 __aicore__ inline void VisitReplayPeerRanges(uint32_t world, uint32_t worker, uint32_t workers,

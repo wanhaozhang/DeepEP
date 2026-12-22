@@ -398,7 +398,15 @@ private:
         }
     }
 
-    __aicore__ inline int BeginRaw(int typeId, int64_t cycle, int64_t wave)
+    // Keep GetSystemCycle and the existing waits at the call sites. On the
+    // fused training path share only the dynamic record bookkeeping and GM
+    // stores across tile, passive, span, and wait scopes.
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+#define DEEPEP_ASCEND_TIMER_RECORD __attribute__((noinline))
+#else
+#define DEEPEP_ASCEND_TIMER_RECORD inline
+#endif
+    __aicore__ DEEPEP_ASCEND_TIMER_RECORD int BeginRaw(int typeId, int64_t cycle, int64_t wave)
     {
         if (StoredType(typeId) < 0) return -1;
         int index = dynamicCounts_[typeId]++;
@@ -412,12 +420,14 @@ private:
         return index;
     }
 
-    __aicore__ inline void EndRaw(int typeId, int index, int64_t cycle)
+    __aicore__ DEEPEP_ASCEND_TIMER_RECORD void EndRaw(int typeId, int index, int64_t cycle)
     {
         if (index >= 0) {
             WriteEnd(DynamicTimingIndex(typeId, index), cycle);
         }
     }
+
+#undef DEEPEP_ASCEND_TIMER_RECORD
 
     __aicore__ inline int DynamicTimingIndex(int typeId, int taskIndex) const
     {

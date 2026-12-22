@@ -50,6 +50,8 @@ class Case:
         bands = self.x_source_bands or self.dy_source_bands
         if self.pipe_layout not in ("off", "pure", "unpack"):
             raise ValueError("unknown packet pipeline")
+        if self.pipe_layout != "off" and self.shape.dims[0] != 3584:
+            raise ValueError("six-slot probe requires the H3584 packet layout")
         if self.pipe_layout != "off" or self.owner_xor4:
             if (self.shape.name != "p2small" or self.shape.ep != 32 or self.shape.experts != 8
                     or self.raw_bytes or (not bands and self.stages != ("dispatch",))):
@@ -83,6 +85,11 @@ class Case:
                 raise ValueError("X source bands require standalone, unpaced routed EP16/32 X")
         if self.mx_packed and not (self.x_source_bands or self.dy_source_bands):
             raise ValueError("packed MX rows require X or dY source bands")
+        if self.mx_unpack:
+            # unpackRows stages 8 data rows and 8 independently padded scale rows in 64 KiB.
+            h = self.shape.dims[0]
+            if 8 * (h + (h // 32 + 31) // 32 * 32) > 65536:
+                raise ValueError("eight unpacked MX rows exceed 64 KiB")
         if self.mx_unpack and not self.mx_packed:
             raise ValueError("MX unpack requires packed MX rows")
         if self.edge_groups or self.edge_waves != 2:
@@ -104,6 +111,8 @@ class Case:
         if self.gap_us and "dispatch" in self.stages:
             raise ValueError("a release gap applies to produced tiles; dispatch uses per-owner turns")
         if self.raw_bytes:
+            if self.shape.hidden is not None:
+                raise ValueError("raw bytes have no hidden dimension")
             if self.shape.expert_per_rank is not None:
                 raise ValueError("raw bytes have no expert routing")
             if (

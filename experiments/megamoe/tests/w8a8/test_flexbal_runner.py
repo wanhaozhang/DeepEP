@@ -39,7 +39,12 @@ def test_independent_save_modes(monkeypatch, routed, shared):
 
 def test_legacy_flags(monkeypatch):
     args = parse(monkeypatch)
-    assert (args.save_gmm1_output, args.shared_gmm1_save_type) == ("mxfp8", "bf16")
+    assert (args.save_gmm1_output, args.shared_gmm1_save_type) == ("bf16", "bf16")
+    assert (args.topk_weight_dtype, args.topk_weight_values, args.weight_grad_dtype) == ("fp32", "full", "fp32")
+    legacy = parse(monkeypatch, "--save-gmm1-output", "mxfp8", "--topk-weight-dtype", "bf16",
+                   "--weight-grad-dtype", "bf16", "--swiglu-limit", "0")
+    assert (legacy.topk_weight_values, legacy.weight_grad_dtype, legacy.save_gmm1_output) == (
+        "bf16-rounded", "bf16", "mxfp8")
     assert parse(monkeypatch, "--no-save-shared-gate-up").shared_gmm1_save_type == "none"
     with pytest.raises(SystemExit):
         parse(monkeypatch, "--no-save-shared-gate-up", "--shared-gmm1-save-type", "bf16")

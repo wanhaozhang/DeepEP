@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from protocol import (
-    EP, FORWARD_PEAK_MS, KERNELS, workload, OUTPUTS, PEAK_TFLOPS, SCOPES, expected_masks,
+    EP, KERNELS, workload, OUTPUTS, PEAK_TFLOPS, SCOPES, expected_masks, ideal_forward_ms,
     expected_forward_flags, expected_transport_flags, identity, json_bytes, phase_config, read_json, require, sha_id, validate_reference,
 )
 from quality import accuracy
@@ -24,7 +24,13 @@ def validated_report(raw, lock, kind, phase=None):
     require(sha_id(report["wheel_sha256"]) and (phase is None or phase["wheel_sha256"] == report["wheel_sha256"]),
             "Unexpected wheel provenance")
     ranks = report["ranks"]
-    gate = accuracy(ranks, Path("/runbench") / workload(lock)[1], lock["planner"])
+    route, meta, _ = workload(lock)
+    routes = None
+    if lock.get("model") == "1t":
+        import numpy as np
+
+        routes = np.load(Path("/runbench") / route, allow_pickle=False)
+    gate = accuracy(ranks, Path("/runbench") / meta, lock["planner"], config=report["config"], routes=routes)
     require(gate == report["guard"] == read_json(raw / "accuracy_before_warmup.json"),
             "The full precision gate must pass before warmups")
     expected = expected_transport_flags(lock)
@@ -66,9 +72,10 @@ def kernel_trace(raw, rank, actual, warmup, loops):
                 f"Rank {rank} {scope} barrier ordering differs")
 
 
-def performance(ranks, out):
+def performance(ranks, out, config):
     import numpy as np
 
+    forward_ms = ideal_forward_ms(config)
     metrics = {}
     with (out / "samples.csv").open("w", encoding="utf-8", newline="") as stream:
         samples = csv.writer(stream)
@@ -86,7 +93,7 @@ def performance(ranks, out):
                 slowest = arrays[phase].argmax(0)
                 p50, p95 = map(float, np.percentile(durations, [50, 95]))
                 mean = float(durations.mean())
-                peak = FORWARD_PEAK_MS * (index + 1)
+                peak = forward_ms * (index + 1)
                 wins = np.bincount(slowest, minlength=EP)
                 metrics[scope][phase] = dict(slowest_rank=int(wins.argmax()), slowest_wins=int(wins.max()),
                                              budget_ms=peak / .8, p50_ms=p50, p95_ms=p95, mean_ms=mean, mfu_pct=100 * peak / p50,
@@ -132,7 +139,7 @@ def verify(kind):
     result = dict(accuracy=gate, source=identity(lock), config=report["config"], wheel_sha256=report["wheel_sha256"],
                   native=report["ranks"][0]["native"], passed=True, publisher_launches=0)
     if kind == "perf":
-        result.update(performance=performance(report["ranks"], phase), peak_tflops=PEAK_TFLOPS)
+        result.update(performance=performance(report["ranks"], phase, report["config"]), peak_tflops=PEAK_TFLOPS)
     else:
         previous = read_json(reference / "verified.json")
         require(previous["passed"] is True, "Reference performance run did not pass")

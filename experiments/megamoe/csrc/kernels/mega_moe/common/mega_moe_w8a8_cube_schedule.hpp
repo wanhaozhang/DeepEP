@@ -72,21 +72,6 @@ MEGAMOE_CUBE_HD constexpr uint32_t OwnedTileMask(uint32_t first, uint32_t jobs)
     return first < jobs ? LowBits((jobs - first + 31U) / 32U) : 0U;
 }
 
-
-struct ReadyDw1State {
-    static constexpr uint32_t slots = 32U;
-    uint32_t first[slots]{};
-    uint32_t retired[slots]{};
-    uint32_t exhausted = 0, xReady = 0, probe = 0;
-    uint32_t expert = 0, job = 0, owned = 0;
-
-    MEGAMOE_CUBE_HD constexpr void Retire()
-    {
-        retired[expert] |= 1U << (job / 32U);
-        if (retired[expert] == owned) exhausted |= 1U << expert;
-    }
-};
-
 // Each Cube has a single monotonically increasing local prefix. When priority
 // work drains, the regular dW1 queue takes over at this exact expert and tile.
 struct LocalDw1Cursor {

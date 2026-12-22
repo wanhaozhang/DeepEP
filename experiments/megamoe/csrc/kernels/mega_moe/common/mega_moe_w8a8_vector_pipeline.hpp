@@ -32,7 +32,7 @@ struct DpUb {
     static constexpr uint32_t padded = 135680;
     static constexpr uint32_t slot = 512;
     static constexpr uint32_t sendShift = 64 * 1024;
-    // Ping-pong the map and BF16 cast as one unit. The second padded
+    // Ping-pong the map and FP32 sum or BF16 cast together. The second padded
     // output shifts by the same amount inside its existing 512-byte slot.
     static constexpr uint32_t stageBytes = batch * 8 * sizeof(int32_t);
     static constexpr uint32_t end = padded + 2 * slot + sendShift;
@@ -40,7 +40,7 @@ struct DpUb {
 static_assert(DpUb::products + 1792 * DpUb::batch * sizeof(float) <= DpUb::gate);
 static_assert(DpUb::alternate + (DpUb::alternate - DpUb::products) <= DpUb::maps + DpUb::sendShift);
 static_assert(DpUb::maps + 2 * DpUb::stageBytes <= DpUb::sums);
-static_assert(DpUb::sums + DpUb::batch * sizeof(float) <= DpUb::compact);
+static_assert(DpUb::sums + DpUb::stageBytes + DpUb::batch * sizeof(float) <= DpUb::compact);
 static_assert(32 * sizeof(uint16_t) <= DpUb::stageBytes);
 static_assert(DpUb::compact + DpUb::stageBytes + 32 * sizeof(uint16_t) <= DpUb::padded);
 static_assert(DpUb::stageBytes + DpUb::batch * 32 <= DpUb::slot);
@@ -116,9 +116,12 @@ struct FlexDxWindow {
     uint32_t sent = 0;
     // Every AIV1 visits the same experts, but can retire different ready
     // tiles first. Rotate complete 256-row tiles by physical tile id, never
-    // by a lane's issue order. Keep two full QP quartets active each time.
+    // by a lane's issue order. A team always owns complete QP quartets.
     static constexpr uint32_t teamSize = 8U;
     static constexpr uint32_t teams = 4U;
+    static constexpr uint32_t pairTeamSize = teamSize * teams / 2U;
+    static constexpr uint32_t pairRows = 256U / pairTeamSize;
+    static_assert(pairRows <= FlexDxPeers::wideRows);
     // rowBits is the bitwise OR of the local physical slot lengths. A full
     // turn assigns one 256-row tile to every team, including across holes.
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool CanUseTeams(uint32_t rowBits, bool wide)
@@ -127,10 +130,13 @@ struct FlexDxWindow {
     }
     uint32_t fullBefore = 0;
     MEGAMOE_VECTOR_PIPE_HD constexpr void FinishExpert(uint32_t rows) { fullBefore += rows / 256U; }
+    template <uint32_t Size = teamSize>
     MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t TeamWorker(uint32_t tile, uint32_t worker) const
     {
+        static_assert(Size == teamSize || Size == pairTeamSize);
+        constexpr uint32_t count = teams * teamSize / Size;
         // GetBalancedTokenRange returns an empty range for non-members.
-        return worker / teamSize == (fullBefore + tile) % teams ? worker % teamSize : teamSize;
+        return worker / Size == (fullBefore + tile) % count ? worker % Size : Size;
     }
     MEGAMOE_VECTOR_PIPE_HD constexpr bool Done(uint32_t delta) const { return sent & (1U << delta); }
     MEGAMOE_VECTOR_PIPE_HD constexpr void Retire(uint32_t& head, uint32_t delta)
@@ -248,6 +254,14 @@ struct OwnerGradTail {
     MEGAMOE_VECTOR_PIPE_HD static constexpr bool Protect(uint32_t homes, uint32_t expert, uint32_t first)
     {
         return expert >= first && expert < homes;
+    }
+    // At the frozen dP boundary only the last nonempty home remains.
+    // Long dZ tails must not detour through every live reduction queue.
+    MEGAMOE_VECTOR_PIPE_HD static constexpr bool ProtectLast(uint32_t shared, uint32_t rows,
+                                                            uint32_t columns, uint32_t workers)
+    {
+        const uint32_t tiles = ((rows + 255U) / 256U) * columns;
+        return (shared & (shared - 1U)) != 0U && tiles >= 2U * workers;
     }
     MEGAMOE_VECTOR_PIPE_HD static constexpr uint32_t First(uint32_t homes, const uint32_t* offsets, uint32_t sharedHomes,
                                                           uint32_t replicas, uint32_t columns)

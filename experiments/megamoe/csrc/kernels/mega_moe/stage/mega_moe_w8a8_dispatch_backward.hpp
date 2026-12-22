@@ -42,7 +42,7 @@ __aicore__ inline void FusedTrain::StoreRouteProbabilities(LocalTensor<int32_t> 
     SyncFunc<HardEvent::MTE2_V>();
     const auto source = maps.ReinterpretCast<float>();
     Gather(values, source, indices.ReinterpretCast<uint32_t>(), 0U, rows);
-    if (a.topkWeightType) {
+    if (MegaMoeFlexTrain::Fp32Topk(a)) {
         GlobalTensor<float> output;
         output.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a.packedP));
         output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -61,6 +61,7 @@ __aicore__ inline void FusedTrain::StoreRouteProbabilities(LocalTensor<int32_t> 
     // publishes the row. Both dHp and its SwiGLU consumer see the same route.
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote)
 {
     const uint32_t begin = Begin(e);
@@ -84,7 +85,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     // DispatchTiles assigns a single source per band when every peer has a dedicated lane.
     // Match the X prefetch limit. Keep the original segmentation on mixed-peer teams.
     const bool wideDy = paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
-                        !a.dispatchBf16 && HasSavedGateUp(a.saveMode) && !a.dispatchQpPlan && a.world <= GetBlockNum();
+                        !DispatchBf16() && HasSavedGateUp(SaveMode()) && !a.dispatchQpPlan && a.world <= GetBlockNum();
     const uint32_t mapBatch = (wideDy ? kDispatchMapElements : 768U) / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;
@@ -93,7 +94,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                     DataCopyExtParams{1, count * a.mapStride * 4U, 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SyncFunc<HardEvent::MTE2_S>();
-        if (!a.dispatchBf16) {
+        if (!DispatchBf16()) {
             if (a.routeWeightsFromMaps) StoreRouteProbabilities(maps, begin + first + mapBegin, count);
             // Bound the outstanding GETs on each peer/QP. Data and scale both
             // land in their final planes before the existing dHp ready signal.
@@ -165,7 +166,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             // Both input slots end before the quantization scratch at 128 KiB.
             constexpr uint32_t secondSlot = 68 * 1024;
             constexpr uint32_t slotElements = (128 * 1024 - secondSlot) / sizeof(bfloat16_t);
-            const bool prefetch = HasSavedGateUp(a.saveMode) && a.hidden <= slotElements;
+            const bool prefetch = HasSavedGateUp(SaveMode()) && a.hidden <= slotElements;
             const uint32_t batchLimit = (prefetch ? slotElements : 32768) / a.hidden;
             const uint32_t prefetchRows = remote ? (batchLimit + 1U) / 2U : batchLimit;
             const auto loadRows = [&](LocalTensor<bfloat16_t> input, uint32_t row, uint32_t batch) __aicore__ {

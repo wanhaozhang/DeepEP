@@ -1,5 +1,28 @@
 # MegaMoE W8A8 训练框架接入
 
+## 从统一分支构建
+
+使用 `feature/megamoe-flexbal-w8a8`。整网通过设备端 MoonEP rank planner 做 FlexBal 时，在仓库根目录执行
+
+```bash
+export DEEPEP_MEGAMOE_LAUNCH_BARRIER=0
+DEEPEP_MEGAMOE_BUILD_MODE=flexbal_train bash experiments/megamoe/scripts/build.sh
+python -c 'from deep_ep_experimental.megamoe import build_mode; print(build_mode())'
+```
+
+200B EP32 采用 [整网式 P50-corr 回放](flexbal-train-ep32-fp32.md)。传入完整 FP32 路由权重，缩放系数 2.5 只应用一次。路由与共享 Gate/Up 都保存 BF16，`activation_clamp=10.0`，四个 dW 通过 FP32 缓冲接收。
+
+使用独立 EP8 placement 接口时选 `w8a8_train`，需要 BF16 训练及推理入口时选 `full`。
+这些构建与 [单层预注册版本](flexbal_train.md) 共用 W8A8 前反向代码。保留框架的单槽复用、
+`backward_weights_provider`、自动接收容量和梯度精度配置。`flexbal_dev` 用于固定规格验证，
+采用注册的 2D 权重快照，支持非零 clamp，支持传入 FP32 路由概率、两路 BF16 GMM1 保存和 FP32 dW。
+该模式允许路由 GMM1 改存 MXFP8，共享 GMM1 固定保存 BF16，不支持反向权重回调或 GMM1 重算。
+
+整网建议清除单算子实验遗留的 `DEEPEP_MEGAMOE_FLEXBAL_FWD_*` 和
+`DEEPEP_MEGAMOE_FLEXBAL_BWD_*` 覆盖项，包括显式的零值。相同输入与能力条件下由 Host 选择同一策略。
+FP32 梯度采用独立的归主与写回策略，不能用 BF16 的传输标志判定它是否启用了优化。
+编译模式只决定可用能力，具体的融合条件仍需按下文配置。
+
 框架通过 `SymmBuffer(mma_type="fp8xfp8", need_grad=True)` 选择 W8A8 训练，再调用 `fp8_fp4_mega_moe`。框架已有共享专家的 MXFP8 权重时，通过 `prepared_shared_weights` 传入。
 
 要走「共享专家前反向融合 + 算子内 X 重传」，创建 buffer 时指定 `num_shared_experts=1`、`save_dispatched_x=False`，每次前向传入两份共享权重。框架自量化时可额外传入预量化操作数。`shared_forward`、`shared_backward` 和 `dispatch_rebuilder` 均保留默认值 `None`。
@@ -49,7 +72,7 @@ W8A8 训练默认对所有支持的 hidden size 和 EP 规模开启五段 UDMA �
 - 前向 UDMA Dispatch 在 EP ≥ 16、每机 8 rank、完整节点、32 个任务组且当前 Wave 行数为 256 的整数倍时，按 Wave 轮转 GET 的逻辑分工，物理 QP 绑定保持不变。
 - 反向 UDMA Combine 在所有支持的 EP 规模下，对超过 256 行的普通专家按 rank 错开 dX 的首发块，交替发送前后半段。命中热专家专用调度的专家继续按原顺序发送。此项不要求每机 8 rank、32 个 AIC 或特定的 Gate/Up 保存模式。
 
-路由 `gmm1_save_type` 与共享 `shared_gmm1_save_type` 独立配置，可选 `"bf16"`、`"mxfp8"`、`"none"`，均可与算子内 X 重传组合。两路默认保存 BF16，传 Python `None` 也取默认值。要复现旧版的路由压缩保存，请显式传 `gmm1_save_type="mxfp8"`。字符串 `"none"` 对应反向重算，需要可用的前向 W1。原来的 `save_shared_gate_up=False` 仍表示共享重算。W8A8 路由使用 BF16 保存时保留 Wave 调度，直接读取两个原值平面。
+在 `flexbal_train`、`w8a8_train` 和 `full` 中，路由 `gmm1_save_type` 与共享 `shared_gmm1_save_type` 独立配置，可选 `"bf16"`、`"mxfp8"`、`"none"`，均可与算子内 X 重传组合。两路默认保存 BF16，传 Python `None` 也取默认值。要复现旧版的路由压缩保存，请显式传 `gmm1_save_type="mxfp8"`。字符串 `"none"` 对应反向重算，需要可用的前向 W1。原来的 `save_shared_gate_up=False` 仍表示共享重算。W8A8 路由使用 BF16 保存时保留 Wave 调度，直接读取两个原值平面。
 
 调用 `fp8_fp4_mega_moe` 时，`activation_clamp=None` 或 0 关闭截断。正阈值 L 在 SwiGLU 前将 Gate 限制在上界 L、Up 限制在 [-L,L]。反向只有原值严格越界时清零该分量的梯度。BF16 保存原值，MXFP8 保存数据、scale 及开启裁剪时的三个越界位图。精度测试分别指定 `--save-gmm1-output`、`--shared-gmm1-save-type` 和 `--swiglu-limit`，参考路径按对应保存格式计算梯度。
 
@@ -243,9 +266,24 @@ finally:
 
 也可直接传按需获取权重的无参函数。避免在回调闭包中捕获前向的量化张量，避免多个 microbatch 共用同一个可变权重槽。框架负责保证权重版本一致，并在生产流上记录 `ready`，跨流使用时 MegaMoE 会等待该事件。`weight_grad_out`、X 重传和 Gate/Up 保存策略保持原有语义。
 
-## 框架调用示例
+### FlexBal 单槽对称权重安全复用（防 OOM）
 
-下面配置一个本地共享专家，保存路由和共享 Gate/Up，并在反向由算子重传 X。
+`flexbal=True` 时，`SymmBuffer` 默认分配 `symmetric_weight_layers=1` 个对称权重槽位。若直接对多层 MoE 重复写入槽 `0` 而不配合 `backward_weights_provider`，后续层会覆盖仍在等待反向的先前层 `dgrad` 权重。现支持两条互补接入方式安全复用单槽（`symmetric_weight_layers=1`）：
+
+1. **路线 B（推荐：框架已有普通 NPU 显存 `prepared_weights`）—— 零重算量化、自动单槽 D2D 搬运**：
+   - 框架侧无需重新调 `prepare_w8a8_weights`，直接把已量化在普通 NPU 显存里的 `prepared_weights`（以及可选的 `prepared_shared_weights`）传入 `fp8_fp4_mega_moe(..., prepared_weights=..., backward_weights_provider=...)`。
+   - 前向仅自动将当层 `forward_pair`（单向）纯 D2D `copy_` 进 SHMEM 槽 `0`，不保存任何普通显存权重或 `dgrad_pair` 到 autograd `ctx`；反向先在**持有 `buf._lock` 之前**调用 `backward_weights_provider()` 取回普通显存或已注册的 `dgrad_pair`，若是普通显存则仅将当层 `dgrad_pair`（单向）自动 D2D `copy_` 进槽 `0` 并执行反向。
+   - 进阶零暴露优化：若想进一步把这 ~0.1 ms 的 D2D 拷贝完全隐藏在层间 Attention 后面，框架可在异步预取流上调用 `register_w8a8_weights(prepared_weights, sym_buffer=buf, symmetric_layer=slot)`（不依赖主计算流的 `use_caller_stream()` 全局串行，支持单槽与 Attention 重叠或 `symmetric_weight_layers=2` 双槽 Ping-Pong）。
+2. **路线 A（由 DeepEP 现场量化入槽）**：
+   - 前向调用 `prepare_w8a8_weights(w1, w2, weight_quant="2d", phase="forward", sym_buffer=buf, symmetric_layer=0, shared_weights=...)`，反向在 `backward_weights_provider` 回调内（此时未持 `buf._lock`）调用 `prepare_w8a8_weights(..., phase="backward"|"backward_recompute", sym_buffer=buf, symmetric_layer=0, ...)`。`prepare_w8a8_weights` 同样不再阻塞于无关流，仅等待目标槽位上一轮消费完成事件后覆写。
+3. **安全防呆**：
+   - 训练态下若传普通 NPU 显存权重却省略 `backward_weights_provider`，或传入已注册单槽权重的快照在反向前被另一层覆盖，都会立即抛出 `ValueError`，防止静默精度损坏；启用 `gmm1_save_type="none"` 重算路由 Gate/Up 时，前向保留物理 `W1` 也不再连带钉住未使用的 `W2` 临时缓冲区。
+
+> 注意：若框架在同一时刻多流并发准备不同层的权重，请配合 `backward_weights_provider` 进行按需覆写，或将 `symmetric_weight_layers` 设为 `2`（Ping-Pong 双槽）并分别传入 `symmetric_layer=0/1`。完整框架侧适配清单、代码示例与验证步骤见 [flexbal-weight-slot-reuse-framework-guide.md](./flexbal-weight-slot-reuse-framework-guide.md)。
+
+## Native 框架调用示例
+
+此例不启用 FlexBal。需要设备端比例规划和分阶段权重注册时，参照 [EP32 整网接入](flexbal-train-ep32-fp32.md)及 [P50 回放](../scripts/p50/worker.py)。下面配置一个本地共享专家，保存路由和共享 Gate/Up，并在反向由算子重传 X。
 
 ```python
 import torch

@@ -406,7 +406,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     if (balance_map) {
         check(*balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
-                    home <= MegaMoeBalance::kMaxHomeExperts && h % 256 == 0 && f % 256 == 0,
+                    MegaMoeBalance::FitsBalanceSlots(world_, home, home) && h % 256 == 0 && f % 256 == 0,
                     "Invalid FlexBal tile dimensions");
         const MegaMoeBalance::WindowLayout layout(world_, h, f, home, home);
         const auto minimum = PeerLayout(world_, max_tokens_, h, k, e, 1, source_replay).total;
@@ -490,8 +490,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         world_ > ranks_per_node_ && world_ <= platform_.aic && platform_.aic % world_ == 0;
     // Slot layout, replay and tile alignment were validated above. The
     // page and QP protocols use one sender per Cube, independent of EP.
-    const bool flexPipeline = replicaPipeline && flexbal_fast_path && a.shared.quantizeBackwardTokens &&
+    const bool externalShared = MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared);
+    const bool flexPipeline = replicaPipeline && flexbal_fast_path &&
+                              (a.shared.quantizeBackwardTokens || externalShared) &&
                               platform_.aic == MegaMoeTrainW8A8::kFlexWorkers;
+#ifdef DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY
+    TORCH_CHECK(flexbal::FitsTrainingShape(world_, e, n, k, h, f) && n == max_tokens_ && flexPipeline &&
+                    (save_mode == kSaveBf16 || save_mode == kSaveMxFp8) &&
+                    a.shared.m == n && a.shared.f == f && !a.shared.recompute &&
+                    a.shared.gateUp && !a.shared.savedGateUp && (a.shared.mxDy.data || a.shared.useRoutedQuantizedInput),
+                "flexbal_dev requires fused source replay, saved routed Gate/Up and BF16 shared Gate/Up");
+    TORCH_CHECK(world_ != 32 || h != 3584 || externalShared,
+                "flexbal_dev EP32 200B requires prequantized shared dY, X.T and dY.T");
+#endif
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);
 #ifdef DEEPEP_MEGAMOE_UDMA

@@ -185,8 +185,11 @@ def _mxfp8_saved_roundtrip(value):
         raise ValueError("MXFP8 saved-state baseline requires last dimension % 32 == 0")
     blocks = value.reshape(-1, value.shape[-1] // 32, 32)
     maximum = blocks.float().abs().amax(dim=-1, keepdim=True)
-    biased = maximum.contiguous().view(torch.int32) >> 23
-    code = torch.where(biased == 255, 255, (biased - 8).clamp_min(0))
+    bits = maximum.contiguous().view(torch.int32)
+    raw_biased = bits >> 23
+    # Match device ceil(log2(amax / 448)): 448 = 1.75 * 2^8 (FP32 mantissa 0x600000).
+    ceiled_biased = (bits + 0x001FFFFF) >> 23
+    code = torch.where(raw_biased == 255, 255, (ceiled_biased - 8).clamp_min(0))
     scale = _decode_e8m0(code)
     # E8M0 code zero is the NPU multiplier floor, including tiny normal BF16 groups.
     inverse_code = torch.where(code == 255, 255, 254 - code)

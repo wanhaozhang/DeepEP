@@ -20,6 +20,9 @@ def parser():
     p.add_argument("--ep", type=int, choices=EPS, default=32)
     p.add_argument("--tokens", type=int, choices=(4096, 8192), default=4096)
     p.add_argument("--expert-per-rank", type=int, help="override routed experts per rank (1..128), routed plan/run only")
+    p.add_argument("--hidden", type=int, help="override H for a routed plan/run, multiple of 256")
+    p.add_argument("--node-id", choices=("hostname", "hccl-ip"), default="hostname")
+    p.add_argument("--gloo-store", help="optional new shared FileStore path for this run")
     p.add_argument("--rank", type=int, help="plan a single destination; default covers every rank")
     p.add_argument(
         "--routing",
@@ -71,7 +74,9 @@ def parser():
 def cases(args):
     if args.action == "matrix" and args.expert_per_rank is not None:
         raise ValueError("matrix uses the preset global expert counts")
-    s = Shape(args.model, args.ep, args.tokens, args.expert_per_rank)
+    if args.action == "matrix" and args.hidden is not None:
+        raise ValueError("matrix uses preset hidden dimensions")
+    s = Shape(args.model, args.ep, args.tokens, args.expert_per_rank, args.hidden)
     c = Case(
         s,
         tuple(args.stages.split(",")),
@@ -166,6 +171,9 @@ def inputs(args, configs):
         ranks_per_node=8,
         source_sha256={f.name: sha256(f.read_bytes()).hexdigest() for f in sorted(Path(__file__).parent.glob("*.py"))},
     )
+    if c.shape.hidden is None:
+        for cfg in meta["configs"]:
+            del cfg["shape"]["hidden"]
     if c.shape.expert_per_rank is None:
         for cfg in meta["configs"]:
             del cfg["shape"]["expert_per_rank"]  # Preserve the original commbench/1 preset shape.
@@ -225,6 +233,8 @@ def describe(c, routes, timing, rank):
 def main():
     p = parser()
     args = p.parse_args()
+    if args.action != "run" and (args.node_id != "hostname" or args.gloo_store is not None):
+        p.error("--node-id and --gloo-store are for run only")
     if args.action == "matrix":
         if args.routes or args.timing or args.rank is not None:
             p.error("matrix uses generated routes at rank 0 for every shape")

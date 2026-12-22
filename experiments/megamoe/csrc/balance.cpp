@@ -14,8 +14,10 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
+#ifndef DEEPEP_MEGAMOE_MOONEP_ONLY
 extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
                                      int32_t home, int32_t capacity);
+#endif
 
 extern "C" void moonep_rank_budget_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
@@ -30,9 +32,8 @@ namespace {
 void CheckDimensions(int64_t world, int64_t hidden, int64_t intermediate, int64_t home, int64_t replicas)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world), "FlexBal requires EP in [2, 128]");
-    TORCH_CHECK(home > 0 && home <= MegaMoeBalance::kMaxHomeExperts && replicas >= 0 &&
-                    replicas <= MegaMoeBalance::kMaxReplicaSlots,
-                "FlexBal requires 1..32 home experts and 0..32 replica slots");
+    TORCH_CHECK(MegaMoeBalance::FitsBalanceSlots(world, home, replicas),
+                "Unsupported FlexBal home/replica slot layout");
     TORCH_CHECK(hidden > 0 && hidden <= 131072 && hidden % 256 == 0 && intermediate > 0 &&
                     intermediate <= 131072 && intermediate % 256 == 0,
                 "FlexBal H and F must be multiples of 256 in [256,131072]");
@@ -58,7 +59,7 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
 int64_t rank_planner_window_size(int64_t world, int64_t home_experts)
 {
     TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world) &&
-                    home_experts > 0 && home_experts <= MegaMoeBalance::kMaxHomeExperts,
+                    MegaMoeBalance::FitsBalanceSlots(world, home_experts, home_experts),
                 "Invalid FlexBal rank planner layout");
     return MegaMoeBalance::RankWindow(world, home_experts).bytes;
 }
@@ -117,6 +118,7 @@ void BalancePlan::Record(const torch::Tensor& tensor) const
     c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), c10_npu::getCurrentNPUStream());
 }
 
+#ifndef DEEPEP_MEGAMOE_MOONEP_ONLY
 std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor counts, int64_t capacity)
 {
     CheckAlive();
@@ -132,6 +134,7 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
     Record(counts);
     return {destinations, copies};
 }
+#endif
 
 void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns, int32_t planner_mode,
                                       bool locality_quota, bool fp32_dw, bool has_shared)

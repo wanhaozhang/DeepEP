@@ -20,10 +20,14 @@ class Shape:
     ep: int
     tokens: int = 4096
     expert_per_rank: int | None = None
+    hidden: int | None = None
 
     def __post_init__(self):
         if self.name not in MODELS or self.ep not in EPS or self.tokens not in (4096, 8192):
             raise ValueError("expected p1/p2small, EP 16/32/64/128, M 4096/8192")
+        h = self.hidden
+        if h is not None and (type(h) is not int or not 1024 <= h <= 8192 or h % TILE):
+            raise ValueError("hidden must be a multiple of 256 in [1024,8192]")
         local = self.expert_per_rank
         # Quantized host plan accepts 1..128 local experts. All global IDs then fit uint16.
         if local is not None and (type(local) is not int or not 1 <= local <= 128):
@@ -32,7 +36,7 @@ class Shape:
     @property
     def dims(self):
         h, f, k, _ = MODELS[self.name]
-        return h, f, k, self.ep * self.experts
+        return self.hidden or h, f, k, self.ep * self.experts
 
     @property
     def experts(self):
@@ -78,7 +82,12 @@ class Shape:
         if stage in ("combine", "dx"):
             return 2 * h, 0
         if stage == "dispatch":
-            return {3584: 3744, 7168: 7424}[h], 0
+            # GM transfer bytes, not the 128-byte local staging stride.
+            # MX E8M0 groups of 32 plus one aligned FP32 TopK vector.
+            def aligned(n):
+                return (n + 31) // 32 * 32
+
+            return h + aligned(h // 32) + aligned(4 * self.dims[2]), 0
         raise ValueError(f"unknown stage {stage}")
 
 

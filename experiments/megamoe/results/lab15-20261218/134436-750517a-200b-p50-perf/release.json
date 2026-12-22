@@ -1,0 +1,128 @@
+{
+  "perf": {
+    "lab15-5": {
+      "container_removed": true,
+      "job_exit": 0,
+      "released": true,
+      "snapshot": {
+        "fuser_pids": [],
+        "idle": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "npu_pids": [],
+        "npu_processes": {},
+        "ok": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "reserved": {}
+      }
+    },
+    "lab15-6": {
+      "container_removed": true,
+      "job_exit": 0,
+      "released": true,
+      "snapshot": {
+        "fuser_pids": [],
+        "idle": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "npu_pids": [],
+        "npu_processes": {},
+        "ok": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "reserved": {}
+      }
+    },
+    "lab15-7": {
+      "container_removed": true,
+      "job_exit": 0,
+      "released": true,
+      "snapshot": {
+        "fuser_pids": [],
+        "idle": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "npu_pids": [],
+        "npu_processes": {},
+        "ok": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "reserved": {}
+      }
+    },
+    "lab15-8": {
+      "container_removed": true,
+      "job_exit": 0,
+      "released": true,
+      "snapshot": {
+        "fuser_pids": [],
+        "idle": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "npu_pids": [],
+        "npu_processes": {},
+        "ok": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7"
+        ],
+        "reserved": {}
+      }
+    }
+  }
+}

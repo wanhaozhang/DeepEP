@@ -215,7 +215,7 @@ def complete_report(a):
 
     run, kind = Path(a["run"]), a["kind"]
     if (kind not in ("perf", "timer") or run.parent != Path(a["root"]) / "results"
-            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p(?:50|90)-[0-9a-f]{16}", run.name)
+            or not re.fullmatch(r"\d{8}T\d{6}Z-ep32-p(?:50|90)(?:-(?:200b|1t))?-[0-9a-f]{16}", run.name)
             or run.name.rsplit("-", 1)[1] != a["token"]):
         return False
     raw = run / kind / "raw"
@@ -226,6 +226,7 @@ def complete_report(a):
         guard, ranks = report["guard"], report["ranks"]
         config = phase_config(lock, kind)
         if (any(a[key] != lock[key] for key in ("nodes", "image", "pipeline", "planner", "bwd_qp4", "bwd_w1_mte"))
+                or a.get("automatic_transport", False) != lock.get("automatic_transport", False)
                 or any(a.get(k, False) != lock.get(k, False) for k in (*EXTRA_BWD_FLAGS, *FWD_FLAGS))
                 or job["kind"] != kind or job["release"] != a["release"] or not sha_id(job["wheel_sha256"])
                 or report["wheel_sha256"] != job["wheel_sha256"] or report["source"] != source_id(lock)
@@ -340,6 +341,20 @@ def docker_args(a, name):
     payload = run + "/payload"
     phase = run + "/" + kind
     node = a["node"]
+    # Explicit zeroes also disable the compiled defaults. Avoid all per-stage
+    # overrides for the automatic FP32 policy, including its high UDMA bits.
+    keys = () if a.get("automatic_transport") else (
+        "bwd_qp4", "bwd_w1_mte", "fwd_frontload", "fwd_shared_early",
+        "bwd_dp_overlap", "fwd_burst8", "bwd_tail_x", "fwd_route_split",
+        "bwd_owner_prefetch", "fwd_gmm2_lag2", "bwd_dp_handoff", "fwd_save_batch",
+        "fwd_peer_cut", "fwd_guest_prefix", "fwd_final_packed", "bwd_grad_first",
+        "bwd_packed_partials", "bwd_dx_wide", "bwd_hp_pipe", "bwd_owner_balance",
+        "fwd_meta_batch", "fwd_fix_carry", "fwd_fold_cutoff", "bwd_dy_pipe",
+        "bwd_guest_pipe", "bwd_owner_sum", "bwd_dx_32", "fwd_defer_quiet",
+        "bwd_owner_dp", "bwd_owner_fold",
+    )
+    tuning = [item for key in keys for item in ("-e", "DEEPEP_MEGAMOE_FLEXBAL_" + key.upper() + "="
+                                               + str(int(a.get(key, False))))]
     return ["docker", "run", "--rm", "--name", name, "--label", "ep32.p50=" + a["token"],
             "--log-driver", "none", "--user", "{}:{}".format(os.getuid(), os.getgid()),
             "--group-add", "1000", "--group-add", str(a["group"]), "--tmpfs", "/tmp:rw,exec,size=16g",
@@ -350,36 +365,7 @@ def docker_args(a, name):
             "-v", "/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro", "-e", "HOME=/tmp", "-e", "P50_NODE=" + node,
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_PIPELINE=" + a["pipeline"],
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_PLANNER=" + a["planner"],
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_QP4=" + str(int(a["bwd_qp4"])),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_W1_MTE=" + str(int(a["bwd_w1_mte"])),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FRONTLOAD=" + str(int(a.get("fwd_frontload", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SHARED_EARLY=" + str(int(a.get("fwd_shared_early", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_OVERLAP=" + str(int(a.get("bwd_dp_overlap", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_BURST8=" + str(int(a.get("fwd_burst8", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_TAIL_X=" + str(int(a.get("bwd_tail_x", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_ROUTE_SPLIT=" + str(int(a.get("fwd_route_split", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_PREFETCH=" + str(int(a.get("bwd_owner_prefetch", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_GMM2_LAG2=" + str(int(a.get("fwd_gmm2_lag2", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DP_HANDOFF=" + str(int(a.get("bwd_dp_handoff", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_SAVE_BATCH=" + str(int(a.get("fwd_save_batch", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_PEER_CUT=" + str(int(a.get("fwd_peer_cut", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_GUEST_PREFIX=" + str(int(a.get("fwd_guest_prefix", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FINAL_PACKED=" + str(int(a.get("fwd_final_packed", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_GRAD_FIRST=" + str(int(a.get("bwd_grad_first", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_PACKED_PARTIALS=" + str(int(a.get("bwd_packed_partials", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_WIDE=" + str(int(a.get("bwd_dx_wide", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_HP_PIPE=" + str(int(a.get("bwd_hp_pipe", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_BALANCE=" + str(int(a.get("bwd_owner_balance", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_META_BATCH=" + str(int(a.get("fwd_meta_batch", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FIX_CARRY=" + str(int(a.get("fwd_fix_carry", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_FOLD_CUTOFF=" + str(int(a.get("fwd_fold_cutoff", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DY_PIPE=" + str(int(a.get("bwd_dy_pipe", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_GUEST_PIPE=" + str(int(a.get("bwd_guest_pipe", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_SUM=" + str(int(a.get("bwd_owner_sum", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_DX_32=" + str(int(a.get("bwd_dx_32", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_FWD_DEFER_QUIET=" + str(int(a.get("fwd_defer_quiet", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_DP=" + str(int(a.get("bwd_owner_dp", False))),
-            "-e", "DEEPEP_MEGAMOE_FLEXBAL_BWD_OWNER_FOLD=" + str(int(a.get("bwd_owner_fold", False))),
+            *tuning,
             "-e", "DEEPEP_MEGAMOE_FLEXBAL_DIAGNOSTIC=none", "--entrypoint", "/usr/bin/timeout"]
 
 

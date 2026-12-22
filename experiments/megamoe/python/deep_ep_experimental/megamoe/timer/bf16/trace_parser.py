@@ -52,9 +52,11 @@ _TASKS = {
     0x426f: "DP_INPUT_WAIT", 0x4270: "DX_QUIET_REPLAY", 0x4271: "DX_QUIET_CAPACITY",
     0x4272: "DX_QUIET_EVICT", 0x4273: "DX_QUIET_PAGE", 0x4274: "DX_QUIET_TAIL",
     0x4275: "DW2_STRIPE", 0x4276: "HP_STRIPE_READY", 0x4277: "DZ_TOKEN_READY",
+    0x4280: "X_WORKER_RELEASE", 0x4281: "DW1_PROBES", 0x4282: "X_STRIPE_RELEASE",
+    0x4283: "DW1_PUBLISH", 0x4284: "DW2_PUBLISH",
     0x4403: "DP_EARLY_PAGE", 0x4404: "DP_PRODUCTS_REDUCE", 0x4405: "DP_SEND_BATCH",
     0x4501: "OWNER_POLL", 0x4502: "OWNER_EARLY", 0x4503: "OWNER_HANDOFF_WAIT",
-    0x4504: "OWNER_ASSIST",
+    0x4504: "OWNER_ASSIST", 0x4506: "OWNER_DW1_READY", 0x4507: "OWNER_DW2_READY",
 }
 
 
@@ -155,6 +157,13 @@ def decode(path, rank):
             elif revision and phase == "backward" and task.get("task_flags") in _TASKS:
                 tag = task["task_flags"]
                 name = name[:3] + "_BW_" + _TASKS[tag]
+                if tag == 0x4281:
+                    task.update(coordinate_system="cube_counters", x_blocked_slots=task["row_start"],
+                                dz_blocked_tiles=task["k_count"], stripe_borrows=task["n_count"])
+                if tag == 0x4282:
+                    task.update(coordinate_system="x_panels", panels=task["row_count"], target=task["k_count"])
+                if tag == 0x4280:
+                    task.update(coordinate_system="vector_worker", worker=task["row_start"])
                 if 0x4270 <= tag <= 0x4274:
                     task.update(retired_rows=task["row_count"], outstanding_rows=task["k_count"])
             if name == "AIV_SWIGLU" and task.get("task_flags") == 0x1000:

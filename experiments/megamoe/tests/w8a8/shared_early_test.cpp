@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 #include "shared_early_ub.hpp"
+#include "kernels/mega_moe/common/mega_moe_flexbal_training.hpp"
 
 #define __gm__
 #define __ubuf__
@@ -36,15 +37,26 @@ static float fp(bfloat16_t b)
     return f;
 }
 namespace Reg {
+static const bfloat16_t* lastLoad;
+static uint32_t pairedLoads;
 enum class LoadDist { DIST_UNPACK_B16 };
 enum class StoreDist { DIST_PACK_B32 };
 enum class MaskPattern { ALL };
 template<class T> using RegTensor = std::array<T, 64>;
 template<class, MaskPattern> constexpr int CreateMask() { return 64; }
 template<class T, LoadDist>
-void DataCopy(RegTensor<T>& dst, const T* src) { std::copy_n(src, 64, dst.data()); }
+void DataCopy(RegTensor<T>& dst, const T* src)
+{
+    if (lastLoad && src == lastLoad + 64) ++pairedLoads;
+    lastLoad = src;
+    std::copy_n(src, 64, dst.data());
+}
 template<class T, StoreDist>
-void DataCopy(T* dst, const RegTensor<T>& src, int n) { std::copy_n(src.data(), n, dst); }
+void DataCopy(T* dst, const RegTensor<T>& src, int n)
+{
+    lastLoad = nullptr;
+    std::copy_n(src.data(), n, dst);
+}
 template<class T, class U, int Mode>
 void Cast(RegTensor<T>& dst, const RegTensor<U>& src, int n)
 {
@@ -190,7 +202,7 @@ template<class T> void DataCopy(GlobalTensor<T> dst, LocalTensor<T> src, uint32_
 }
 struct Job { uint32_t jobIndex, totalJobs; };
 struct TokenUnpermuteConfig { Job job; uint32_t sharedDownRows; int32_t* sharedDownReady; bfloat16_t* sharedOutput; };
-struct MoeStageCommonConfig { uint32_t tokenNum, topK, tokenHiddenDim; };
+struct MoeStageCommonConfig { uint32_t tokenNum, topK, tokenHiddenDim, worldSize, gmm1OutputDim; };
 struct Params { struct { bfloat16_t* combineSendPtr; } peermemInfo; bfloat16_t* y2GmAddr; };
 struct Range { uint32_t start, count; };
 Range TilingByJobContext(uint32_t n, uint32_t worker, uint32_t workers, uint32_t align)
@@ -214,6 +226,19 @@ static void inputs()
     };
     for (auto& v : route) v = input();
     for (auto& v : shared) v = input();
+    // Exercise both halves and the last pair. Seeding with +0 loses -0,
+    // while summing routes 0 and 2 before route 1 changes cancellation.
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c : {0U, 64U, H - 128U, H - 64U}) {
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t at = (r * K + k) * H + c;
+                route[at] = bf(-0.f);
+                route[at + 1] = bf(k == 0 ? 0x1p26f : k == 1 ? 1.f : k == 2 ? -0x1p26f : 0.f);
+            }
+            shared[r * H + c] = bf(-0.f);
+            shared[r * H + c + 1] = bf(0.f);
+        }
+    }
     unsigned rounded = 0;
     for (uint32_t i = 0; i < rows * H; ++i) {
         uint32_t at = i / H * K * H + i % H;
@@ -226,7 +251,7 @@ static void inputs()
 }
 
 static void trial(uint32_t tokens, uint32_t worker, uint32_t workers, int32_t missing, bool enable,
-                  uint32_t begin = 0, uint32_t count = 0)
+                  uint32_t begin = 0, uint32_t count = 0, uint32_t world = 32U)
 {
     explicitRange = count != 0;
     const auto range = explicitRange ? Range{begin, count} : TilingByJobContext(tokens, worker, workers, 1U);
@@ -237,25 +262,29 @@ static void trial(uint32_t tokens, uint32_t worker, uint32_t workers, int32_t mi
     std::fill(ub.begin(), ub.end(), 0x7fc1);
     std::fill_n(counters, Groups * INT_CACHELINE, -1);
     reads = sharedReads = stores = barriers = highWater = 0;
-    uint32_t expectedBarriers = 0;
+    Reg::pairedLoads = 0;
+    uint32_t expectedBarriers = 0, suffix = rows;
     for (uint32_t t = first; t < first + rows;) {
         const uint32_t g = t / 256U;
         const uint32_t end = std::min((g + 1U) * 256U, first + rows);
         const bool probe = enable && !explicitRange && prefixLimit && end - t >= prefixLimit && columns >= 4;
         const uint32_t prefix = probe && missing >= 4 ? prefixLimit : 0U;
+        suffix -= prefix;
         groups[g] = {(t - first) * H, prefix, probe, false, false};
         counters[g * INT_CACHELINE] = std::max(0, int(columns) - missing);
         expectedBarriers += 1 + (prefix != 0);
         t = end;
     }
     TokenUnpermuteConfig config{{worker, workers}, 256, counters, shared.data()};
-    MoeStageCommonConfig common{tokens, K, H};
+    MoeStageCommonConfig common{tokens, K, H, world, H == 3584 ? 3584U : 5120U};
     Params params{{route.data()}, output.data()};
     if (explicitRange)
         MegaMoeImpl::UnpermuteW8A8Packed(config, common, params, begin, count);
     else
         MegaMoeImpl::UnpermuteFinalPacked(config, common, params, worker, enable);
     assert(reads == rows * H && sharedReads == reads && stores == reads && output == reference && !writePending);
+    const bool paired = world == 32 && tokens == 4096 && K == 8 && H == 3584;
+    assert(Reg::pairedLoads == (paired ? suffix * 28U * 9U : 0U));
     assert(explicitRange || barriers == expectedBarriers);
     assert(highWater <= Capacity);
     for (auto& event : credits) for (bool bit : event) assert(!bit);
@@ -294,6 +323,7 @@ int main()
     shape(4096, 7);
     shape(768, 8);   // fewer than four Shared Down columns
     shape(3584, 8);
+    trial(4096, 0, 64, 0, true, 0, 0, 16);
     for (uint32_t worker = 0; worker < 64; ++worker)
         trial(4096, worker, 64, int(worker % 15U), true);
 }

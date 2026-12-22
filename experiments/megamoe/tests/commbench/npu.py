@@ -18,6 +18,34 @@ from .verify import aggregate, check_plan, chunks, POISON
 PTR, U32, SIZE = C.c_void_p, C.c_uint32, C.c_size_t
 
 
+def node_identity(source):
+    if source == "hostname":
+        return socket.gethostname()
+    from ipaddress import ip_address
+
+    return str(ip_address(os.environ["HCCL_IF_IP"]))
+
+
+def validate_nodes(hosts, ep):
+    if len(hosts) != ep or len(set(hosts)) != ep // 8 or any(
+        host != hosts[i // 8 * 8] for i, host in enumerate(hosts)
+    ):
+        raise ValueError("unexpected rank placement, need eight consecutive ranks on each host")
+    return hosts[::8]
+
+
+def init_gloo(dist, rank, ep, store):
+    kwargs = {}
+    if store is not None:
+        path = Path(store)
+        if not path.is_absolute() or not path.parent.is_dir():
+            raise ValueError("--gloo-store needs an absolute path in a shared directory")
+        # All ranks open the same file concurrently. Existence does not imply
+        # staleness. The launcher must supply a fresh path per invocation.
+        kwargs.update(store=dist.FileStore(str(path), ep), rank=rank, world_size=ep)
+    dist.init_process_group("gloo", timeout=timedelta(seconds=3600), **kwargs)
+
+
 def check(status):
     if status:
         raise RuntimeError(f"ACL/launch status={status}")
@@ -153,7 +181,10 @@ def run(args, programs, metadata):
         raise ValueError("check QP count or device clock")
     torch.npu.set_device(rank % 8)
     torch.set_num_threads(1)
-    dist.init_process_group("gloo", timeout=timedelta(seconds=3600))
+    host = node_identity(args.node_id)
+    init_gloo(dist, rank, ep, args.gloo_store)
+    metadata["node_id_source"] = args.node_id
+    metadata["gloo_store"] = "file" if args.gloo_store is not None else "env"
     runtime = dev = None
     try:
         native = package.require_native("MegaMoE")
@@ -190,13 +221,11 @@ def run(args, programs, metadata):
         cap = (cap + 2097151) // 2097152 * 2097152
         fingerprints = [None] * ep
         ident = sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
-        dist.all_gather_object(fingerprints, (ident, cap, socket.gethostname()))
+        dist.all_gather_object(fingerprints, (ident, cap, host))
         if len({record[:2] for record in fingerprints}) != 1:
             raise ValueError("rank case, routing, probe or runtime mismatch")
         hosts = [record[2] for record in fingerprints]
-        if len(set(hosts)) != ep // 8 or any(host != hosts[i // 8 * 8] for i, host in enumerate(hosts)):
-            raise ValueError("unexpected rank placement, need eight consecutive ranks on each host")
-        metadata["hosts_in_rank_order"] = hosts[::8]
+        metadata["hosts_in_rank_order"] = validate_nodes(hosts, ep)
         runtime = native.create_megamoe_runtime(
             rank,
             ep,

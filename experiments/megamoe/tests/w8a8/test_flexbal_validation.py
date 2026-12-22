@@ -69,7 +69,7 @@ def test_flexbal_forward_addresses_are_invocation_local(monkeypatch):
     launches = []
     for pair in (first, second):
         placement = SimpleNamespace(uses_physical=True, mapping=object())
-        placement._forward_addresses = op._require_symmetric_weights(owner, pair)
+        _, placement._forward_addresses = op._require_symmetric_weights(owner, pair)
         launches.append((pair, placement))
     for pair, placement in reversed(launches):
         op._execution_weights(owner, pair[0].forward_pair, pair[1].forward_pair, placement, allocations, direct_home=True)

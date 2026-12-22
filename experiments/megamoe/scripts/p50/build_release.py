@@ -63,11 +63,16 @@ def render(base, kind, candidate, bundle_hash):
     for legacy in ("DEEPEP_MEGAMOE_BENCH_LAUNCH_BARRIER=ON ", 'meta["megamoe"]["bench_launch_barrier"] and '):
         require(script.count(legacy) == 1, "Unexpected launch barrier template")
         script = script.replace(legacy, "")
-    script = script.replace("DEEPEP_MEGAMOE_TIMER_DETAIL=OFF", "DEEPEP_MEGAMOE_TIMER_DETAIL=" + detail)
+    mode = candidate.get("build_mode", "full")
+    require(mode in ("flexbal_dev", "flexbal_train", "w8a8_train", "train", "full"),
+            "P50 requires a W8A8 training build")
+    script = script.replace("DEEPEP_MEGAMOE_TIMER_DETAIL=OFF",
+                            f"DEEPEP_MEGAMOE_TIMER_DETAIL={detail}\nexport DEEPEP_MEGAMOE_BUILD_MODE={mode}")
     script = script.replace(
         'and not meta["megamoe"]["timer_detail"]',
         f'and meta["megamoe"]["timer_detail"] == {expected}\n'
-        f'assert bool(_C.timer_detail_enabled) == {expected}',
+        f'assert bool(_C.timer_detail_enabled) == {expected}\n'
+        f'assert _C.build_mode == meta["megamoe"]["build_mode"] == "{mode}"',
     )
     files["build/candidate.sh"] = script.encode()
     dependencies = [line for line in files["build-dependencies.sha256"].decode().splitlines()
@@ -97,7 +102,8 @@ def verify(folder, kind, candidate, files):
     expected = proof["wheel_sha256"] + "  " + wheel.relative_to(folder).as_posix()
     require((wheels / "SHA256SUMS").read_text().strip() == expected, "Wheel manifest mismatch")
     meta = proof["build"]["megamoe"]
-    require(meta["timer"] is (kind == "timer")
+    require(meta["build_mode"] == candidate.get("build_mode", "full")
+            and meta["timer"] is (kind == "timer")
             and meta["timer_detail"] is (kind == "timer" and candidate.get("timer_detail", True))
             and meta["udma"] is True, "Invalid wheel build mode")
     payload = proof["native_payload"]

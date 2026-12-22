@@ -46,6 +46,54 @@ def operands(monkeypatch):
     return x, w1, w2, torch.ones_like(x)
 
 
+def test_unclipped_shared_mx_gradient_rounding(operands, monkeypatch):
+    import runpy
+    from pathlib import Path
+
+    # A one-hot X isolates each gradient in dW1. Extra W1 columns copy
+    # those same dGate/dUp elements into distinct dX coordinates.
+    x, w1, w2, dy = operands
+    gate, up = w1[0, :, 0].chunk(2)
+    gate[:4] = torch.tensor([4.09375, -0.09912109375, -0.7578125, 0.0341796875])
+    up[:4] = torch.tensor([-0.734375, 0.46484375, 1.0, 0.3125])
+    dy[0, :4] = torch.tensor([-2.4375, -2.09375, 0.77734375, -0.408203125])
+    w1[0, :4, 1:5] = w1[0, 32:36, 5:9] = torch.eye(4, dtype=x.dtype)
+    options = dict(weight_grad_dtype=torch.bfloat16, dx_mode="merged", save_mode="bf16")
+    oracle = mx.run_shared_mx_reference(x, w1, w2, dy, 0, **options)
+    _, dx, dw1, _ = oracle
+    g, u, dh = gate.float(), up.float(), dy[0].float()
+    sig = 1.0 / (1.0 + torch.exp(-g))
+    dg = ((1.0 + (1.0 - sig) * g) * sig) * u * dh
+    du = (dh * g) * sig
+    expected = torch.cat((dg[:2], du[2:4])).bfloat16()
+    assert torch.equal(dx[0, [1, 2, 7, 8]], expected)
+    assert torch.equal(dw1[0, [0, 1, 34, 35], 0], expected)
+
+    # The benchmark loads its own adapter against frozen source releases.
+    bench = Path(__file__).resolve().parents[2] / "scripts" / "p50"
+    monkeypatch.syspath_prepend(str(bench))
+    adapter = runpy.run_path(str(bench / "worker.py"))["shared_mx_activation"]
+    calls = []
+
+    def swiglu_grad(dh, z, dim):
+        assert dh.is_contiguous() and z.is_contiguous() and dim == -1
+        assert dh.dtype == z.dtype == torch.float32
+        assert torch.equal(dh, dy.float()) and torch.equal(z, w1[0, :, 0][None].float())
+        calls.append(dim)
+        g, u = z.chunk(2, dim=-1)
+        sig = torch.ones_like(g) / (1.0 + torch.exp(-g))
+        return torch.cat(((1.0 + (1.0 - sig) * g) * (sig * dh) * u, (sig * dh) * g), dim=-1)
+
+    monkeypatch.setattr(torch.ops.npu, "npu_swiglu_backward", swiglu_grad, raising=False)
+    frozen = mx.run_shared_mx_reference(x, w1, w2, dy, 0, backward_activation=adapter, **options)
+    assert calls == [-1]
+    legacy = torch.tensor([1.8828125, -0.439453125, -0.1884765625, -0.007080078125], dtype=x.dtype)
+    assert torch.equal(frozen[1][0, [1, 2, 7, 8]], legacy)
+    assert torch.equal(frozen[2][0, [0, 1, 34, 35], 0], legacy)
+    assert not torch.equal(legacy, expected)
+    assert torch.equal(oracle[0], frozen[0]) and torch.equal(oracle[3], frozen[3])
+
+
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
 @pytest.mark.parametrize("limit,decoded", [(1.03125, 1.0), (1.0859375, 1.125)])
 def test_shared_clipping_uses_raw_decisions_and_decoded_hp(operands, precision, limit, decoded):
@@ -93,6 +141,20 @@ def test_shared_clipping_uses_raw_decisions_and_decoded_hp(operands, precision, 
     assert torch.equal(dx, expected_dx.bfloat16())
     expected_hp = activate(g, u).bfloat16()
     assert torch.equal(dw2[0], expected_hp.expand(32, -1).to(dw2.dtype))
+
+
+@pytest.mark.parametrize("limit", [0.0, 10.0])
+def test_routed_rounds_h_before_weighting_and_dp(operands, limit):
+    x, w1, w2, dy = operands
+    gate, up = w1[0, :, 0].chunk(2)
+    gate.fill_(3.0625)
+    up.fill_(2.375)
+    inputs = dict(x=x, w1=w1, w2=w2, dy=dy, ids=torch.zeros(1, 1, dtype=torch.int32), p=torch.full((1, 1), 0.37890625))
+    result = mx.run_reference(inputs, "cpu", 0, "bf16", swiglu_limit=limit)
+    route = result["routes"][0]
+    assert (route["y"] == 2.625).all()
+    assert (result["dw2"] == 2.625).all()
+    assert route["dp"].item() == 32 * 6.9375
 
 
 def test_routed_bf16_matches_recompute_without_mxfp8_roundtrip(operands):

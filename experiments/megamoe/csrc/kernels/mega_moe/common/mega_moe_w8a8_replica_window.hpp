@@ -100,6 +100,16 @@ struct ForwardReplicaPrefixes {
     }
 };
 
+// Limit the policy to fused EP32 200B with eight ranks per node and eight
+// homes per rank. Every weight QP must use the same cuts for ForwardReplicaSlice.
+MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaShortNode(
+    bool fused, uint32_t world, uint32_t rank, uint32_t ranksPerNode, uint32_t home,
+    uint32_t slots, uint32_t hidden, uint32_t ffn)
+{
+    return fused && world == 32U && ranksPerNode == 8U && home == 8U && slots == 16U &&
+           hidden == 3584U && ffn == 1792U ? rank / 8U : UINT32_MAX;
+}
+
 // Private to one AIV1 weight QP. Only one (slot, projection) can be in
 // flight. Its expert stays pinned until the last W2 stripe has retired.
 struct ForwardReplicaWindow {
@@ -126,7 +136,8 @@ struct ForwardReplicaWindow {
     template <class Lookup, class Submit, class Retire>
     MEGAMOE_REPLICA_WINDOW_HD inline void Advance(bool beforeDispatch, uint32_t endSlot, uint32_t endRow,
                                                   uint32_t slots, uint32_t ffn, uint32_t hidden,
-                                                  Lookup lookup, Submit submit, Retire retire)
+                                                  Lookup lookup, Submit submit, Retire retire,
+                                                  uint32_t shortNode = UINT32_MAX)
     {
         while (slot < slots) {
             if (expert < 0) {
@@ -159,7 +170,10 @@ struct ForwardReplicaWindow {
 
             // At H=2F, a W1 stripe includes Gate and Up, so two W1 stripes
             // and eight W2 stripes carry equal data and scale bytes.
-            const uint32_t step = (matrix ? 8U : 2U) * 256U;
+            // Halve both lookahead payloads for a same-node owner. The
+            // required tail above still completes in the consuming wave.
+            const bool local = static_cast<uint32_t>(expert) / (8U * 8U) == shortNode;
+            const uint32_t step = (matrix ? 4U : 1U) * (local ? 1U : 2U) * kForwardReplicaStripe;
             const uint32_t end = rows - issued < step ? rows : issued + step;
             submit(slot, expert, matrix, issued, end);
             issued = end;

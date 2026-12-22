@@ -22,6 +22,48 @@ HERE = Path(__file__).resolve().parent
 
 
 class Replay(unittest.TestCase):
+    def test_hidden_override(self):
+        args = parser().parse_args(["plan", "--hidden", "4096", "--stages", "dispatch,combine,x,dy,dx"])
+        configs = cases(args)
+        routes, _, meta = inputs(args, configs)
+        s = routes.shape
+        self.assertEqual(Shape(**meta["configs"][0]["shape"]), s)
+        self.assertEqual(s.dims, (4096, 1792, 8, 256))
+        self.assertEqual(routes.digest, Routes(Shape("p2small", 32), "balanced").digest)
+        self.assertEqual([s.widths(k) for k in ("dispatch", "combine", "x", "dy", "dx")],
+                         [(4256, 0), (8192, 0), (4096, 128), (4096, 128), (8192, 0)])
+        check_plan(Program(configs[0], 0, routes))
+        for h in (0, 999, 1152, 8448, True):
+            with self.assertRaises(ValueError):
+                Shape("p2small", 32, hidden=h)
+        with self.assertRaises(ValueError):
+            Case(s, pipe_layout="unpack")
+        with self.assertRaises(ValueError):
+            Case(Shape("p1", 32, hidden=8192), ("x",), x_source_bands=True, mx_packed=True, mx_unpack=True)
+        with self.assertRaises(ValueError):
+            Case(s, raw_bytes=1024)
+
+    def test_rendezvous(self):
+        from unittest.mock import Mock
+        from .npu import init_gloo, node_identity, validate_nodes
+
+        dist = Mock()
+        init_gloo(dist, 3, 16, None)
+        dist.FileStore.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "gloo")
+            init_gloo(dist, 3, 16, path)
+            dist.FileStore.assert_called_once_with(path, 16)
+            self.assertEqual(dist.init_process_group.call_args.kwargs["rank"], 3)
+        with self.assertRaises(ValueError):
+            init_gloo(dist, 3, 16, "./not-shared")
+        with patch.dict(os.environ, HCCL_IF_IP="192.0.2.1"):
+            self.assertEqual(node_identity("hccl-ip"), "192.0.2.1")
+        self.assertEqual(validate_nodes(["a"] * 8 + ["b"] * 8, 16), ["a", "b"])
+        for hosts in (["a"] * 16, ["a", "b"] * 8):
+            with self.assertRaises(ValueError):
+                validate_nodes(hosts, 16)
+
     def test_local_expert_override(self):
         argv = ["plan", "--model", "p1", "--ep", "32"]
         args = parser().parse_args(argv)

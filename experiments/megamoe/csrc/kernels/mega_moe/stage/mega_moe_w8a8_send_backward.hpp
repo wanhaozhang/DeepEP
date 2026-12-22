@@ -53,6 +53,14 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
     const uint32_t traceColumn = a.balanceMap ? col : UINT32_MAX;
     const uint32_t traceWidth = a.balanceMap ? columns : 0;
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes + colBytes);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    // ComputeFlexDp retires both slots and skips prefetch at a dX poll.
+    // Submit copies the descriptors to SQ before EVENT_ID3 is reused.
+    constexpr uint32_t wqeBase = 136U * 1024U;
+    static_assert(wqeBase + MegaMoeUrma::indexedPutBurstRows * 64U <= 140288U);
+    const bool burst16 = rows > 8U && (UsesDxTeam16() || UsesDxTeamBurst());
+    const uint32_t wqeRows = burst16 ? MegaMoeUrma::indexedPutBurstRows : 8U;
+#endif
     // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
     const uint32_t mapChunkCap = (4096U / (a.mapStride * 4U)) > 0U ? (4096U / (a.mapStride * 4U)) : 1U;
     LocalTensor<int32_t> dxMaps{TPosition::VECIN, 220U * 1024U, 1024U};
@@ -100,13 +108,13 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 auto& window = pendingDx_[slot];
                 if (peers == 1U || window.rows + span > FlexDxPeers::Limit(peers))
                     RetireDxWindow(window, PeerCapacity);
-                LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
+                LocalTensor<uint8_t> wqe{TPosition::VECIN, wqeBase, wqeRows * 64U};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, traceColumn, 256, 256, 0, traceWidth, 0x4230, target);
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result + colBytes), src + uint64_t(gFirst) * rowBytes,
                                                    span, rowBytes, sendBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); });
+                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); }, wqeRows);
 #ifdef DEEPEP_MEGAMOE_TIMER
                 if (window.rows == 0) {
                     window.expert = expert;
@@ -259,7 +267,7 @@ __aicore__ inline void FusedTrain::SendFlexDpRows(uint32_t rows, LocalTensor<flo
     LocalTensor<int32_t> maps{TPosition::VECIN, DpUb::maps + ubShift, DpUb::batch * 8};
     LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + ubShift, 32};
     LocalTensor<uint16_t> padded{TPosition::VECOUT, paddedAddr, 128};
-    if (!compactReady && a.topkWeightType) {
+    if (!compactReady && MegaMoeFlexTrain::Fp32Topk(a)) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
         for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));
@@ -343,7 +351,7 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
         SyncFunc<HardEvent::MTE2_S>();
     }
 
-    if (a.topkWeightType) {
+    if (MegaMoeFlexTrain::Fp32Topk(a)) {
         LocalTensor<float> paddedFp32{TPosition::VECOUT, paddedAddr, 64};
         WaitFlag<HardEvent::MTE3_S>(dpEv);
         for (uint32_t row = 0; row < rows; ++row) paddedFp32.SetValue(row * 8U, sums.GetValue(row));

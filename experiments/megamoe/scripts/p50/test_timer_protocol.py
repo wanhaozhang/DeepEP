@@ -216,7 +216,8 @@ class TimerTest(unittest.TestCase):
                        timer_output_tensor_specs={}, output_tensor_specs={}, plan_digest="e"*64,
                        timer_plan_digest="e"*64, kernel_ms=dict(forward=[.06], backward=[.06]))
             report = dict(ep=32, passed=True, ranks=[dict(rank=i, **row) for i in range(32)],
-                          config=dict(timer=True, timer_detail=True, warmup=0, loops=1),
+                          config=dict(timer=True, timer_detail=True, warmup=0, loops=1,
+                                      seq=4096, hidden=3584, ffn=1792, topk=8),
                           wheel_sha256="c"*64, source=dict(pipeline="optimized"))
             (raw / "report.json").write_bytes(protocol.json_bytes(report))
             trace = [dict(name=name, ts=i*1000, dur=60, ph="X", args={"Task Type": "KERNEL"})

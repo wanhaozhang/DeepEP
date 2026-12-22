@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 import os
+import time
 
 
 @contextmanager
@@ -28,6 +29,9 @@ def finish_previous(group):
     import torch.distributed as dist
 
     torch.npu.synchronize()
+    # Match the training benchmark cadence for warmups, profiler and Timer.
+    # The pause precedes the rendezvous and stays outside the kernel interval.
+    time.sleep(0.002)
     dist.barrier(group=group)
 
 

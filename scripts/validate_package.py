@@ -177,7 +177,7 @@ def resolve_component_paths(env, source):
 def megamoe_probe(config):
     """Check the entry points of the installed extension without initializing a device."""
     mode = config["build_mode"]
-    if mode not in ("full", "train", "w8a8_train", "bf16_train"):
+    if mode not in ("full", "train", "w8a8_train", "bf16_train", "flexbal_train", "flexbal_dev"):
         raise RuntimeError(f"Unknown MegaMoE build mode: {mode!r}")
     return f"""
 import pathlib, sys, torch, torch_npu
@@ -188,7 +188,7 @@ assert m.build_mode == {mode!r}
 assert m.timer_enabled is {config['timer']!r}
 assert m.inference_enabled is m.quantized_enabled is (m.build_mode == 'full')
 assert m.w8a8_training_enabled is (m.build_mode != 'bf16_train')
-assert m.bf16_training_enabled is m.bf16_enabled is (m.build_mode != 'w8a8_train')
+assert m.bf16_training_enabled is m.bf16_enabled is (m.build_mode not in ('w8a8_train', 'flexbal_train', 'flexbal_dev'))
 
 def has_entry(plan, method):
     return callable(getattr(getattr(m, plan, None), method, None))

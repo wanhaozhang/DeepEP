@@ -35,7 +35,10 @@ def shape_arg(value):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="For six GMMs, Wave, shared experts and activations see: python run.py --mode all --help",
+    )
     parser.add_argument("--lib", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--shape", action="append", type=shape_arg, required=True)
@@ -90,7 +93,7 @@ def benchmark(args, launch, h, f, m, paired, report):
     torch.npu.manual_seed(args.seed)
     opts = dict(device="npu", dtype=torch.bfloat16)
     a, sa = torch_npu.npu_dynamic_mx_quant(
-        torch.randn((total, k), **opts), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn
+        torch.randn((total, k), **opts), axis=-1, scale_alg=1, round_mode="rint", dst_type=torch.float8_e4m3fn
     )
     b, sb, _ = torch_npu.npu_dynamic_block_mx_quant(
         torch.randn((args.experts * columns, k), **opts), round_mode="rint", dst_type=torch.float8_e4m3fn
@@ -233,4 +236,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if any(arg == "--mode" or arg.startswith("--mode=") for arg in sys.argv[1:]):
+        from replay.cli import main as replay_main
+
+        replay_main()
+    else:
+        main()

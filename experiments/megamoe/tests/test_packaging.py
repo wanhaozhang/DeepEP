@@ -43,6 +43,8 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
 
 @pytest.mark.parametrize("mode,inference,w8a8,bf16", [
     ("full", True, True, True), ("train", False, True, True),
+    ("flexbal_train", False, True, False),
+    ("flexbal_dev", False, True, False),
     ("w8a8_train", False, True, False), ("bf16_train", False, False, True),
 ])
 def test_installed_probe_checks_exact_training_modes(monkeypatch, mode, inference, w8a8, bf16):

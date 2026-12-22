@@ -40,6 +40,9 @@ def arguments(argv=None):
     p.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8"), default="bf16", help="Routed Gate/Up")
     p.add_argument("--swiglu-limit", type=float, default=10)
     p.add_argument("--routed-scaling-factor", type=float, default=2.5)
+    p.add_argument("--topk-weight-dtype", choices=("fp32", "bf16"), default="fp32")
+    p.add_argument("--topk-weight-values", choices=("full", "bf16-rounded"),
+                   help="Default to full FP32 values, or BF16-rounded values for BF16 routing")
     p.add_argument("--weight-grad-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--dry-run", action="store_true", help="Print the plan without importing torch or touching devices")
     a = p.parse_args(argv)
@@ -61,6 +64,10 @@ def arguments(argv=None):
         p.error("Require loops > 0, warmup >= 0 and a finite nonnegative SwiGLU limit")
     if not math.isfinite(a.routed_scaling_factor):
         p.error("Invalid routed scaling factor")
+    if a.topk_weight_values is None:
+        a.topk_weight_values = "full" if a.topk_weight_dtype == "fp32" else "bf16-rounded"
+    if a.topk_weight_dtype == "bf16" and a.topk_weight_values != "bf16-rounded":
+        p.error("BF16 routing requires BF16-rounded values")
     a.output = a.output.resolve()
     return a
 
@@ -73,7 +80,7 @@ def plan(a):
         "--weight-quant", "2d", "--no-save-dispatched-x",
         "--shared-expert", "fused", "--shared-backward", "fused", "--shared-precision", "mxfp8",
         "--save-gmm1-output", a.save_gmm1_output, "--shared-gmm1-save-type", "bf16",
-        "--topk-weight-dtype", "bf16", "--topk-weight-values", "bf16-rounded",
+        "--topk-weight-dtype", a.topk_weight_dtype, "--topk-weight-values", a.topk_weight_values,
         "--weight-grad-out", "--weight-grad-dtype", a.weight_grad_dtype,
         "--swiglu-limit", str(a.swiglu_limit), "--routed-scaling-factor", str(a.routed_scaling_factor),
     ]
@@ -123,6 +130,11 @@ def metrics(rows, kind, loops):
 
 def validate(directory, phase, a):
     report = json.loads((directory / "report.json").read_bytes())
+    expected = dict(topk_weight_dtype=a.topk_weight_dtype, topk_weight_values=a.topk_weight_values,
+                    save_gmm1_output=a.save_gmm1_output, shared_gmm1_save_type="bf16",
+                    swiglu_limit=a.swiglu_limit, weight_grad_dtype=a.weight_grad_dtype)
+    if any(report.get("config", {}).get(key) != value for key, value in expected.items()):
+        raise RuntimeError(f"{phase}: numerical configuration differs from launch arguments")
     rows = sorted(report["ranks"], key=lambda r: r["rank"])
     if not report["passed"] or report["ep"] != EP or [r["rank"] for r in rows] != list(range(EP)):
         raise RuntimeError(f"{phase}: incomplete or failed EP32 run")
@@ -192,6 +204,8 @@ for module in (deep_ep, _C):
         raise RuntimeError(f"Wrong wheel: {module.__file__}")
 if bool(_C.timer_enabled) != ("--timer" in sys.argv):
     raise RuntimeError("Wrong Timer setting, check the selected wheel")
+if getattr(_C, "build_mode", "") == "flexbal_dev":
+    raise RuntimeError("Native EP32 requires a Native-capable wheel, e.g. w8a8_train")
 if not getattr(_C, "w8a8_training_enabled", True):
     raise RuntimeError("W8A8 training is disabled in this wheel. Use full, train or w8a8_train")
 if getattr(_C, "api_protocol", 0) < 16 or not hasattr(_C, "training_udma_qps"):

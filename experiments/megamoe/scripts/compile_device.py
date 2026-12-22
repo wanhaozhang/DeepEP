@@ -28,10 +28,31 @@ def make_path(name):
     return name.replace("$", "$$").replace("#", "\\#").replace(" ", "\\ ")
 
 
+def cache_working_directory(command, source, inputs):
+    # Only the release switches used by megamoe_device_object are known to
+    # be independent of the caller's directory. Keep debug, profile, response
+    # file and unfamiliar options scoped to the original build directory.
+    if not all(os.path.isabs(path) for path in (command[0], source, *inputs)):
+        return os.getcwd()
+    for arg in command[1:]:
+        if arg in ("-O2", "-std=c++17", "-fPIC", "-xasc", "--npu-arch=dav-3510",
+                   "--cce-auto-infer-kernel-type=false", "--cce-auto-sync=off"):
+            continue
+        if (arg.startswith("-D") and len(arg) > 2) or (arg.startswith("-I") and os.path.isabs(arg[2:])):
+            continue
+        return os.getcwd()
+    # Empty search path entries also refer to the current directory.
+    for key in ("ASCEND_HOME_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "COMPILER_PATH"):
+        if key in os.environ and not all(map(os.path.isabs, os.environ[key].split(os.pathsep))):
+            return os.getcwd()
+    return ""
+
+
 def cache_key(command, source, inputs):
     # Exact paths matter for __FILE__, debugging, and include search order.
     digest = hashlib.sha256()
-    for value in [os.getcwd(), *command, source, os.environ.get("ASCEND_HOME_PATH", ""),
+    cwd = cache_working_directory(command, source, inputs)
+    for value in [cwd, *command, source, os.environ.get("ASCEND_HOME_PATH", ""),
                   os.environ.get("SOURCE_DATE_EPOCH", "")]:
         digest.update(os.fsencode(value) + b"\0")
     for name in [__file__, command[0], *inputs]:

@@ -33,6 +33,12 @@ constexpr int16_t SHR_NUM_FOR_BF16 = 7;
 constexpr int16_t SHR_NUM_FOR_FP32 = 23;
 constexpr uint16_t FP8_E4M3_MAX_EXP = 0x0400;  // elem_emax右移7位(BF16E8M7)
 constexpr uint16_t FP8_E5M2_MAX_EXP = 0x0780;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+constexpr bool kDualAxisScale = true;
+#else
+constexpr bool kDualAxisScale = false;
+#endif
+constexpr uint16_t FP8_CEIL_OFFSET_BF16 = 0x001f;  // ceil(log2(amax / (1.75 * 2^k))): 0x007f - 0x0060
 constexpr uint16_t FP4_E2M1_BF16_MAX_EXP = 0x0100;
 constexpr uint16_t FP4_E1M2_BF16_MAX_EXP = 0x0000;
 constexpr uint16_t SPECIAL_VALUE_E2M1 = 0x00ff;
@@ -95,6 +101,8 @@ __aicore__ inline void ComputeMaxExp(__ubuf__ T* srcAddr, __ubuf__ uint16_t* max
 
         Reg::RegTensor<uint16_t> expMaskBF16;
         Reg::Duplicate(expMaskBF16, MAX_EXP_FOR_BF16);
+        Reg::RegTensor<uint16_t> absMaskBF16;
+        Reg::Duplicate(absMaskBF16, kDualAxisScale ? ABS_MASK_FOR_16BIT : MAX_EXP_FOR_BF16);
         Reg::RegTensor<uint16_t> expMaskFP16;
         Reg::Duplicate(expMaskFP16, MAX_EXP_FOR_FP16);
 
@@ -118,8 +126,8 @@ __aicore__ inline void ComputeMaxExp(__ubuf__ T* srcAddr, __ubuf__ uint16_t* max
                 Reg::Cast<bfloat16_t, half, castTraitHalf2Bf16>(x0BF16, x0Half, validEleMaskEven);
                 Reg::Cast<bfloat16_t, half, castTraitHalf2Bf16>(x1BF16, x1Half, validEleMaskOdd);
             }
-            Reg::And(xExpExtract0, (Reg::RegTensor<uint16_t>&)x0BF16, expMaskBF16, validEleMaskEven);
-            Reg::And(xExpExtract1, (Reg::RegTensor<uint16_t>&)x1BF16, expMaskBF16, validEleMaskOdd);
+            Reg::And(xExpExtract0, (Reg::RegTensor<uint16_t>&)x0BF16, absMaskBF16, validEleMaskEven);
+            Reg::And(xExpExtract1, (Reg::RegTensor<uint16_t>&)x1BF16, absMaskBF16, validEleMaskOdd);
             if constexpr (Std::IsSame<T, half>::value) {
                 Reg::And(xExpSelect0, (Reg::RegTensor<uint16_t>&)x0Half, expMaskFP16, validEleMaskEven);
                 Reg::And(xExpSelect1, (Reg::RegTensor<uint16_t>&)x1Half, expMaskFP16, validEleMaskOdd);
@@ -178,10 +186,13 @@ __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint
     uint32_t vlB16Pack = vlB16 / 2;
     uint16_t loopTimes = CeilDiv(scaleNum, vlB16);
     uint16_t maxExponent;
+    uint16_t ceilOffset = 0;
     if constexpr (Std::IsSame<T, fp8_e4m3fn_t>::value) {
         maxExponent = FP8_E4M3_MAX_EXP;
+        ceilOffset = FP8_CEIL_OFFSET_BF16;
     } else if constexpr (Std::IsSame<T, fp8_e5m2_t>::value) {
         maxExponent = FP8_E5M2_MAX_EXP;
+        ceilOffset = FP8_CEIL_OFFSET_BF16;
     } else if constexpr (Std::IsSame<T, fp4x2_e2m1_t>::value) {
         maxExponent = FP4_E2M1_BF16_MAX_EXP;
     } else {
@@ -197,6 +208,8 @@ __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint
 
         Reg::RegTensor<uint16_t> expMask;
         Reg::Duplicate(expMask, MAX_EXP_FOR_BF16);
+        Reg::RegTensor<uint16_t> ceilOffsetReg;
+        Reg::Duplicate(ceilOffsetReg, ceilOffset);
         Reg::RegTensor<uint16_t> maxExpValue;
         Reg::Duplicate(maxExpValue, maxExponent);
         Reg::RegTensor<uint16_t> scaleBias;
@@ -219,9 +232,14 @@ __aicore__ inline void ComputeScale(__ubuf__ uint16_t* maxExpAddr, __ubuf__ uint
         for (uint16_t i = 0; i < loopTimes; i++) {
             preMaskScale = Reg::UpdateMask<uint16_t>(scaleNum);
             Reg::LoadAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(xMaxExp, maxExpAddr, vlB16);
-            Reg::Compare<uint16_t, CMPMODE::NE>(cmpResult, xMaxExp, expMask, preMaskScale);
+            constexpr auto finite = kDualAxisScale ? CMPMODE::LT : CMPMODE::NE;
+            Reg::Compare<uint16_t, finite>(cmpResult, xMaxExp, expMask, preMaskScale);
             if constexpr (!ZeroTinyGroups) {
                 Reg::Compare<uint16_t, CMPMODE::NE>(zeroMask, xMaxExp, zeroU16, preMaskScale);
+            }
+            if constexpr (kDualAxisScale) {
+                Reg::Add(sharedExp, xMaxExp, ceilOffsetReg, preMaskScale);
+                Reg::And(xMaxExp, sharedExp, expMask, preMaskScale);
             }
             Reg::Compare<uint16_t, CMPMODE::LE>(invalidDataMask, xMaxExp, maxExpValue, preMaskScale);
 

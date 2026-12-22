@@ -63,12 +63,13 @@ __aicore__ inline void PutForwardRows(__gm__ uint8_t* dst, __gm__ uint8_t* src, 
     }
 }
 
+// Each defer/submit stages one 64-byte WQE in the caller's UB slot.
+constexpr uint32_t indexedPutBurstRows = 16U;
 template <bool WaitForCompletion = true, class DestinationRow>
 __aicore__ inline void PutIndexedRows(__gm__ uint8_t* symmetricDst, __gm__ uint8_t* src, uint32_t rows,
                                       uint32_t rowBytes, uint32_t sendBytes, int peer, uint32_t qp, __ubuf__ uint8_t* scratch,
-                                      uint32_t eventId, DestinationRow destinationRow)
+                                      uint32_t eventId, DestinationRow destinationRow, uint32_t batchRows = 8U)
 {
-    constexpr uint32_t batchRows = 8;
     for (uint32_t first = 0; first < rows; first += batchRows) {
         const uint32_t count = rows - first < batchRows ? rows - first : batchRows;
         aclshmemx_submit_state_t state{};

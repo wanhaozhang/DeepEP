@@ -1,0 +1,68 @@
+{
+  "profile": {
+    "bf16_forward_schedule": "0",
+    "build_mode": "flexbal_dev",
+    "catlass": "2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1",
+    "enabled": true,
+    "timer": false,
+    "timer_detail": false,
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post7",
+    "udma": true
+  },
+  "commit": "cdbbd582c1585dce62d3c5784857eb0cc7633f28",
+  "wheel_sha256": "7421642a4af98d5a22050530b0381a18165770a8501698afafbdf73dad85a6f8",
+  "cpus": 8,
+  "object_cache": false,
+  "cold": {
+    "exit_code": 0,
+    "wall_s": 235.62010502902558,
+    "started_at": "2026-12-21T22:07:29.166645+08:00",
+    "finished_at": "2026-12-21T22:11:24.786753+08:00",
+    "compile_entries": [
+      "moonep_rank.cpp",
+      "mega_moe_w8a8_forward.cpp",
+      "mega_moe_w8a8_backward.cpp"
+    ],
+    "dependency_scans": 9,
+    "device_compile_seconds": {
+      "moonep_rank.cpp": 10.543214321136475,
+      "mega_moe_w8a8_forward.cpp": 68.91491436958313,
+      "mega_moe_w8a8_backward.cpp": 100.01938247680664
+    }
+  },
+  "incremental": {
+    "no-change": {
+      "wall_s": 1.1383276830310933,
+      "entries": [],
+      "host_compiles": 0,
+      "dependency_scans": 0,
+      "exit_code": 0
+    },
+    "host-backward": {
+      "wall_s": 15.06889743899228,
+      "entries": [],
+      "host_compiles": 1,
+      "dependency_scans": 0,
+      "exit_code": 0
+    },
+    "forward": {
+      "wall_s": 69.6545037360047,
+      "entries": [
+        "mega_moe_w8a8_forward.cpp"
+      ],
+      "host_compiles": 0,
+      "dependency_scans": 3,
+      "exit_code": 0
+    },
+    "backward": {
+      "wall_s": 101.73476867296267,
+      "entries": [
+        "mega_moe_w8a8_backward.cpp"
+      ],
+      "host_compiles": 0,
+      "dependency_scans": 3,
+      "exit_code": 0
+    }
+  }
+}

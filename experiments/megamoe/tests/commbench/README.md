@@ -223,3 +223,16 @@ py -3 -B -m experiments.megamoe.tests.commbench.evidence report.json --out sampl
 读取新报告或带 SHA-256 的旧 EP32 报告，复算逐轮最大值、慢 rank、P50/P95 和有效带宽。仅在同一份报告内合并完全相同的重复配置。保存原始轮次和各次启动摘要供求解器使用，不自动改写任何校准系数。CPU 计划、缺 rank、校验失败和被隔离的计时报告不能作为样本。
 
 主机单元测试在临时目录编译与设备共用的 C++ 请求循环，用记录器核对实际发出的源、目标、peer、QP、字节数、提交和收尾。它无法验证 Ascend 编译兼容性、硬件完成顺序或性能。
+
+### 改变行宽和多机初始化
+
+在相同模型、EP、路由及种子下，`--hidden` 仅改变 H 和由它派生的行宽、分波与请求，不改专家分配。支持 1024 至 8192 的 256 倍数。可用下面的命令分别检查默认 H 和 H4096 的五段请求，比较报告中的 `route_sha256`。
+
+```bash
+python -B -m experiments.megamoe.tests.commbench plan --ep 32 --model p2small --rank 0 --stages dispatch,combine,x,dy,dx --out h3584.json
+python -B -m experiments.megamoe.tests.commbench plan --ep 32 --model p2small --rank 0 --stages dispatch,combine,x,dy,dx --hidden 4096 --out h4096.json
+```
+
+H4096 的前向 GET 为 4256 B（4096 数据、128 scale、32 权重），X 与 dY 双请求分别为 4096 和 128 B，Combine 与 dX 各 8192 B。六槽专用拆包仍限 H3584，八行 MX 拆包须满足 64 KiB UB 容量。原始字节模式及预设矩阵不接受 H 覆盖。
+
+`run` 默认沿用 hostname 和环境变量初始化 Gloo。多台容器同名时可加 `--node-id hccl-ip`，要求每台的 8 个连续 rank 共用同一个有效 `HCCL_IF_IP`，节点之间各不相同。可另加 `--gloo-store /共享目录/本轮唯一文件`，所有 rank 使用同一绝对路径和支持文件锁的共享文件系统，每次指定全新的文件名。此选项只改变 Gloo 初始化，SHMEM、物理 QP 和逐行校验保持不变。

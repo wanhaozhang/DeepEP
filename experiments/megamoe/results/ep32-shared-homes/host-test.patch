@@ -1,0 +1,91 @@
+diff --git a/experiments/megamoe/tests/w8a8/owner_sum_test.cpp b/experiments/megamoe/tests/w8a8/owner_sum_test.cpp
+index cb203b4aab79e6135b1d6c82b2c07d620cb8f76f..ddadc9533a6ee4c4f1e16ad1bfadd6dcaa6c3773 100644
+--- a/experiments/megamoe/tests/w8a8/owner_sum_test.cpp
++++ b/experiments/megamoe/tests/w8a8/owner_sum_test.cpp
+@@ -5,6 +5,7 @@
+ #include <cassert>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdio>
+ #include <vector>
+ #define __NPU_DEVICE__ 1
+ #define __host_aicore__
+@@ -414,10 +415,78 @@ void checkEarlyOwnerGet()
+     worker = 0;
+ }
+
++void checkStartupHomes()
++{
++    using namespace MegaMoeBalance;
++    using namespace AscendC;
++    alignas(64) int32_t map[512];
++    alignas(64) uint32_t workspace[33*16];
++    GM_ADDR windows[32];
++    auto* masks = reinterpret_cast<GM_ADDR>(workspace);
++    auto* addr = reinterpret_cast<GM_ADDR>(map);
++    std::fill_n(windows,32,addr);
++    std::fill_n(workspace,33*16,0xdeadbeefU);
++    uint32_t tests = 0;
++    auto check = [&] {
++        for (uint32_t r=0; r<32; ++r) {
++            uint32_t expected = 0;
++            for (uint32_t p=0; p<32; ++p) {
++                for (int s=8; s<16; ++s) {
++                    int id = map[16*p+s];
++                    if (id >= 0 && id/8 == int(r)) expected |= 1U << (id%8);
++                }
++            }
++            GradientTiles original{};
++            original.Init(addr,0,8,windows,r,32,16,3584,1792,true,true,false);
++            assert(original.sharedHomes == expected);
++            for (uint32_t i=0; i<32; ++i)
++                StartupHomes::Publish(addr,masks,r,(i*13+r)%32);
++            // Check all independent consumers before the GET region is reused.
++            for (uint32_t i=0; i<96; ++i) {
++                GradientTiles v{};
++                v.Init(addr,0,8,windows,r,32,16,3584,1792,true,true,false,false,masks);
++                assert(v.sharedHomes == expected && v.map == original.map);
++                assert(v.activeOffset == original.activeOffset && v.epochOffset == original.epochOffset);
++                assert(v.flagOffset == original.flagOffset && v.packedPartials == original.packedPartials);
++                for (int j=0; j<2; ++j) {
++                    assert(v.tileCount[j] == original.tileCount[j]);
++                    assert(v.partialOffset[j] == original.partialOffset[j]);
++                }
++            }
++            for (int i=0; i<33*16; ++i) {
++                if (i%16 || i>=32*16) assert(workspace[i] == 0xdeadbeefU);
++                else workspace[i]=0xffffffffU;
++            }
++            ++tests;
++        }
++    };
++    FILE* f=std::fopen("placement-i32.bin","rb");
++    assert(f && std::fread(map,sizeof(int32_t),512,f)==512);
++    std::fclose(f);
++    check();
++    for (int i=0; i<256; ++i) {
++        std::fill_n(map,512,-1);
++        map[16*(i/8)+8+(i%8)]=(i*97)%256;
++        check();
++    }
++    uint32_t x=3280;
++    for(int i=0; i<256; ++i) {
++        for(auto& slot:map) {
++            x=1664525U*x+1013904223U;
++            slot=(x>>31) ? -1 : int((x>>16)&255U);
++        }
++        check();
++    }
++    for(int k : {255,-1,0}) { std::fill_n(map,512,k); check(); }
++    assert(tests==516*32);
++    std::printf("EP32_FROZEN_PLACEMENT_PASS masks=%u readers=%u\n",tests,tests*96);
++}
++
+ int main()
+ {
+     using namespace MegaMoeBalance;
+     using namespace AscendC;
++    checkStartupHomes();
+     checkSettings();
+     checkOwnerGet(0);
+     checkOwnerGet(1);

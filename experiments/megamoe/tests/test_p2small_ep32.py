@@ -35,6 +35,9 @@ def test_worker_checks_w8a8_before_device_access(tmp_path, monkeypatch, capabili
     error = "W8A8 training is disabled" if capability is False else "Expected 8 visible NPUs"
     with pytest.raises(RuntimeError, match=error):
         exec(launch.WORKER, {})
+    extension.build_mode = "flexbal_dev"
+    with pytest.raises(RuntimeError, match="Native EP32"):
+        exec(launch.WORKER, {})
 
 
 def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
@@ -44,6 +47,7 @@ def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", ["run_training.py", *args, "--output", str(tmp_path)])
         config = run_training.arguments()
         assert (config.seq, config.hidden, config.ffn, config.topk, config.expert_per_rank) == (4096, 3584, 1792, 8, 8)
+        assert (config.topk_weight_dtype, config.topk_weight_values) == ("fp32", "full")
         assert config.save_gmm1_output == config.shared_gmm1_save_type == "bf16"
         assert config.shared_expert == config.shared_backward == "fused"
         assert config.weight_grad_dtype == "fp32" and config.weight_grad_out and not config.save_dispatched_x
@@ -52,6 +56,15 @@ def test_plan_uses_real_training_parser(monkeypatch, tmp_path):
         assert config.kernel_benchmark == (None if phase == "event" else "device")
         assert config.timer == (phase == "capture")
         assert config.skip == ("precision" if phase == "event" else None)
+
+
+def test_route_precision_override(tmp_path):
+    legacy = options(tmp_path, "--topk-weight-dtype", "bf16")
+    for argv in launch.plan(legacy).values():
+        assert argv[argv.index("--topk-weight-dtype") + 1] == "bf16"
+        assert argv[argv.index("--topk-weight-values") + 1] == "bf16-rounded"
+    with pytest.raises(SystemExit):
+        options(tmp_path, "--topk-weight-dtype", "bf16", "--topk-weight-values", "full")
 
 
 def test_topology_and_ports(tmp_path, monkeypatch):
@@ -110,7 +123,10 @@ def test_replay_32_ranks_and_reject_bad_reports(tmp_path):
                         events.append(dict(ph="X", args={"Task Type": "KERNEL"}, name=kernel,
                                            ts=len(events)*5000, dur=duration))
             (path / f"rank_{rank}_profiler.json").write_text(json.dumps(events))
-        report = dict(passed=True, ep=32, ranks=rows[::-1])
+        report = dict(passed=True, ep=32, ranks=rows[::-1],
+                      config=dict(topk_weight_dtype="fp32", topk_weight_values="full",
+                                  save_gmm1_output="bf16", shared_gmm1_save_type="bf16",
+                                  swiglu_limit=10, weight_grad_dtype="fp32"))
         (path / "report.json").write_text(json.dumps(report))
     summary = launch.summarize(a, phases, {})
     assert summary["trace_ranks"] == "0,9" and summary["reference_checks"] == 256

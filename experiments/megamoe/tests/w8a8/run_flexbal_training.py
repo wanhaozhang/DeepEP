@@ -46,13 +46,13 @@ def arguments():
         help="MXFP8 weight scale per 32x32 block (2d) or per 32 values along K (1d)",
     )
     parser.add_argument("--routed-master-dtype", choices=("bf16", "fp32"), default="bf16")
-    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"),
+    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32",
                         help="Native weight gradient dtype (defaults to fp32)")
     parser.add_argument("--weight-grad-out", action="store_true", help="Write into a reusable framework gradient slab")
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
-    parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="mxfp8",
-                        help="Routed Gate/Up format. Defaults to MXFP8 for historical FlexBal replays.")
+    parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="bf16",
+                        help="Routed Gate/Up format. Use mxfp8 for historical FlexBal replays.")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     for stage in (
@@ -94,7 +94,6 @@ def arguments():
         help="Measure individual training kernels after host rendezvous; device adds a barrier on the launch stream",
     )
     parser.add_argument("--timer", action="store_true")
-    parser.add_argument("--m1-evidence", action="store_true", help="EP32 replay evidence outside timed loops")
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
@@ -347,7 +346,7 @@ def main():
         bind_shared_callbacks(op, args, branch, shared_stream, activate)
         op.prepare(args.seq)
 
-        grad_mode = args.weight_grad_dtype or "fp32"
+        grad_mode = args.weight_grad_dtype
         grad_dtype = torch.float32 if grad_mode == "fp32" else torch.bfloat16
         fused_shared = operator_shared and args.shared_backward == "fused"
 
@@ -478,30 +477,6 @@ def main():
             "symmetric_window_bytes": op._runtime.native.capacity,
             "udma_stages": op._udma_stages,
         }
-        if args.m1_evidence:
-            import hashlib
-            from deep_ep_experimental.megamoe import _C
-
-            if not precision or not args.routes or not args.flexbal or not fused_shared or args.microbatches:
-                raise ValueError("EP32 evidence requires single-batch fused FlexBal replay with precision checks")
-            def sha_file(path):
-                with path.open("rb") as stream:
-                    return hashlib.file_digest(stream, "sha256").hexdigest()
-
-            def launch_flags():
-                return dict(flexbal_pipeline_masks=list(_C.flexbal_pipeline_masks()),
-                            flexbal_forward_transport_flags=_C.flexbal_forward_transport_flags(),
-                            flexbal_backward_transport_flags=_C.flexbal_backward_transport_flags())
-
-            report.update(
-                route_sha256=sha_file(args.routes),
-                input_sha256={k: digest(v.detach()) for k, v in dict(
-                    x=x, ids=ids, p=p, dy=dy, w1=w1, w2=w2, shared_w1=shared_weights[0],
-                    shared_w2=shared_weights[1]).items()},
-                timer_build=bool(_C.timer_enabled), timer_detail=bool(_C.timer_detail_enabled),
-                entry_barrier=os.getenv("DEEPEP_MEGAMOE_LAUNCH_BARRIER"),
-                driver_sha256=sha_file(Path(__file__)),
-            )
         if regression_routing:
             report['regression_expert_counts'] = inputs['all_counts'].reshape(world, args.expert_per_rank)[rank].tolist()
             report['regression_receive_bound'] = world * args.seq
@@ -668,13 +643,6 @@ def main():
                 y, counts, placement, inputs, x, p, dy, leaves = pending.pop()
                 gradients = get_gradients(y, leaves, dy, validation_destinations)
                 actual = dict(zip(names, (y, *gradients), strict=True), counts=counts)
-                if args.m1_evidence:
-                    report["outputs_finite"] = all(
-                        torch.isfinite(chunk.float()).all().item()
-                        for v in actual.values() if v.is_floating_point()
-                        for chunk in v.detach().cpu().reshape(-1).split(1 << 20)
-                    )
-                    report["checked_flags"] = launch_flags()
                 check_microbatch(actual, placement, checks[mb])
                 del y, counts, gradients, actual
             del validation_options, validation_destinations
@@ -763,26 +731,6 @@ def main():
                     step, args.warmup, args.loops, args.output / f"rank_{rank}_profiler.json"
                 )
             report["kernel_alignment"] = "native_launch_after_rank_barrier"
-        if args.m1_evidence:
-            torch.npu.synchronize()
-            report["launch_flags"] = launch_flags()
-            if report["checked_flags"] != report["launch_flags"]:
-                raise ValueError("Transport changed after correctness check")
-            loaded = {}
-            for line in Path("/proc/self/maps").read_text().splitlines():
-                fields = line.split(None, 5)
-                if len(fields) != 6 or not fields[5].startswith("/") or ".so" not in fields[5]:
-                    continue
-                name = fields[5]
-                if not any(t in name for t in ("deep_ep", "libshmem", "libascendcl", "libascend_hal",
-                                               "torch_extensions", "swiglu", "torch_npu", "libhccl")):
-                    continue
-                path = Path(name).resolve(strict=True)
-                if path.stat().st_ino != int(fields[4]):
-                    raise RuntimeError("Mapped library changed during replay")
-                if str(path) not in loaded:
-                    loaded[str(path)] = sha_file(path)
-            report["loaded"] = loaded
         reports = [None] * world
         dist.all_gather_object(reports, report, group=report_group)
         passed = all(

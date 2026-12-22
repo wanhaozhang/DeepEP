@@ -30,21 +30,45 @@ def workload(lock):
 EP = 32
 EXPERTS = 256
 CAPACITY = 78080
+TRAIN_CAPACITY = 37888
+CURRENT_BASELINE = "fp32_bf16_baseline"
+CURRENT_REPLAY = "fp32_bf16_replay"
+CURRENT_TRAIN_POLICIES = {
+    CURRENT_BASELINE: (14839, 2494980),
+    CURRENT_REPLAY: (15607, 2208527),
+}
+TRAIN_POLICIES = {
+    # Original Slot-0 experiments used rounded BF16 routing and saved MXFP8.
+    "fp32_baseline": (14839, 2494980),
+    "fp32_replay": (16119, 2208527),
+    **CURRENT_TRAIN_POLICIES,
+}
 DW_RTOL = 0.02
 PEAK_TFLOPS = 864
-FORWARD_PEAK_MS = 1.644167168
+MODEL_SHAPES = {"200b": (3584, 1792), "1t": (7168, 2560)}
 SEED = 20260825
 OUTPUTS = ("y", "counts", "dx", "dtopk_weights", "dw1", "dw2", "shared_dw1", "shared_dw2")
 SCOPES = ("forward", "backward", "complete")
 KERNELS = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
 RUN_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}"
 PROTOCOL_FILES = ("host.py", "controller.py", "p50.sh", "launch.sh", "protocol.py", "worker.py",
-                  "quality.py", "verify.py", "owner_cost.py", "render.py", "viewer.tpl", "build_release.py")
+                  "quality.py", "verify.py", "owner_cost.py", "placement.py", "render.py", "viewer.tpl", "build_release.py")
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def model_shape(model):
+    require(isinstance(model, str) and model in MODEL_SHAPES, "Expected model 200b or 1t")
+    return MODEL_SHAPES[model]
+
+
+def ideal_forward_ms(config):
+    # Three 2-FLOP matmuls per active expert, including the always-active shared expert.
+    return (6 * config["seq"] * config["hidden"] * config["ffn"] * (config["topk"] + 1)
+            / (PEAK_TFLOPS * 10**9))
 
 
 def rack(node):
@@ -84,7 +108,25 @@ def expected_masks(pipeline):
     return [0, 0] if pipeline == "legacy" else [31, 15]
 
 
+def current_auto_flags(model):
+    # Both single-layer and Slot-0 200B provide external shared operands.
+    return CURRENT_TRAIN_POLICIES[CURRENT_REPLAY] if model == "200b" else (7415, 2560516)
+
+
+def fp32_profile(lock):
+    # Unversioned source locks are frozen BF16/MXFP8 runs.
+    policy = lock.get("train_policy")
+    profile = lock.get("numeric_profile", "fp32" if policy in CURRENT_TRAIN_POLICIES else "legacy")
+    if policy:
+        require(policy in TRAIN_POLICIES and (profile == "fp32") == (policy in CURRENT_TRAIN_POLICIES),
+                "Numeric profile conflicts with train policy")
+    require(profile in ("legacy", "fp32"), "Unknown numeric profile")
+    return profile == "fp32"
+
+
 def expected_forward_flags(lock):
+    if lock.get("train_policy"):
+        return TRAIN_POLICIES[lock["train_policy"]][0]
     flags = 0
     for bit, key in enumerate(FWD_FLAGS, start=1):
         value = lock.get(key, False if bit > 1 else None)
@@ -93,10 +135,18 @@ def expected_forward_flags(lock):
     if lock["pipeline"] == "legacy":
         require(not flags, "Legacy does not support packed forward options")
         return 0
+    hidden, _ = model_shape(lock.get("model", "200b"))
+    if (2 * 8 + 4) * hidden * 2 > 224 * 1024:
+        flags &= ~(1 << (FWD_FLAGS.index("fwd_shared_early") + 1))
+    if fp32_profile(lock):
+        flags &= ~(1 << (FWD_FLAGS.index("fwd_save_batch") + 1))
     return 1 | flags
 
 
 def expected_transport_flags(lock):
+    if lock.get("train_policy"):
+        fp32_profile(lock)
+        return TRAIN_POLICIES[lock["train_policy"]][1]
     require(all(type(lock.get(key)) is bool for key in ("bwd_qp4", "bwd_w1_mte")),
             "Missing or invalid backward transport settings")
     flags = int(lock["bwd_qp4"]) | (int(lock["bwd_w1_mte"]) << 1)
@@ -105,27 +155,56 @@ def expected_transport_flags(lock):
         require(type(value) is bool, "Invalid " + key)
         flags |= int(value) << bit
     require(not flags or lock["pipeline"] != "legacy", "Backward transport options require auto or optimized")
+    hidden, _ = model_shape(lock.get("model", "200b"))
+    if hidden == 7168:
+        for key in ("bwd_dx_32", "bwd_dx_wide", "bwd_guest_pipe", "bwd_tail_x"):
+            flags &= ~(1 << (EXTRA_BWD_FLAGS.index(key) + 2))
+    if fp32_profile(lock):
+        for key in ("bwd_owner_sum", "bwd_owner_prefetch", "bwd_packed_partials"):
+            flags &= ~(1 << (EXTRA_BWD_FLAGS.index(key) + 2))
+    require(type(lock.get("automatic_transport", False)) is bool, "Invalid automatic transport setting")
+    if lock.get("automatic_transport"):
+        require(fp32_profile(lock) and lock["pipeline"] == "auto", "Unexpected automatic transport")
+        if "kernel_gap_ms" in lock:
+            return current_auto_flags(lock.get("model", "200b"))[1]
+        # Older FP32 locks predate the external-operand 200B schedule.
+        flags |= (1 << 17) | (1 << 18) | (1 << 21)
     return flags
 
 
 def phase_config(lock, kind):
-    return dict(
-        seq=4096, hidden=3584, ffn=1792, expert_per_rank=8, topk=8, seed=SEED,
+    fp32 = fp32_profile(lock)
+    hidden, ffn = model_shape(lock.get("model", "200b"))
+    config = dict(
+        seq=4096, hidden=hidden, ffn=ffn, expert_per_rank=8, topk=8, seed=SEED,
         timer=kind == "timer", timer_detail=kind == "timer" and lock.get("timer_detail", True),
         warmup=0 if kind == "timer" else 5,
         loops=1 if kind == "timer" else 30, routing_mode="balanced", data_profile="random",
-        weight_grad_dtype="bf16", routed_master_dtype="bf16", shared_expert="fused",
-        weight_quant="2d", shared_weight_quant="2d", topk_weight_dtype="bf16",
+        weight_grad_dtype="fp32" if fp32 else "bf16", routed_master_dtype="bf16", shared_expert="fused",
+        weight_quant="2d", shared_weight_quant="2d", topk_weight_dtype="fp32" if fp32 else "bf16",
         flexbal=True, flexbal_fixed_owner=False, max_recv_tokens=CAPACITY,
-        shared_backward="fused", save_gmm1_output="mxfp8", save_dispatched_x=False,
-        shared_precision="mxfp8", shared_activation="swiglu", swiglu_limit=0,
+        shared_backward="fused", save_gmm1_output="bf16" if fp32 else "mxfp8", save_dispatched_x=False,
+        shared_precision="mxfp8", shared_activation="swiglu", swiglu_limit=10 if fp32 else 0,
         routed_scaling_factor=1.0, flexbal_proportional=True, compare_fixed_dw=True,
-        fuse_shared_and_redispatch=True, topk_weight_values="bf16-rounded", weight_grad_out=True,
+        fuse_shared_and_redispatch=True, topk_weight_values="full" if fp32 else "bf16-rounded", weight_grad_out=True,
         dispatch_bf16=False, save_shared_gate_up=True, forward_dispatch="udma", forward_combine="udma",
         backward_redispatch="udma", backward_dispatch="udma", backward_combine="udma",
         flexbal_planner=lock["planner"], flexbal_locality_quota=False, kernel_benchmark="device",
         routes="/runbench/" + workload(lock)[0], backward_transport_flags=expected_transport_flags(lock),
     )
+    if fp32:
+        config["shared_gmm1_save_type"] = "bf16"
+    if "kernel_gap_ms" in lock or lock.get("train_policy") in CURRENT_TRAIN_POLICIES:
+        require(fp32 and lock.get("kernel_gap_ms", 2) == 2, "Expected a 2 ms kernel interval")
+        config["kernel_gap_ms"] = 2
+    if lock.get("train_policy"):
+        require((hidden, ffn) == (3584, 1792) and lock["capacity"] == TRAIN_CAPACITY
+                and lock["pipeline"] == "auto" and lock["planner"] == "device"
+                and lock["route_sha256"] == ROUTE_SHA256 and (kind == "perf" or fp32),
+                "FP32 replay requires automatic 200B P50 with the device planner")
+        config.update(weight_grad_dtype="fp32", swiglu_limit=10.0, routed_scaling_factor=2.5,
+                      max_recv_tokens=TRAIN_CAPACITY, weight_provider="slot0", train_policy=lock["train_policy"])
+    return config
 
 
 def identity(lock):
@@ -134,7 +213,9 @@ def identity(lock):
     return {key: lock[key] for key in (
         "commit", "tree", "nodes", "image", "pipeline", "planner", "protocol", "route_sha256",
         "meta_sha256", "capacity", "frames", "bwd_qp4", "bwd_w1_mte",
-    )} | {"timer_detail": lock.get("timer_detail", True)} | {key: lock[key] for key in (*EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
+    )} | {"timer_detail": lock.get("timer_detail", True),
+          "model": lock.get("model", "200b")} | {key: lock[key] for key in (
+              "numeric_profile", "automatic_transport", "train_policy", "kernel_gap_ms", *EXTRA_BWD_FLAGS, *FWD_FLAGS) if key in lock}
 
 
 def validate_reference(lock, prior):

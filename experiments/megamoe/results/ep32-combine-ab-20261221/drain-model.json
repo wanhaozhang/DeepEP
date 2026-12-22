@@ -1,0 +1,24 @@
+{
+  "plain": {
+    "turns_2": 27648,
+    "nonblocking_rows": 797051,
+    "turns_3": 16864,
+    "drain_rows": 251525,
+    "worker_waves_left": 6144
+  },
+  "paired": {
+    "turns_2": 27648,
+    "nonblocking_rows": 703510,
+    "turns_3": 16864,
+    "row_budget_return": 6373,
+    "drain_rows": 345066,
+    "worker_waves_left": 8276
+  },
+  "paired_no_row_guard_cpu_only": {
+    "turns_2": 27648,
+    "nonblocking_rows": 797051,
+    "turns_3": 16864,
+    "drain_rows": 251525,
+    "worker_waves_left": 6144
+  }
+}

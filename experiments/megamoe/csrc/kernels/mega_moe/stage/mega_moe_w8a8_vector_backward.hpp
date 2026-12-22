@@ -9,11 +9,13 @@
 // Saved BF16 belongs to the caller and must never be used as scratch.
 __aicore__ inline bool CacheDpProducts(const TrainParams& a)
 {
+    if constexpr (MegaMoeFlexTrain::kOnly) return true;
     return HasSavedGateUp(a.saveMode) || (a.saveMode == kSaveNone && a.ffn % 256U == 0U);
 }
 
 __aicore__ inline uint64_t DpHighPlane(const TrainParams& a)
 {
+    if constexpr (MegaMoeFlexTrain::kOnly) return a.hp;
     return a.saveMode == kSaveNone && CacheDpProducts(a) ? a.gate : a.hp;
 }
 
@@ -23,7 +25,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     if (!rows || !cols) return;
     BwdSwi swi;
     BwdSwi::Arguments args;
-    const bool compressed = a.saveMode == MegaMoeTrainW8A8::kSaveMxFp8;
+    const bool compressed = SaveMode() == MegaMoeTrainW8A8::kSaveMxFp8;
     args.gatePlaneGmAddr = Addr(compressed ? a.gateq : a.gate);
     args.upPlaneGmAddr = Addr(compressed ? a.upq : a.up);
     if (compressed) {
@@ -44,8 +46,8 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.baseN = 256;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
     const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
-    args.savedGateUpMode = a.saveMode;
-    args.topkWeightType = a.topkWeightType;
+    args.savedGateUpMode = SaveMode();
+    args.topkWeightType = MegaMoeFlexTrain::Fp32Topk(a);
     args.aggressivePipe = aggressivePipe;
     swi.Init(args);
     swi.UpdateGlobalAddr(0);
@@ -64,10 +66,20 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
 #endif
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
-        LoadBFMatrix(first, a.db + offset * 2, batch, cols, a.ffn);
+        // The aggressive MX path queues dHp and P between its first two loads.
+        const bool groupedLoad = readyGrad_ && compressed && aggressivePipe && a.hidden == 3584U &&
+                                 a.ffn == 1792U && a.world == 32U && cols == 256U;
+        if (groupedLoad) {
+            SyncFunc<HardEvent::V_MTE2>();
+            SyncFunc<HardEvent::MTE3_MTE2>();
+        } else {
+            // The Gate/Up MTE2 fence also covers this dHp load.
+            LoadBFMatrix<false>(first, a.db + offset * 2, batch, cols, a.ffn);
+        }
         bool hpCarried = false;
         swi.template SwiGLUGrad<false>({batch, cols, 0, 0}, {int64_t(offset), 0, 0, 0, 0, 0},
-                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried});
+                                       HpTokenConsumer{this, e, localRow + base, col, hpCarried},
+                                       groupedLoad ? Addr(a.db + offset * 2) : nullptr);
         const bool publishHp = readyGrad_ && UsesDyStripes(e, Rows(e));
         const bool publishFeature = readyGrad_ && publishEarlyDx;
         // Independent MTE3->S tickets. Do not recycle the quantizer's
@@ -79,8 +91,8 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         // intact through the two quantizers. Keep these feature-direction
         // representations independent of the token-direction wgrad work.
         const uint64_t dzOffset = uint64_t(row) * (2 * a.ffn) + col;
-        const bool paired128 = aggressivePipe && FullDzTokenTile(batch, cols) && UsesFlexVectorPath();
-        if (aggressivePipe) {
+        const bool paired128 = FullDzTokenTile(batch, cols);
+        if (paired128 || aggressivePipe) {
             // In the full Hp path QuantizeTileSlot consumes the matching Hp
             // credit before writing each feature slot, including shared slot 1.
             if (!hpCarried) {
@@ -115,6 +127,20 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         }
     }
 }
+
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+// Restore full rows before reducing so FlexBal page boundaries never change the FP32 tree.
+__aicore__ inline void ReduceDualAxisRows(LocalTensor<float> sums, LocalTensor<float> products,
+                                           uint32_t rows, uint32_t f, uint32_t scratchOffset)
+{
+    for (uint32_t i = 0; i < rows; ++i) {
+        auto sum = MegaMoeImpl::ReduceTopkGradRowDualAxis(products[i * f], f, scratchOffset);
+        SyncFunc<HardEvent::V_S>();
+        sums.SetValue(i, sum.GetValue(0));
+        SyncFunc<HardEvent::S_V>();
+    }
+}
+#endif
 
 // Across independent rows, keep the existing single group's fold and carries.
 __aicore__ inline void ReduceDpSingleGroupBatch(LocalTensor<float> sums, LocalTensor<float> products,
@@ -232,7 +258,8 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
     uint32_t row = nextRow ? *nextRow : worker * batch;
     if (row >= rows || row + Min(batch, rows - row) > readyRows) return;
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, kProductsBytes / sizeof(float)};
-    LocalTensor<float> sums{TPosition::VECCALC, 134144, 8};
+    constexpr uint32_t kSumsOffset = 134144U;
+    LocalTensor<float> sums{TPosition::VECCALC, kSumsOffset, 8};
     const bool cachedProducts = CacheDpProducts(a);
     BwdSwi swi;
     if (!cachedProducts) {
@@ -240,7 +267,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         args.gatePlaneGmAddr = Addr(a.gate);
         args.upPlaneGmAddr = Addr(a.up);
         args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-        args.savedGateUpMode = a.saveMode;
+        args.savedGateUpMode = SaveMode();
         swi.Init(args);
         swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
         swi.SetDpInput(Addr(a.db));
@@ -278,8 +305,15 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         // The previous dP scatter, current reduction and next prefetch each
-        // need their own route map. Product and cast buffers remain two-way.
-        const bool overlap = !a.topkWeightType && plan.width == f;
+        // need their own route map. BF16 alternates cast outputs. FP32 has no
+        // cast, so keep its previous AR result intact until the scalar read.
+        const bool overlap = plan.width == f;
+        constexpr uint32_t kResultStride = 256U;
+        static_assert(kSumsOffset + 2U * kResultStride <= 135168U);
+        const auto arResult = [&](uint32_t slot) __aicore__ {
+            const uint32_t offset = kSumsOffset + (MegaMoeFlexTrain::Fp32Topk(a) ? slot * kResultStride : 0U);
+            return LocalTensor<float>{TPosition::VECCALC, offset, 8};
+        };
         const auto loadProducts = [&](uint32_t row, uint32_t slot, uint32_t map) __aicore__ {
             const auto event = slot ? EVENT_ID1 : EVENT_ID0;
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
@@ -311,12 +345,19 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             LocalTensor<float> view{TPosition::VECCALC, slot ? kReductionScratchOffset : kProductsOffset,
                                     kProductsBytes / sizeof(float)};
             const uint32_t take = rows - row < batch ? rows - row : batch;
-            uint32_t shape[2] = {take, f};
             WaitFlag<HardEvent::MTE2_V>(event);
             PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            auto result = (plan.width == f) ? arResult(slot) : sums;
+            if (plan.width == f && MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
+            ReduceDualAxisRows(result, view, take, f, kGroupedScratchOffset);
+#else
             if (plan.width == f) {
+                uint32_t shape[2] = {take, f};
+                auto result = arResult(slot);
+                if (MegaMoeFlexTrain::Fp32Topk(a)) SyncFunc<HardEvent::S_V>();
                 AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
-                    sums, view, view.ReinterpretCast<uint8_t>(), shape, false);
+                    result, view, view.ReinterpretCast<uint8_t>(), shape, false);
             } else if (stripeCount <= plan.stripesPerGroup && fitsGrouped(take)) {
                 ReduceDpSingleGroupBatch(sums, view, take, f, plan.width, stripeCount, kGroupedScratchOffset);
             } else {
@@ -327,16 +368,19 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                     SyncFunc<HardEvent::S_V>();
                 }
             }
+#endif
             SetFlag<HardEvent::V_MTE2>(event);
             if (overlap) {
-                // Queue this AR + Cast before scattering the preceding results.
+                // Queue this AR and any cast before scattering the preceding results.
                 // Wait before advancing so the slot and its map are safe to read.
-                LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + slot * 64U, 32};
-                PipeBarrier<PIPE_V>();
-                SyncFunc<HardEvent::S_V>();
-                Cast(compact, sums, RoundMode::CAST_RINT, take);
+                if (!MegaMoeFlexTrain::Fp32Topk(a)) {
+                    LocalTensor<bfloat16_t> compact{TPosition::VECOUT, 135168U + slot * 64U, 32};
+                    PipeBarrier<PIPE_V>();
+                    SyncFunc<HardEvent::S_V>();
+                    Cast(compact, sums, RoundMode::CAST_RINT, take);
+                }
                 SetFlag<HardEvent::V_S>(EVENT_ID4);
-                if (pendingCount) SendDpRows(pendingRow, pendingCount, sums, pendingSlot, true, pendingMap);
+                if (pendingCount) SendDpRows(pendingRow, pendingCount, arResult(pendingSlot), pendingSlot, true, pendingMap);
                 WaitFlag<HardEvent::V_S>(EVENT_ID4);
                 pendingRow = row;
                 pendingCount = take;
@@ -348,7 +392,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
             map = nextMap;
         }
-        if (pendingCount) SendDpRows(pendingRow, pendingCount, sums, pendingSlot, true, pendingMap);
+        if (pendingCount) SendDpRows(pendingRow, pendingCount, arResult(pendingSlot), pendingSlot, true, pendingMap);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
@@ -404,6 +448,9 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
             }
         }
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        ReduceDualAxisRows(sums, products, take, f, kReductionScratchOffset);
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -420,6 +467,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         SyncFunc<HardEvent::V_S>();
         SendDpRows(row, take, sums, dpSlot);
     }
@@ -467,6 +515,7 @@ __aicore__ inline void ReduceGroupedDpBatch(LocalTensor<float> dst, LocalTensor<
     AscendC::Muls(dst, partial, 1.0F, rows);
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t workers, uint32_t* dxVisit,
                                                  uint32_t* dxSequence, uint32_t page, OwnerDpPair* pair)
 {
@@ -494,7 +543,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     // product planes in this case, with Gate as the high plane.
     constexpr bool cachedProducts = true;
 #else
-    const bool compressed = a.saveMode == kSaveMxFp8;
+    const bool compressed = SaveMode() == kSaveMxFp8;
     const bool cachedProducts = CacheDpProducts(a);
 #endif
     const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
@@ -520,14 +569,14 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     const bool pipeline = prefetchMaps ||
                           (cachedProductsFit && plan.width == f && a.flexbalFastPath && UsesReplicaSchedule());
     const uint32_t sendShift = pipeline ? DpUb::sendShift : 0;
-    // Only the owner sender's terminal dP pass. Preserve early page service,
-    // grouped reductions and FP32 scatter. The current eight-row AR and cast
-    // can execute while scalar scatters the preceding batch from another bank.
+    // In the terminal dP pass scalar scatters the preceding batch while AR
+    // reduces the next one. Keep either the BF16 cast or the original FP32
+    // sums live alongside the matching map until the scatter has read them.
     const bool overlap = (a.backwardTransportFlags & kDpOverlap) && readyGrad_ && dxVisit && !wholePage &&
-                         flexBatch && plan.width == f && !a.topkWeightType && a.mapStride <= 8U;
+                         flexBatch && plan.width == f && a.mapStride <= 8U;
+    const bool stageFp32 = overlap && MegaMoeFlexTrain::Fp32Topk(a);
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
-    LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + sendShift, kMaxBatchRows};
 #if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
     BwdSwi swi;
     BwdSwi::Arguments args;
@@ -539,7 +588,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     args.upLowGmAddr = Addr(a.upLow);
     args.upHighGmAddr = Addr(a.upHigh);
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-    args.savedGateUpMode = a.saveMode;
+    args.savedGateUpMode = SaveMode();
     swi.Init(args);
     swi.UpdateNextProblem({0, 2 * f, a.hidden, 0});
     swi.SetDpInput(Addr(a.db));
@@ -653,7 +702,16 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
         MegaMoeBalance::GradientPoll reduce;
         if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4404);
 #endif
+        LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + (stageFp32 ? shift : sendShift), kMaxBatchRows};
+        if (stageFp32) SyncFunc<HardEvent::S_V>();
         PipeBarrier<PIPE_V>();
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        // Both product banks are live when prefetching. A pipelined batch fits
+        // eight rows of F <= 2944, so one row needs 64 partials and 8 result slots.
+        constexpr uint32_t afterBanks = DpUb::alternate + (DpUb::alternate - DpUb::products);
+        static_assert(afterBanks + (64U + 8U) * sizeof(float) <= DpUb::maps + DpUb::sendShift);
+        ReduceDualAxisRows(sums, current, take, f, pipeline ? afterBanks : reductionScratchOffset);
+#else
         if (plan.width == f) {
             uint32_t shape[2] = {take, f};
             AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(
@@ -673,11 +731,14 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 SyncFunc<HardEvent::S_V>();
             }
         }
+#endif
         if (overlap) {
-            LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + shift, 32};
-            PipeBarrier<PIPE_V>();
-            SyncFunc<HardEvent::S_V>();
-            Cast(compact, sums, RoundMode::CAST_RINT, take);
+            if (!stageFp32) {
+                LocalTensor<bfloat16_t> compact{TPosition::VECOUT, DpUb::compact + shift, 32};
+                PipeBarrier<PIPE_V>();
+                SyncFunc<HardEvent::S_V>();
+                Cast(compact, sums, RoundMode::CAST_RINT, take);
+            }
             SetFlag<HardEvent::V_S>(EVENT_ID4);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
             reduce.Stop();
@@ -688,7 +749,9 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 if (traceDp)
                     reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, pendingRow, pendingTake, 0x4405);
 #endif
-                SendFlexDpRows(pendingTake, sums, prev, sendShift + prev * DpUb::stageBytes, true);
+                const uint32_t prevShift = sendShift + prev * DpUb::stageBytes;
+                LocalTensor<float> prevSums{TPosition::VECCALC, DpUb::sums + prevShift, kMaxBatchRows};
+                SendFlexDpRows(pendingTake, prevSums, prev, prevShift, !stageFp32);
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
                 reduce.Stop();
 #endif
@@ -704,7 +767,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
 #endif
                 waitCompact();
-                SendFlexDpRows(take, sums, dpSlot, shift, true);
+                SendFlexDpRows(take, sums, dpSlot, shift, !stageFp32);
                 pendingTake = 0U;
             }
         } else {
@@ -847,7 +910,7 @@ __aicore__ inline void FusedTrain::QuantizeDzTokens(LocalTensor<bfloat16_t> gate
     const uint32_t width = 2U * a.ffn;
     const auto q = Addr(a.zt + uint64_t(before) * width);
     const auto scale = Addr(a.szt + uint64_t(before / 32) * width);
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    const bool aggressivePipe = paired128 || (a.hidden < 7168U) || (a.tokens < 2048U);
     // Full tiles inherit the feature credits. In the ready path, seed
     // and drain short tiles only once. Legacy keeps its plane-major order
     // and independent credits, including for non-EP32 shapes.
@@ -916,6 +979,7 @@ __aicore__ inline void FusedTrain::TokenQuantRange(uint64_t source, uint64_t q, 
     }
 }
 
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, uint64_t scale, uint32_t width,
                                                   uint32_t worker, uint32_t workers, uint32_t rows, uint32_t firstRow,
                                                   uint32_t paddedBefore, uint32_t pitch)

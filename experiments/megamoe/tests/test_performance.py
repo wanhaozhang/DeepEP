@@ -69,6 +69,21 @@ def test_launch_barrier_scope(monkeypatch, previous):
     assert os.environ.get(key) == previous
 
 
+def test_training_rendezvous_order(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from experiments.megamoe.tests import training_kernel_benchmark as bench
+
+    calls = []
+    dist = SimpleNamespace(barrier=lambda group: calls.append(group))
+    npu = SimpleNamespace(synchronize=lambda: calls.append("sync"))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(distributed=dist, npu=npu))
+    monkeypatch.setitem(sys.modules, "torch.distributed", dist)
+    monkeypatch.setattr(bench.time, "sleep", calls.append)
+    bench.finish_previous("training-group")
+    assert calls == ["sync", 0.002, "training-group"]
+
+
 def test_training_entry_intervals_exclude_barriers_and_warmup():
     from experiments.megamoe.tests.training_kernel_benchmark import extract_intervals
 

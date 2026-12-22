@@ -120,6 +120,8 @@ void CheckOwnerFold()
     static_assert(OwnerReplyFor(false, false) == OwnerComplete);
     static_assert(OwnerReplyFor(true, true) == AssistSum);
     static_assert(OwnerReplyFor(false, true) == OwnerBusy);
+    static_assert(!WorthOwnerAssist(3, false) && WorthOwnerAssist(4, false));
+    static_assert(!WorthOwnerAssist(9, true) && WorthOwnerAssist(10, true));
     constexpr uint32_t groups = 32, workers = 2 * groups;
     // Sweep different late groups, including no late or all late. A mixed
     // 32/64 assignment can cover dX yet duplicate or omit a dP byte stripe.
@@ -194,6 +196,12 @@ void CheckOwnerRotation()
 void CheckOwnerGradTail()
 {
     using Tail = OwnerGradTail;
+    static_assert(!Tail::ProtectLast(0, 4096, 7, 32));
+    static_assert(!Tail::ProtectLast(1, 4096, 7, 32));
+    static_assert(!Tail::ProtectLast(3, 2304, 7, 32));
+    static_assert(Tail::ProtectLast(3, 2305, 7, 32));
+    static_assert(!Tail::ProtectLast(0x80000001U, 1536, 10, 32));
+    static_assert(Tail::ProtectLast(0x80000001U, 1537, 10, 32));
     // All placements of nonempty and shared home slots, including holes,
     // trailing empty slots, and a chain too expensive to defer.
     for (uint32_t mask = 0; mask < 256; ++mask) {

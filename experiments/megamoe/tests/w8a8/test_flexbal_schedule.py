@@ -29,8 +29,8 @@ def test_backward_device_cursors(tmp_path, fixture):
 
 
 @pytest.mark.parametrize("detail", [False, True])
-@pytest.mark.parametrize("train_only", [False, True])
-def test_backward_dp_overlap(tmp_path, detail, train_only):
+@pytest.mark.parametrize("train_only,product", [(False, False), (True, False), (True, True)])
+def test_backward_dp_overlap(tmp_path, detail, train_only, product):
     """Execute the actual page, donation, dX poll and scatter loops on the host."""
     stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage"
     vector = (stage / "mega_moe_w8a8_vector_backward.hpp").read_text(encoding="utf-8")
@@ -44,7 +44,7 @@ def test_backward_dp_overlap(tmp_path, detail, train_only):
         start = source.index(f"__aicore__ inline void FusedTrain::{name}(")
         definitions.append(source[start:source.index("\n}", start) + 2])
     (tmp_path / "dp_overlap_device.hpp").write_text("\n".join(definitions), encoding="utf-8")
-    _run_device_fixture(tmp_path, "dp_overlap", detail)
+    _run_device_fixture(tmp_path, "dp_overlap", detail, product=product)
 
 
 @pytest.mark.parametrize("detail", [False, True])
@@ -53,13 +53,14 @@ def test_forward_fix_carry(tmp_path, detail):
 
 
 @pytest.mark.parametrize("ub", [196608, 253952])
-def test_forward_shared_early(tmp_path, ub):
+@pytest.mark.parametrize("product", [False, True])
+def test_forward_shared_early(tmp_path, ub, product):
     # Execute the real reduction, waits, UB offsets and suffix on host mocks.
     stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_unpermute_forward.hpp"
     source = stage.read_text(encoding="utf-8")
     (tmp_path / "shared_early_device.hpp").write_text(source, encoding="utf-8")
     (tmp_path / "shared_early_ub.hpp").write_text(f"#define TEST_UB_SIZE {ub}U\n", encoding="utf-8")
-    _run_device_fixture(tmp_path, "shared_early")
+    _run_device_fixture(tmp_path, "shared_early", product=product)
 
 
 def test_forward_burst8(tmp_path):
@@ -158,7 +159,79 @@ def test_forward_dispatch_meta_batch(tmp_path):
     _run_device_fixture(tmp_path, "dispatch_meta_batch")
 
 
-def _run_device_fixture(tmp_path, fixture, detail=False):
+@pytest.mark.parametrize("detail", [False, True])
+def test_fused_timer_records(tmp_path, detail):
+    # Compare every cycle read, synchronization and GM write in order.
+    reference = _run_device_fixture(tmp_path, "timer_records", detail)
+    outlined = _run_device_fixture(tmp_path, "timer_records", detail, product=True)
+    assert reference and reference == outlined
+
+
+@pytest.mark.parametrize("product", [False, True])
+def test_weight_output_dispatch(tmp_path, product):
+    # Only the GEMM math is mocked. Compile the actual weight dispatch and
+    # verify the selected result type, coordinates and transpose option.
+    device = HERE.parents[1] / "csrc/kernels/mega_moe/catlass_gmm"
+    code = (device / "mega_moe_w8a8_catlass_backward.hpp").read_text(encoding="utf-8")
+    start = code.index("    __aicore__ inline void RunWeightPublishRange(")
+    start = code.rindex("    template <class PublishTile>", 0, start)
+    end = code.index("\n};", start)
+    (tmp_path / "weight_dispatch.hpp").write_text(code[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "weight_dispatch", product=product)
+
+
+def test_fused_owner_drain(tmp_path):
+    _run_device_fixture(tmp_path, "owner_sum", product=True)
+
+
+@pytest.mark.parametrize("product", [False, True])
+def test_replica_dy_dispatch(tmp_path, product):
+    """Run the actual W2/dY scheduler with host event and publication checks."""
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+    source = stage.read_text(encoding="utf-8")
+    start = source.index("__aicore__ inline uint32_t FusedTrain::DispatchTiles(")
+    end = source.index("\n}", start) + 2
+    (tmp_path / "dispatch_tiles.inc").write_text(source[start:end], encoding="utf-8")
+    start = source.rindex("const uint32_t home =", 0, source.index("const bool interleaveW2 ="))
+    # Bound both slices by W2/dY operations, independent of surrounding replay and AIV0 work.
+    plan = "PrepareWavePlans();"
+    end = source.index(plan, start) + len(plan)
+    dispatch = source.index("if (interleaveW2) {", end)
+    last_call = source.index("DispatchTiles(0U, a.experts, 0U);", dispatch)
+    finish = source.index("}", last_call) + 1
+    (tmp_path / "dispatch_passes.inc").write_text(source[start:end] + "\n" + source[dispatch:finish], encoding="utf-8")
+    _run_device_fixture(tmp_path, "replica_dy", product=product)
+
+
+@pytest.mark.parametrize("product", [False, True])
+def test_dx_ready_rows(tmp_path, product):
+    """Use actual dX selection, ready counters and per-lane cursor on both shapes."""
+    device = HERE.parents[1] / "csrc/kernels/mega_moe"
+    header = (device / "mega_moe_w8a8_backward.hpp").read_text(encoding="utf-8")
+    schedule = (device / "stage/mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    names = ("SaveMode", "DispatchBf16", "UsesBackwardUdma", "UsesReplicaSchedule",
+             "UsesFlexVectorPath", "FlexPipeline", "UsesWholeDxRows", "UsesUdmaDxHalves", "UsesDxPutWindows",
+             "UsesFlexTrainingProfile", "IsTraining200B32", "UsesDxTeam16", "UsesDxTeamBurst", "UsesDxTeams",
+             "DxWindowPeers", "UsesXStripes")
+    methods = []
+    for name in names:
+        result = "uint32_t" if name in ("SaveMode", "DxWindowPeers") else "bool"
+        start = header.index(f"    __aicore__ inline {result} {name}(")
+        methods.append(header[start:header.index("\n    }", start) + 6])
+    start = header.index("    struct DpDuringDxDrain")
+    methods.append(header[start:header.index("    __aicore__ inline void ComputeDBTiles", start)])
+    (tmp_path / "dx_methods.hpp").write_text("\n".join(methods), encoding="utf-8")
+    start = schedule.index("__aicore__ inline bool FusedTrain::SendFlexDxGroup(")
+    end = schedule.index("\n}", schedule.index("FusedTrain::SendNextDxRowGroup(", start)) + 2
+    replay = []
+    for name in ("PeerwiseSourceReady", "UsesReplayRowReady"):
+        index = schedule.index(f"__aicore__ inline bool FusedTrain::{name}(")
+        replay.append(schedule[index:schedule.index("\n}", index) + 2])
+    (tmp_path / "dx_rows_device.hpp").write_text("\n".join([*replay, schedule[start:end]]), encoding="utf-8")
+    _run_device_fixture(tmp_path, "dx_rows", product=product)
+
+
+def _run_device_fixture(tmp_path, fixture, detail=False, product=False):
     compiler = shutil.which("g++") or shutil.which("clang++")
     zig = os.environ.get("ZIG_EXE")
     if not compiler and not zig:
@@ -166,9 +239,11 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
     exe = tmp_path / ("pipeline.exe" if os.name == "nt" else "pipeline")
     command = [compiler] if compiler else [zig, "c++"]
     extra = ["-DDEEPEP_MEGAMOE_TIMER_DETAIL"] if detail else []
-    if fixture in ("save_batch", "dp_overlap", "shared_early"):
+    if product:
+        extra.append("-DDEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1")
+    if fixture in ("dw1_stripe", "save_batch", "dp_overlap", "shared_early", "dx_rows", "weight_dispatch", "replica_dy"):
         extra.append("-I" + str(tmp_path))
-    if fixture == "peer_cut":
+    if fixture in ("peer_cut", "dx_rows", "timer_records", "replica_dy"):
         extra.extend(["-iquote", str(HERE.parents[3])])
     if fixture in ("dx_teams", "owner_sum", "burst8"):
         headers = (("mc2_common/mc2_kernel_utils.hpp", "timer/ascend_timer_device.hpp")
@@ -176,11 +251,23 @@ def _run_device_fixture(tmp_path, fixture, detail=False):
         for name in ("kernel_operator.h", *headers):
             (tmp_path / name).parent.mkdir(exist_ok=True)
             (tmp_path / name).touch()
-        extra = ["-I" + str(tmp_path)]
+        extra.append("-I" + str(tmp_path))
     # Zig c++ -O2 sets NDEBUG. The host fixtures check device invariants with assert.
     subprocess.run([*command, "-std=c++17", "-O2", "-UNDEBUG", *extra, "-I" + str(HERE.parents[1] / "csrc"),
                     str(HERE / f"{fixture}_test.cpp"), "-o", str(exe)], check=True, timeout=120)
-    subprocess.run([str(exe)], check=True, timeout=45)
+    return subprocess.run([str(exe)], check=True, timeout=45,
+                          stdout=subprocess.PIPE if fixture == "timer_records" else None).stdout
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_dw1_stripe_poll(tmp_path, detail):
+    stage = HERE.parents[1] / "csrc/kernels/mega_moe/stage/mega_moe_w8a8_schedule_backward.hpp"
+    source = stage.read_text(encoding="utf-8")
+    start = source.index("__aicore__ inline bool FusedTrain::FindReadyDw1(")
+    end = source.index("\n}", start) + 2
+    prefix = "#define DEEPEP_MEGAMOE_TIMER 1\n" if detail else ""
+    (tmp_path / "dw1_poll_device.hpp").write_text(prefix + source[start:end], encoding="utf-8")
+    _run_device_fixture(tmp_path, "dw1_stripe", detail)
 
 
 def test_physical_wave_coverage():

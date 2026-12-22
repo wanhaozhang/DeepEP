@@ -2,6 +2,7 @@
 
 import gc
 import importlib
+import numpy as np
 import threading
 import weakref
 from types import SimpleNamespace
@@ -231,3 +232,449 @@ def test_single_block_mx_direction(monkeypatch):
     assert torch.equal(sf.view(torch.uint8), expected)
     with pytest.raises(ValueError, match="32x32"):
         op.PreparedW8A8Weight.from_block_mx(data, sf)
+
+
+@pytest.mark.parametrize("with_shared,shared_recompute", [(False, False), (True, False), (True, True)])
+def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, shared_recompute):
+    symm_buffer_type = api.SymmBuffer
+    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
+    h, f, e = 256, 256, 2
+    slot_bytes = 6 * e * h * f * 33 // 32
+    arena_slab = torch.empty(slot_bytes, dtype=torch.uint8)
+    sym_base = 0x400000
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+            self.waits = []
+            self.events = 0
+
+        def wait_event(self, event):
+            self.waits.append(event)
+
+        def record_event(self):
+            self.events += 1
+            return (self.name, self.events)
+
+    caller = _Stream("caller")
+    weight_stream = _Stream("weight")
+    current = caller
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: current), raising=False)
+    monkeypatch.setattr(api, "npu_api", lambda: torch.npu)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+
+    def fake_block_quant(weight):
+        m, k = weight.shape[-2:]
+        q = torch.zeros_like(weight, dtype=torch.float8_e4m3fn)
+        s = torch.zeros((*weight.shape[:-2], m, k // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        st = torch.zeros((*weight.shape[:-2], m // 32, k // 2), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        if weight.shape == (2 * f, h):
+            s_pair = torch.zeros((m, k // 64, 2), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            st_pair = torch.zeros((m // 64, k, 2), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            return q, s_pair, st_pair
+        return q, torch.zeros((*weight.shape[:-2], m, k // 64, 2), dtype=torch.uint8).view(torch.float8_e8m0fnu), torch.zeros((*weight.shape[:-2], m // 64, k, 2), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    monkeypatch.setattr(op, "_block_quant", fake_block_quant)
+    monkeypatch.setattr(flex, "_block_quant", fake_block_quant)
+    monkeypatch.setattr(flex, "_shared_block_operand", lambda v: (torch.zeros((v.shape[0], v.shape[1]), dtype=torch.float8_e4m3fn), torch.zeros((v.shape[0], v.shape[1] // 32), dtype=torch.uint8)))
+    monkeypatch.setattr(flex, "_shared_operand", lambda v: (v, v))
+    monkeypatch.setattr(flex, "_token_operand", lambda v: (v, v))
+    monkeypatch.setattr(flex, "_shared_dgrad_from_blocks", lambda *_: tuple(torch.zeros(4, dtype=torch.uint8) for _ in range(4)))
+    monkeypatch.setattr(
+        flex,
+        "_prepare_shared_planes",
+        lambda sw1, sw2: (
+            (
+                torch.zeros((2 * f, h), dtype=torch.float8_e4m3fn),
+                torch.zeros((2 * f, h // 32), dtype=torch.uint8),
+                torch.zeros((h, f), dtype=torch.float8_e4m3fn),
+                torch.zeros((h, f // 32), dtype=torch.uint8),
+            ),
+            (
+                (torch.zeros((2 * f, h), dtype=torch.float8_e4m3fn), None, torch.zeros((2 * f // 32, h, 2), dtype=torch.uint8)),
+                (torch.zeros((h, f), dtype=torch.float8_e4m3fn), None, torch.zeros((h // 32, f, 2), dtype=torch.uint8)),
+            ),
+        ),
+    )
+
+    def make_view(like, addr, shape, dtype, keepalive):
+        off = addr - arena_slab.data_ptr()
+        nbytes = int(torch.empty((), dtype=dtype).element_size())
+        for dim in shape:
+            nbytes *= dim
+        return arena_slab[off : off + nbytes].view(dtype).view(shape)
+
+    ext = SimpleNamespace(
+        _StreamAllocations=lambda: SimpleNamespace(remember=lambda tensors: None),
+        _symmetric_weight_view=make_view,
+    )
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(flex, "_extension", lambda: ext)
+
+    from types import MethodType
+
+    class _Buf:
+        pass
+
+    buf = _Buf()
+    buf._device = torch.device("cpu")
+    buf._lock = threading.Lock()
+    buf._w8a8_training = True
+    buf.flexbal = True
+    buf._p1_udma_replica_pipeline = True
+    buf._udma_stages = 31
+    buf.fuse_shared_and_redispatch = True
+    buf.shared_precision = "mxfp8"
+    buf._shared_weight_quant = "2d"
+    buf.save_shared_gate_up = not shared_recompute
+    buf.shared_gmm1_save_type = "none" if shared_recompute else "bf16"
+    buf.gmm1_save_type = "mxfp8"
+    buf.save_dispatched_x = False
+    buf.dispatch_bf16 = False
+    buf.flexbal_owner_push = False
+    buf.flexbal_planner = "greedy"
+    buf.group = SimpleNamespace(size=lambda: 1)
+    buf.flexbal_proportional = False
+    buf.flexbal_fixed_owner = False
+    buf.flexbal_locality_quota = False
+    buf.shared_forward = None
+    buf.shared_backward = None
+    buf.dispatch_rebuilder = None
+    buf.dispatch_rebuilder_factory = None
+    buf._host_plan_cache = {}
+    buf._weight_stream = weight_stream
+    buf._sequence = 0
+    buf._gradient_epoch = 0
+    buf._balance_offset = 0
+    buf._symmetric_weight_layers = 1
+    buf._symmetric_weight_layer_bytes = slot_bytes
+    buf._symmetric_weight_range = (arena_slab.data_ptr(), sym_base, slot_bytes)
+    buf._symmetric_weight_arena = SimpleNamespace(
+        local_address=lambda off, n: arena_slab.data_ptr() + off,
+        keepalive=lambda: arena_slab,
+    )
+    buf._symmetric_weight_slot_epochs = [0]
+    buf._symmetric_weight_slot_ready = [None]
+    for method_name in (
+        "_symmetric_weight_addresses",
+        "_wait_symmetric_slot_free",
+        "_record_symmetric_slot_ready",
+        "_mark_symmetric_slot_used",
+        "_bump_symmetric_slot_epoch",
+        "_check_symmetric_slot_epoch",
+        "_slot_allocator",
+        "_stage_symmetric_weights",
+    ):
+        setattr(buf, method_name, MethodType(getattr(symm_buffer_type, method_name), buf))
+    buf.hidden, buf.intermediate_hidden, buf.num_experts, buf.num_topk = h, f, e, 1
+    buf.num_max_tokens_per_rank, buf.max_recv_tokens = 2, 4
+    buf.num_shared_experts = int(with_shared)
+    buf.x = torch.ones((2, h), dtype=torch.bfloat16)
+    buf.topk_idx = torch.zeros((2, 1), dtype=torch.int32)
+    buf.topk_weights = torch.ones((2, 1), dtype=torch.float32)
+    buf._prepare = lambda *a, **kw: None
+
+    layer_tag = []
+
+    def forward(x, ids, p, q1, q2, s1, s2, out, *args):
+        out.copy_(x)
+        return SimpleNamespace(
+            counts=torch.tensor([len(x)], dtype=torch.int32),
+            routes=torch.zeros((len(x), 8), dtype=torch.int32),
+            offsets=torch.zeros(2 * e + 1, dtype=torch.int32),
+            gate_up=torch.zeros((len(x), 2 * f + f // 16), dtype=torch.uint8),
+        )
+
+    def backward(dy, p, x, scales, maps, offsets, z, weights, limit, capture, inputs, shared, *args,
+                 weight_grad_out, **kw):
+        assert buf._lock.locked() is True
+        idx = layer_tag[-1]
+        for grad in (*weight_grad_out, *(shared[4:6] if with_shared else ())):
+            grad.fill_(idx)
+        return dy, torch.ones_like(p), *weight_grad_out, None
+
+    buf._runtime = SimpleNamespace(
+        rank=0, world_size=1, ensure_alive=lambda: None, use_caller_stream=lambda: current,
+    )
+    buf._balance = SimpleNamespace(
+        aic_workers=2,
+        make_forward_descriptor=lambda *a, **kw: object(),
+    )
+    buf._plan = SimpleNamespace(training_forward=forward)
+    buf._prepare_w8a8_backward = lambda dy: SimpleNamespace(backward=backward)
+
+    from deep_ep_experimental.megamoe import balancing_plan
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", lambda dst, src, group=None: dst.copy_(src[None]))
+    monkeypatch.setattr(
+        balancing_plan,
+        "plan_expert_balance",
+        lambda *a, **kw: SimpleNamespace(
+            physical_to_logical=np.array([[0, 1, -1, -1]], dtype=np.int32),
+            source_counts=np.array([[2, 0]], dtype=np.int32),
+            is_identity=True,
+        ),
+    )
+    monkeypatch.setattr(balancing_plan, "remap_physical_ids_fast", lambda plan, rank, ids_np: ids_np)
+    monkeypatch.setattr(api, "SymmBuffer", _Buf)
+
+    x = torch.ones((2, h), dtype=torch.bfloat16, requires_grad=True)
+    x_input = x
+    layer_records = []
+    for layer_id in (1, 2):
+        w1 = torch.empty((e, 2 * f, h), dtype=torch.bfloat16)
+        w2 = torch.empty((e, h, f), dtype=torch.bfloat16)
+        sw = (
+            (torch.empty((1, 2 * f, h), dtype=torch.bfloat16), torch.empty((1, h, f), dtype=torch.bfloat16))
+            if with_shared
+            else None
+        )
+        # Prepare forward-only on weight_stream into single slot 0
+        current = weight_stream
+        prepared = api.prepare_w8a8_weights(
+            w1, w2, sym_buffer=buf, symmetric_layer=0, phase="forward", shared_weights=sw
+        )
+        assert prepared[0].dgrad_pair is None and prepared[1].dgrad_pair is None
+        fwd_refs = [weakref.ref(t) for w in prepared for t in w.forward_pair]
+        if with_shared:
+            assert prepared.shared.dgrad == ()
+            fwd_refs.extend(weakref.ref(t) for t in prepared.shared.forward)
+
+        current = caller
+        destinations = tuple(torch.empty(w.shape) for w in (w1, w2, *(sw or ())))
+        y = torch.empty_like(x_input)
+
+        def make_provider(lid, lw1, lw2, lsw):
+            def provide():
+                # Must run outside buf._lock so prepare_w8a8_weights can acquire buf._lock cleanly.
+                assert not buf._lock.locked()
+                layer_tag.append(lid)
+                nonlocal current
+                prev_stream = current
+                current = weight_stream
+                try:
+                    routed_bwd = api.prepare_w8a8_weights(
+                        lw1,
+                        lw2,
+                        sym_buffer=buf,
+                        symmetric_layer=0,
+                        phase="backward_recompute" if shared_recompute else "backward",
+                        shared_weights=lsw,
+                    )
+                finally:
+                    current = prev_stream
+                return routed_bwd, None
+
+            return provide
+
+        buf.x, buf.topk_idx, buf.topk_weights = x_input, torch.zeros((2, 1), dtype=torch.int32), torch.ones((2, 1), dtype=torch.float32)
+        y_out, _ = flex.run(
+            y, x_input, buf.topk_idx, buf.topk_weights, w1, w2, buf, None, 0,
+            *(sw or (None, None)), prepared=prepared,
+            weight_grad_dtype=torch.float32, weight_grad_out=destinations, return_counts=False,
+            backward_weights_provider=make_provider(layer_id, w1, w2, sw),
+        )
+        saved_ptrs = {t.data_ptr() for t in y_out.grad_fn.saved_tensors if t is not None}
+        assert all(t.data_ptr() not in saved_ptrs for w in prepared for t in w.forward_pair)
+        layer_records.append((layer_id, y_out, destinations, fwd_refs))
+        x_input = y_out
+
+    # Wait on consumer event when overwriting slot 0 on a different stream happened across layers.
+    assert weight_stream.waits
+    del prepared
+    gc.collect()
+    assert all(r() is None for *_, refs in layer_records for r in refs)
+
+    (dx,) = torch.autograd.grad(layer_records[-1][1], x, torch.ones_like(layer_records[-1][1]))
+    assert torch.equal(dx, torch.ones_like(x))
+    for layer_id, _, destinations, _ in layer_records:
+        assert all(torch.all(dw == layer_id) for dw in destinations)
+
+
+def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch):
+    symm_buffer_type = api.SymmBuffer
+    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
+    h, f, e = 256, 256, 2
+    slot_bytes = 6 * e * h * f * 33 // 32
+    arena_slab = torch.empty(slot_bytes, dtype=torch.uint8)
+    sym_base = 0x400000
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+            self.events = 0
+
+        def wait_event(self, event):
+            pass
+
+        def record_event(self):
+            self.events += 1
+            return (self.name, self.events)
+
+    caller = _Stream("caller")
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: caller), raising=False)
+    monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device=None: caller))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
+    monkeypatch.setattr(api, "SymmBuffer", SimpleNamespace)
+    monkeypatch.setattr(
+        flex, "_block_quant", lambda *_: (_ for _ in ()).throw(AssertionError("unexpected re-quantization"))
+    )
+
+    def make_view(like, addr, shape, dtype, keepalive):
+        off = addr - arena_slab.data_ptr()
+        nbytes = int(torch.empty((), dtype=dtype).element_size())
+        for dim in shape:
+            nbytes *= dim
+        return arena_slab[off : off + nbytes].view(dtype).view(shape)
+
+    ext = SimpleNamespace(
+        _StreamAllocations=lambda: SimpleNamespace(remember=lambda tensors: None),
+        _symmetric_weight_view=make_view,
+    )
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(flex, "_extension", lambda: ext)
+
+    from types import MethodType
+
+    class _Buf:
+        pass
+
+    buf = _Buf()
+    buf._device = torch.device("cpu")
+    buf._lock = threading.Lock()
+    buf._w8a8_training = True
+    buf.flexbal = True
+    buf._p1_udma_replica_pipeline = True
+    buf._udma_stages = 31
+    buf.fuse_shared_and_redispatch = False
+    buf.shared_precision = "mxfp8"
+    buf._shared_weight_quant = "2d"
+    buf.save_shared_gate_up = True
+    buf.gmm1_save_type = "mxfp8"
+    buf.save_dispatched_x = False
+    buf.dispatch_bf16 = False
+    buf.flexbal_owner_push = False
+    buf.flexbal_planner = "greedy"
+    buf.group = SimpleNamespace(size=lambda: 1)
+    buf.flexbal_proportional = False
+    buf.flexbal_fixed_owner = False
+    buf.flexbal_locality_quota = False
+    buf.shared_forward = None
+    buf.shared_backward = None
+    buf.dispatch_rebuilder = None
+    buf.dispatch_rebuilder_factory = None
+    buf._host_plan_cache = {}
+    buf._weight_stream = caller
+    buf._sequence = 0
+    buf._gradient_epoch = 0
+    buf._balance_offset = 0
+    buf._symmetric_weight_layers = 1
+    buf._symmetric_weight_layer_bytes = slot_bytes
+    buf._symmetric_weight_range = (arena_slab.data_ptr(), sym_base, slot_bytes)
+    buf._symmetric_weight_arena = SimpleNamespace(
+        local_address=lambda off, n: arena_slab.data_ptr() + off,
+        keepalive=lambda: arena_slab,
+    )
+    buf._symmetric_weight_slot_epochs = [0]
+    buf._symmetric_weight_slot_ready = [None]
+    for method_name in (
+        "_symmetric_weight_addresses",
+        "_wait_symmetric_slot_free",
+        "_record_symmetric_slot_ready",
+        "_mark_symmetric_slot_used",
+        "_bump_symmetric_slot_epoch",
+        "_check_symmetric_slot_epoch",
+        "_slot_allocator",
+        "_stage_symmetric_weights",
+    ):
+        setattr(buf, method_name, MethodType(getattr(symm_buffer_type, method_name), buf))
+    buf.hidden, buf.intermediate_hidden, buf.num_experts, buf.num_topk = h, f, e, 1
+    buf.num_max_tokens_per_rank, buf.max_recv_tokens = 2, 4
+    buf.num_shared_experts = 0
+    buf.x = torch.ones((2, h), dtype=torch.bfloat16)
+    buf.topk_idx = torch.zeros((2, 1), dtype=torch.int32)
+    buf.topk_weights = torch.ones((2, 1), dtype=torch.float32)
+    buf._prepare = lambda *a, **kw: None
+    buf._runtime = SimpleNamespace(rank=0, world_size=1, ensure_alive=lambda: None, use_caller_stream=lambda: caller)
+    buf._balance = SimpleNamespace(aic_workers=2, make_forward_descriptor=lambda *a, **kw: object())
+    buf._plan = SimpleNamespace(
+        training_forward=lambda x, ids, p, q1, q2, s1, s2, out, *args: (
+            out.copy_(x),
+            SimpleNamespace(
+                counts=torch.tensor([len(x)], dtype=torch.int32),
+                routes=torch.zeros((len(x), 8), dtype=torch.int32),
+                offsets=torch.zeros(2 * e + 1, dtype=torch.int32),
+                gate_up=torch.zeros((len(x), 2 * f + f // 16), dtype=torch.uint8),
+            ),
+        )[1]
+    )
+    layer_tag = []
+    buf._prepare_w8a8_backward = lambda dy: SimpleNamespace(
+        backward=lambda dy, p, *a, weight_grad_out=(), **kw: (
+            [grad.fill_(layer_tag[-1]) for grad in weight_grad_out],
+            (dy, torch.ones_like(p), *weight_grad_out, None),
+        )[1]
+    )
+
+    from deep_ep_experimental.megamoe import balancing_plan
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", lambda dst, src, group=None: dst.copy_(src[None]))
+    monkeypatch.setattr(
+        balancing_plan,
+        "plan_expert_balance",
+        lambda *a, **kw: SimpleNamespace(
+            physical_to_logical=np.array([[0, 1, -1, -1]], dtype=np.int32),
+            source_counts=np.array([[2, 0]], dtype=np.int32),
+            is_identity=True,
+        ),
+    )
+    monkeypatch.setattr(balancing_plan, "remap_physical_ids_fast", lambda plan, rank, ids_np: ids_np)
+
+    def make_ord_pair(fill):
+        def pair(n, k, val):
+            return (
+                torch.full((e, n, k), val, dtype=torch.uint8).view(torch.float8_e4m3fn),
+                torch.full((e, n, k // 64, 2), val + 1, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+            )
+
+        return (
+            op.PreparedW8A8Weight(pair(2 * f, h, fill), pair(h, 2 * f, fill + 10), caller, None),
+            op.PreparedW8A8Weight(pair(h, f, fill + 20), pair(f, h, fill + 30), caller, None),
+        )
+
+    x = torch.ones((2, h), dtype=torch.bfloat16, requires_grad=True)
+    x_input = x
+    records = []
+    for layer_id in (1, 2):
+        w1 = torch.empty((e, 2 * f, h), dtype=torch.bfloat16)
+        w2 = torch.empty((e, h, f), dtype=torch.bfloat16)
+        prepared_ord = make_ord_pair(layer_id * 10)
+        refs = [weakref.ref(t) for w in prepared_ord for t in (*w.forward_pair, *w.dgrad_pair)]
+        destinations = (torch.empty(w1.shape), torch.empty(w2.shape))
+        y = torch.empty_like(x_input)
+
+        def make_provider(lid):
+            def provide():
+                layer_tag.append(lid)
+                return make_ord_pair(lid * 10), None
+
+            return provide
+
+        buf.x = x_input
+        y_out, _ = flex.run(
+            y, x_input, buf.topk_idx, buf.topk_weights, w1, w2, buf, None, 0,
+            prepared=prepared_ord, weight_grad_dtype=torch.float32, weight_grad_out=destinations,
+            return_counts=False, backward_weights_provider=make_provider(layer_id),
+        )
+        assert torch.all(arena_slab[: e * 2 * f * h] == layer_id * 10)
+        records.append((layer_id, y_out, destinations, refs))
+        del prepared_ord
+        x_input = y_out
+
+    gc.collect()
+    assert all(r() is None for *_, refs in records for r in refs)
+    (dx,) = torch.autograd.grad(records[-1][1], x, torch.ones_like(records[-1][1]))
+    assert torch.equal(dx, torch.ones_like(x))
+    for layer_id, _, destinations, _ in records:
+        assert all(torch.all(dw == layer_id) for dw in destinations)

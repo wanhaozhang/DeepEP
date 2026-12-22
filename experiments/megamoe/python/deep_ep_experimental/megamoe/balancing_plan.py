@@ -91,7 +91,7 @@ class FixedOwnerPlan:
                               ("source_quota", 0), ("execution_counts", 0)):
             object.__setattr__(self, name, _readonly(_array(getattr(self, name), name, minimum)))
         for name, minimum, maximum in (("home_experts", 1, _I32_MAX),
-                                       ("replica_slots", 0, 32),
+                                       ("replica_slots", 0, _copy_limit(self.world_size, self.home_experts)),
                                        ("max_recv_tokens", 1, _I32_MAX)):
             object.__setattr__(self, name, _integer(getattr(self, name), name, minimum, maximum))
         contributors = []
@@ -141,6 +141,11 @@ class FixedOwnerPlan:
             raise ValueError("plan metadata does not match its quota contract")
 
 
+def _copy_limit(ep, home):
+    # Device snapshots for E256 use one possible guest slot per home.
+    return home if ep in (2, 4) and home * ep == 256 else 32
+
+
 def plan_from_quota(source_counts, copies, source_quota, *, home_experts, max_recv_tokens):
     """Validate and freeze an explicit placement and exact source quotas.
 
@@ -155,7 +160,7 @@ def plan_from_quota(source_counts, copies, source_quota, *, home_experts, max_re
     ep, experts = source.shape
     if placement.ndim != 2 or placement.shape[0] != ep:
         raise ValueError("copies must have shape [EP, replica_slots]")
-    slots = _integer(placement.shape[1], "replica_slots", 0, 32)
+    slots = _integer(placement.shape[1], "replica_slots", 0, _copy_limit(ep, home))
     if ep * (home + slots) > _I32_MAX:
         raise ValueError("physical expert IDs exceed int32")
     if quota.shape != (ep, experts, ep):
