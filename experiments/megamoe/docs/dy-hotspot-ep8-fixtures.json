@@ -1,0 +1,62 @@
+{
+  "4k": {
+    "original_sha256": "3b41e3171b1eed7638f2e36293626e469dda9c13c09a039d2f4373a41bf0e9c1",
+    "sha256": "e18bc8d35ed422c72092cb7600d28c0089011aa824f8a08530f5e394dd016a19",
+    "ranks": 8,
+    "tokens_per_rank": 4096,
+    "topk": 8,
+    "hot_experts": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "hot_rows_by_source_rank": [
+      4578,
+      4588,
+      330,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "flexbal_capacity": 78080,
+    "flexbal_receive_peak": 32768,
+    "flexbal_replicas": 9
+  },
+  "8k": {
+    "original_sha256": "c4e6032d92426bda0fba5a6fbc64da0b76705c5738403a48da9f9a2156a77480",
+    "sha256": "00838a77bc6ca92e2226fae431a987a11a7d211b6f4266dc648d74a6b9c72a19",
+    "ranks": 8,
+    "tokens_per_rank": 8192,
+    "topk": 8,
+    "hot_experts": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "hot_rows_by_source_rank": [
+      9152,
+      9139,
+      639,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "flexbal_capacity": 75520,
+    "flexbal_receive_peak": 65536,
+    "flexbal_replicas": 10
+  }
+}
