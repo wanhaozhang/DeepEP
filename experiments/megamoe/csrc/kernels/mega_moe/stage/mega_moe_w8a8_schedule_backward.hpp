@@ -428,12 +428,12 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
                     transferBand(row, localFirst, localLast - localFirst, member, owners);
                     transferRemote(localLast, end - localLast);
                 });
-            } else if (a.world == 32U && workers == 32U && a.flexbalFastPath && a.balanceMap &&
+            } else if (workers >= a.world && a.flexbalFastPath && a.balanceMap &&
                        !DispatchBf16() && (a.udmaStages & MegaMoeTransport::BackwardDispatch) &&
                        MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages)) {
                 // Keep the physical QP and ready counter. DispatchDy splits
                 // mixed-source windows into peer runs before issuing GETs.
-                plan.ForEachDyStripe32(base, firstTask, [&](uint32_t row, uint32_t first, uint32_t count) __aicore__ {
+                plan.ForEachDyStripe(base, firstTask, workers, [&](uint32_t row, uint32_t first, uint32_t count) __aicore__ {
                     transferBand(row, first, count, 0U, 1U);
                 });
             } else

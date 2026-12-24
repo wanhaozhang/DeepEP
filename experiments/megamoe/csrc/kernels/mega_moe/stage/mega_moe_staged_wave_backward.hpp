@@ -146,15 +146,16 @@ struct StagedBackwardWavePlan {
     // across experts using the existing exclusive offset. Each lane visits
     // only its own 128-row windows, even when the short tile is visited first.
     template <class Visit>
-    MEGAMOE_BWD_WAVE_HD inline void ForEachDyStripe32(uint32_t base, uint32_t lane, Visit visit) const
+    MEGAMOE_BWD_WAVE_HD inline void ForEachDyStripe(uint32_t base, uint32_t lane, uint32_t lanes, Visit visit) const
     {
         static_assert(tileM == 256);
-        constexpr uint32_t window = 128U, period = 32U * window;
+        constexpr uint32_t window = 128U;
         const uint32_t tail = rows % tileM;
         const uint32_t tailEnd = tail ? VisitOrdinal(tiles - 1U) * tileM + tail : rows;
         const uint32_t phase = base % window;
-        const uint32_t skip = (lane - base / window) % 32U;
-        for (uint32_t start = skip * window; start < rows + phase; start += period) {
+        const uint32_t shift = (base / window) % lanes;
+        const uint32_t skip = (lane + lanes - shift) % lanes;
+        for (uint32_t start = skip * window; start < rows + phase; start += lanes * window) {
             uint32_t pos = start ? start - phase : 0U;
             const uint32_t end = start + window - phase;
             while (pos < rows && pos < end) {
