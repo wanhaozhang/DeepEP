@@ -1,51 +1,93 @@
+# Preserve the include layout inside each ABI. Only explicitly listed
+# headers may cross the boundary between the core and a training variant.
+function(megamoe_stage_w8a8_sources variant src)
+    set(core_headers kernels/common/mega_moe_wave_math.hpp)
+    set(megamoe_headers
+        check.hpp
+        kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp
+        kernels/mega_moe/catlass_gmm/resource.hpp
+        kernels/mega_moe/common/ascend_timer_v2.hpp
+        kernels/mega_moe/common/ascend_timer_v2_device.hpp
+        kernels/mega_moe/common/mega_moe_bf16_peer_row_view.hpp
+        kernels/mega_moe/common/mega_moe_bf16_wave_completion.hpp
+        kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp
+        kernels/mega_moe/common/mega_moe_block_scheduler.hpp
+        kernels/mega_moe/common/mega_moe_constants.hpp
+        kernels/mega_moe/common/mega_moe_exception_dump_policy.hpp
+        kernels/mega_moe/common/mega_moe_forward_combine_peers.hpp
+        kernels/mega_moe/common/mega_moe_replay_peer_range.hpp
+        kernels/mega_moe/common/mega_moe_shared_policy.hpp
+        kernels/mega_moe/common/mega_moe_weight_swizzle.hpp
+        kernels/mega_moe/epilogue/activation/activation_common.hpp
+        kernels/mega_moe/epilogue/activation/situglu_activation.hpp
+        kernels/mega_moe/epilogue/activation/swiglu_math.hpp
+        kernels/mega_moe/epilogue/activation/swigluoai_activation.hpp
+        kernels/mega_moe/epilogue/block_epilogue_ub_layout.hpp
+        kernels/mega_moe/epilogue/quant/mxfp4_quant.hpp
+        kernels/mega_moe/epilogue/quant/mxfp8_quant.hpp
+        kernels/mega_moe/epilogue/topk_grad_reduce.hpp
+        kernels/mega_moe/mc2_common/mc2_exception_dump.hpp
+        kernels/mega_moe/mc2_common/mc2_kernel_utils.hpp
+        kernels/mega_moe/mc2_common/mc2_moe_context.hpp
+        kernels/mega_moe/stage/mega_moe_combine_send.hpp
+        kernels/mega_moe/stage/mega_moe_count_arrival.hpp
+        kernels/mega_moe/stage/mega_moe_send_mask.hpp
+        kernels/mega_moe/stage/mega_moe_shared_expert_input.hpp
+        kernels/mega_moe/stage/mega_moe_workspace_reset.hpp)
+    if(variant STREQUAL "native")
+        list(APPEND megamoe_headers
+            kernels/mega_moe/epilogue/activation/swiglu_activation.hpp)
+    elseif(variant STREQUAL "flexbal")
+        list(APPEND core_headers kernels/common/timer/ascend_timer_device.hpp)
+        list(APPEND megamoe_headers
+            kernels/mega_moe/common/mega_moe_dispatch_meta_batch.hpp
+            kernels/mega_moe/common/mega_moe_flexbal_training.hpp
+            kernels/mega_moe/common/mega_moe_forward_burst.hpp
+            kernels/mega_moe/common/mega_moe_forward_gmm2.hpp
+            kernels/mega_moe/common/mega_moe_forward_transport.hpp
+            kernels/mega_moe/common/mega_moe_gmm_utils.hpp
+            kernels/mega_moe/common/mega_moe_peer_slots.hpp
+            kernels/mega_moe/common/mega_moe_route_experts.hpp
+            kernels/mega_moe/common/mega_moe_shared_bf16_job_rotation.hpp
+            kernels/mega_moe/common/mega_moe_stage_mx.hpp
+            kernels/mega_moe/common/mega_moe_transport.hpp
+            kernels/mega_moe/common/moonep_cost_placement.hpp
+            kernels/mega_moe/common/moonep_owner_cost.hpp
+            kernels/mega_moe/common/moonep_placement.hpp
+            kernels/mega_moe/common/moonep_placement_v4.hpp
+            kernels/mega_moe/common/moonep_rank_barrier.hpp
+            kernels/mega_moe/stage/mega_moe_route_compact.hpp)
+    else()
+        message(FATAL_ERROR "Unknown W8A8 training variant: ${variant}")
+    endif()
+
+    foreach(file IN LISTS core_headers)
+        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../csrc/${file}" "${src}/${file}" COPYONLY)
+    endforeach()
+    foreach(file IN LISTS megamoe_headers)
+        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc/${file}" "${src}/${file}" COPYONLY)
+    endforeach()
+    set(staged ${core_headers} ${megamoe_headers})
+    foreach(layer IN ITEMS common ${variant})
+        set(input "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../csrc/w8a8/${layer}")
+        file(GLOB_RECURSE files CONFIGURE_DEPENDS RELATIVE "${input}" "${input}/*.cpp" "${input}/*.hpp" "${input}/*.h")
+        foreach(file IN LISTS files)
+            if(file IN_LIST staged)
+                message(FATAL_ERROR "W8A8 ${variant}: multiple sources for ${file}")
+            endif()
+            configure_file("${input}/${file}" "${src}/${file}" COPYONLY)
+        endforeach()
+        list(APPEND staged ${files})
+    endforeach()
+endfunction()
+
 # Compile the two training ABIs independently. Relative includes in common
 # headers must resolve against the selected variant, never the BF16 tree.
 function(megamoe_w8a8_variant variant)
     set(root "${CMAKE_CURRENT_BINARY_DIR}/w8a8/${variant}")
     set(src "${root}/csrc")
     set(kernels "${src}/kernels/mega_moe")
-    # Headers with the same ABI as the main tree.
-    foreach(file IN ITEMS
-        csrc/check.hpp
-        csrc/kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp
-        csrc/kernels/mega_moe/catlass_gmm/resource.hpp
-        csrc/kernels/mega_moe/common/ascend_timer_v2.hpp
-        csrc/kernels/mega_moe/common/ascend_timer_v2_device.hpp
-        csrc/kernels/mega_moe/common/mega_moe_bf16_peer_row_view.hpp
-        csrc/kernels/mega_moe/common/mega_moe_bf16_wave_completion.hpp
-        csrc/kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp
-        csrc/kernels/mega_moe/common/mega_moe_block_scheduler.hpp
-        csrc/kernels/mega_moe/common/mega_moe_constants.hpp
-        csrc/kernels/mega_moe/common/mega_moe_exception_dump_policy.hpp
-        csrc/kernels/mega_moe/common/mega_moe_forward_combine_peers.hpp
-        csrc/kernels/mega_moe/common/mega_moe_replay_peer_range.hpp
-        csrc/kernels/mega_moe/common/mega_moe_shared_policy.hpp
-        csrc/kernels/mega_moe/common/mega_moe_weight_swizzle.hpp
-        csrc/kernels/mega_moe/epilogue/activation/activation_common.hpp
-        csrc/kernels/mega_moe/epilogue/activation/situglu_activation.hpp
-        csrc/kernels/mega_moe/epilogue/activation/swiglu_math.hpp
-        csrc/kernels/mega_moe/epilogue/activation/swigluoai_activation.hpp
-        csrc/kernels/mega_moe/epilogue/block_epilogue_ub_layout.hpp
-        csrc/kernels/mega_moe/epilogue/quant/mxfp4_quant.hpp
-        csrc/kernels/mega_moe/epilogue/quant/mxfp8_quant.hpp
-        csrc/kernels/mega_moe/epilogue/topk_grad_reduce.hpp
-        csrc/kernels/mega_moe/mc2_common/mc2_exception_dump.hpp
-        csrc/kernels/mega_moe/mc2_common/mc2_kernel_utils.hpp
-        csrc/kernels/mega_moe/mc2_common/mc2_moe_context.hpp
-        csrc/kernels/mega_moe/stage/mega_moe_combine_send.hpp
-        csrc/kernels/mega_moe/stage/mega_moe_count_arrival.hpp
-        csrc/kernels/mega_moe/stage/mega_moe_send_mask.hpp
-        csrc/kernels/mega_moe/stage/mega_moe_shared_expert_input.hpp
-        csrc/kernels/mega_moe/stage/mega_moe_workspace_reset.hpp)
-        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/${file}" "${root}/${file}" COPYONLY)
-    endforeach()
-    foreach(layer IN ITEMS common ${variant})
-        set(input "${CMAKE_CURRENT_SOURCE_DIR}/csrc/w8a8/${layer}")
-        file(GLOB_RECURSE files CONFIGURE_DEPENDS RELATIVE "${input}" "${input}/*.cpp" "${input}/*.hpp" "${input}/*.h")
-        foreach(file IN LISTS files)
-            configure_file("${input}/${file}" "${src}/${file}" COPYONLY)
-        endforeach()
-    endforeach()
+    megamoe_stage_w8a8_sources("${variant}" "${src}")
 
     set(entries mega_moe_w8a8_forward mega_moe_w8a8_backward)
     set(host "${src}/bindings.cpp" "${src}/forward.cpp" "${src}/backward.cpp" "${src}/plan_quantized.cpp")
