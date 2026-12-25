@@ -287,11 +287,11 @@ __aicore__ inline void GMM2GradStagedWave(
     MegaMoeBF16Impl::BlockEpilogueSwigluBackwardBF16<L1TileShape, TopkWeightT>& epilogue,
     const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problem, const MegaMoeImpl::Bf16GMMAddrInfo& addr,
     GM_ADDR dHp, uint32_t expert, uint64_t base, const MegaMoeBF16Impl::BackwardWavePlan& plan,
-    const MegaMoeImpl::RowSliceReady& ready, uint32_t startBlock, bool recompute, Borrow borrow)
+    const MegaMoeImpl::RowSliceReady& ready, uint32_t startBlock, bool recompute, Borrow borrow, bool pairedRows)
 {
     static_assert(L1_TILE_M == MegaMoeBF16Impl::BackwardWavePlan::tileM);
     if constexpr (g_coreType == AscendC::AIV) {
-        if (!recompute && params.subBlockIdx == 0) return;
+        if (!recompute && !pairedRows && params.subBlockIdx == 0) return;
     }
     const uint32_t m = Get<M_VALUE>(problem), n = Get<N_VALUE>(problem), k = Get<K_VALUE>(problem);
     const uint32_t columns = (n + L1_TILE_N - 1U) / L1_TILE_N;
@@ -466,7 +466,7 @@ __aicore__ inline void GMM2GradStagedWave(
             waitForDhp(row, rows);
             MegaMoeTrainTimerSpanScope span(addr.timer, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD);
             epilogue.UpdateGlobalAddr(base + row);
-            if (recompute) {
+            if (recompute || pairedRows) {
                 member = 2U * member + params.subBlockIdx;
                 owners *= 2U;
             }

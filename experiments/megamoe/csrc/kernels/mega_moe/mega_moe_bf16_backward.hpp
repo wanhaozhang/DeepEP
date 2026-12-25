@@ -721,6 +721,15 @@ private:
     int32_t epilogueDw1Expert_ = -1;
     int64_t cumMRows_ = 0;
     MegaMoeBalance::GradientTiles gradients_{};
+    // Once dispatch has drained, both vector partners can process disjoint
+    // whole-row batches of a replica. Never split the reduction inside a row.
+    __aicore__ inline bool PairedReplicaRows(uint32_t expert) const
+    {
+        return dynamicReplicaSchedule_ && expert >= gradients_.home &&
+               savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16 &&
+               MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
+    }
+
     bool prioritizeReplicas_ = false;
     bool w2PreRestored_ = false;
     bool w1PreRestored_ = false;
@@ -1508,7 +1517,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             }
                             auto* hpReady =
                                 reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + donor * INT_CACHELINE + 1;
-                            if (ReadGmByPassDCache(hpReady) < static_cast<int32_t>(blockNum_)) return false;
+                            const uint32_t writers = PairedReplicaRows(donor) ? 2U * blockNum_ : blockNum_;
+                            if (ReadGmByPassDCache(hpReady) < static_cast<int32_t>(writers)) return false;
                             if (ReadGmByPassDCache(priority) >= static_cast<int32_t>(arrivals)) return false;
                             Bf16GMMAddrInfo addr{};
                             UpdateGlobalBuffer(addr, BW_PHASE_DW2, donor, donorBase);
@@ -1535,7 +1545,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                                    bwWs_.ptrHp + expertRowBase * (n_ / 2) * sizeof(bfloat16_t), expertIdx,
                                    expertRowBase, plan,
                                    RowSliceReady(bwWs_.ptrStagedReady, expertRowBase, expertIdx, L1_TILE_M),
-                                   startBlockIdx, recomputeRows, borrow);
+                                   startBlockIdx, recomputeRows, borrow, PairedReplicaRows(expertIdx));
                 if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
                 precedingTiles += plan.tiles;
                 const uint32_t columns = (n_ / 2 + L1_TILE_N - 1U) / L1_TILE_N;
@@ -1559,7 +1569,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
             if constexpr (g_coreType == AscendC::AIV) {
                 // Idle AIVs must also publish completion after dZ/Hp/partial stores retire.
                 PipeBarrier<PIPE_ALL>();
-                if (UseStagedWave(nonemptyOrdinal) && subBlockIdx_ == 1U) {
+                if (UseStagedWave(nonemptyOrdinal) && (subBlockIdx_ == 1U || PairedReplicaRows(expertIdx))) {
                     AtomicAdd(reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + expertIdx * INT_CACHELINE + 1,
                               int32_t(1));
                 }
@@ -2905,11 +2915,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         AtomicAdd((__gm__ int32_t*)bwFlagAiv1Ready_, int32_t(1));
         AtomicAdd((__gm__ int32_t*)bwFlagHDone_, int32_t(1));
     }
-    if (dynamicReplicaSchedule_) {
-        // Decouple P2/P3 from P1's dynamic W2-driven order: all experts' dZ/Hp/X are
-        // now in GM, so P2 (dW2 + early Replica/SharedHome dW1 + dX) and P3 (remaining
-        // Home dW1) always run Replica/SharedHome FIRST -> regular Home tail, completely
-        // hiding Owner's cross-rank gradients_.Reduce() regardless of P1 order.
+    // Reuse the published dispatch order for saved BF16. Earlier home
+    // experts can run dW2 and dX while a late replica finishes SwiGLU.
+    // Physical row bases, owner SUM order and the dZ fences stay unchanged.
+    if (dynamicReplicaSchedule_ && savedGateUpMode_ != MegaMoeBF16Impl::kSaveBf16) {
         staggeredReplicaSchedule_ = false;
         dynamicReplicaSchedule_ = false;
         prioritizeReplicas_ = true;
