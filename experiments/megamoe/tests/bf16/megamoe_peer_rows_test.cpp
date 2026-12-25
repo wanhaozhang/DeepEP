@@ -382,8 +382,27 @@ static void CheckBf16LargeEpTransport()
     }
 }
 
+static void CheckWeightTails()
+{
+    const uint32_t lengths[] = {9, 0, 22, 2, 9, 22, 1};
+    const uint32_t order[] = {2, 5, 0, 4, 3, 6, 1};
+    for (uint32_t cores : {1U, 7U, 24U, 32U, 36U, 64U}) {
+        for (uint32_t jobs : {1U, 32U, 63U, 98U, 252U}) {
+            uint32_t cursor = 0;
+            for (auto e : order) {
+                const auto pair = MegaMoeBF16Impl::WeightTailStarts(lengths, 7, e, 2 * jobs, jobs, cores);
+                assert((pair >> 8U) == cursor);
+                cursor = (cursor + jobs) % cores;
+                assert((pair & 255U) == cursor);
+                cursor = (cursor + 2 * jobs) % cores;
+            }
+        }
+    }
+}
+
 int main()
 {
+    CheckWeightTails();
     CheckBf16LargeEpTransport();
     CheckDw2Borrow(36, 1024, 1024, 0);
     CheckDw2Borrow(32, 1280, 1024, 16);

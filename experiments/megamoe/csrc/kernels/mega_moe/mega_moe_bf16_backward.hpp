@@ -690,8 +690,34 @@ private:
     uint16_t gmm2PingPongIdx_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
     uint32_t borrowedDw2PerExpert_[64] = {};
-    uint32_t dwStarts_[16] = {};
+    static constexpr uint32_t kTailExperts = 16;
+    uint32_t dwStarts_[kTailExperts] = {};
     bool balancedDw_ = false;
+
+    __aicore__ inline uint32_t Dw2Start(uint32_t expert) const
+    {
+        return balancedDw_ ? dwStarts_[expert] >> 8U : (expert * 16U) % blockNum_;
+    }
+
+    __aicore__ inline void PlanReplicaTails()
+    {
+        if (!dynamicReplicaSchedule_ || savedGateUpMode_ != MegaMoeBF16Impl::kSaveBf16 ||
+            expertPerRank_ > kTailExperts || blockNum_ > 256U) return;
+        const MegaMoeBF16Impl::Dw2TilePlan dw2(k_, n_ / 2U);
+        const uint32_t dw1 = ((n_ + 255U) / 256U) * ((k_ + 255U) / 256U);
+        uint32_t length[kTailExperts] = {};
+        int64_t cursor = 0;
+        for (uint32_t e = 0; e < expertPerRank_; ++e) {
+            const int64_t rows = NextPhysicalRows(e, cursor);
+            length[e] = rows > 0 ? static_cast<uint32_t>((rows + 255) / 256) : 0U;
+        }
+        for (uint32_t e = 0; e < expertPerRank_; ++e) {
+            dwStarts_[e] = MegaMoeBF16Impl::WeightTailStarts(length, expertPerRank_, e, dw1, dw2.total, blockNum_);
+        }
+        balancedDw_ = true;
+    }
+
+
     // With full-K ownership an expert contributes two uniform dW1 tiles
     // and one dW2 tile to each core. Only 8 and 4 extra tiles need planning.
     // All AICs derive the same plan from immutable packed lengths. No atomics.
@@ -1468,6 +1494,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
     }
     uint32_t nonemptyOrdinal = 0;
     uint32_t precedingTiles = 0;
+    if constexpr (g_coreType == AscendC::AIC) PlanReplicaTails();
     uint32_t donorVisit = 0, donorStart = 0, donorDone = 0;
     for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
         uint32_t expertIdx;
@@ -1513,7 +1540,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             Get<N_VALUE>(shape) = TransW ? n_ / 2 : k_;
                             Get<K_VALUE>(shape) = rows;
                             const MegaMoeBF16Impl::Dw2TilePlan dw2(Get<M_VALUE>(shape), Get<N_VALUE>(shape));
-                            const uint32_t curStart = usePerExpertBorrow_ ? ((donor * 16U) % blockNum_) : donorStart;
+                            const uint32_t curStart = usePerExpertBorrow_ ? Dw2Start(donor) : donorStart;
                             const uint32_t curDone = usePerExpertBorrow_ ? borrowedDw2PerExpert_[donor] : donorDone;
                             const uint32_t owned = dw2.Owned(gmm2Params.blockIdx, curStart, blockNum_);
                             if (curDone == owned) {
@@ -1727,7 +1754,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW2, expertIdx, rowBase);
                 uint32_t skip = 0;
                 if (usePerExpertBorrow_) {
-                    uint32_t start = (expertIdx * 16U) % blockNum_;
+                    uint32_t start = Dw2Start(expertIdx);
                     skip = borrowedDw2PerExpert_[expertIdx];
                     borrowedDw2PerExpert_[expertIdx] = 0;
                     GMM2DW(dw2Params, dwShape, dwAddr, start, expertIdx, skip);
@@ -1757,6 +1784,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Get<K_VALUE>(dwShape) = rows;
                 Bf16GMMAddrInfo dwAddr{};
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, expertIdx, rowBase);
+                if (balancedDw_) earlyDw1Start = dwStarts_[expertIdx] & 255U;
                 GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
                 PipeBarrier<PIPE_ALL>();
             } else if (!ring) {
@@ -1841,6 +1869,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Get<K_VALUE>(dwShape) = epilogueDw1Rows;
                 Bf16GMMAddrInfo dwAddr{};
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, dw1Expert, epilogueDw1RowBase);
+                if (balancedDw_) earlyDw1Start = dwStarts_[dw1Expert] & 255U;
                 GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, dw1Expert);
                 PipeBarrier<PIPE_ALL>();
             }

@@ -39,6 +39,22 @@ struct Dw2TilePlan {
     }
 };
 
+// Rank nonempty experts by their padded reduction length, breaking ties
+// by physical slot. Assign consecutive output remainders to consecutive
+// cores. Each packed byte is a starting core, never a split of the K axis.
+MEGAMOE_BWD_WAVE_HD inline uint32_t WeightTailStarts(const uint32_t* lengths, uint32_t count, uint32_t expert,
+                                                    uint32_t dw1Tiles, uint32_t dw2Tiles, uint32_t cores)
+{
+    uint32_t position = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        position += lengths[i] > lengths[expert] || (lengths[i] == lengths[expert] && i < expert);
+    }
+    const uint32_t tail2 = dw2Tiles % cores;
+    const uint32_t start2 = position * (dw1Tiles % cores + tail2) % cores;
+    const uint32_t start1 = (start2 + tail2) % cores;
+    return (start2 << 8U) | start1;
+}
+
 // Track capacity-clipped rows and the ordinal of each nonempty expert in group-list order.
 struct PreparedExpertCursor {
     int64_t previousGroupEnd = 0;
