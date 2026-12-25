@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 import importlib
+import os
 import threading
 from typing import TYPE_CHECKING
 
-from deep_ep._runtime import Runtime, integer, warn_unclosed
+from deep_ep._runtime import Runtime, _physical_device_id, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
 from .validation import check_routing, collective_check
@@ -159,6 +160,8 @@ class SymmBuffer:
         _external_buffers=(),
         udma_stages: int | None = None,
         _reserve_replica_weight_qps: bool = False,
+        symmetric_weight_layers: int = 0,
+        _symmetric_weight_layer_bytes: int = 0,
     ):
         import torch
         import torch.distributed as dist
@@ -215,6 +218,10 @@ class SymmBuffer:
             integer("udma_stages", udma_stages, 0, 31)
             if _external_buffers:
                 raise ValueError("Legacy external VMM buffers were replaced by SymmetricWeightArena")
+            integer("symmetric_weight_layers", symmetric_weight_layers, 0, 1024)
+            integer("_symmetric_weight_layer_bytes", _symmetric_weight_layer_bytes, 0, (1 << 62) - 1)
+            if symmetric_weight_layers and not bf16_training:
+                raise ValueError("symmetric_weight_layers requires BF16 training SymmBuffer")
             if udma_stages:
                 if not bf16_training:
                     raise ValueError("UDMA stage mask requires BF16 training")
@@ -249,6 +256,13 @@ class SymmBuffer:
             udma_stages,
             udma_qps,
         )
+        if symmetric_weight_layers:
+            layer_bytes = _symmetric_weight_layer_bytes or (
+                ((6 * (num_experts // size) * hidden * intermediate_hidden + 511) // 512) * 512
+            )
+            config += (symmetric_weight_layers, layer_bytes)
+        else:
+            layer_bytes = 0
         collective_check(group, "configuration", error, config)
         ext = _extension()
         if bf16:
@@ -295,9 +309,18 @@ class SymmBuffer:
         self.max_recv_tokens = max_recv_tokens
         self._plan_key = None
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        self._symmetric_weight_layers = symmetric_weight_layers
+        self._symmetric_weight_layer_bytes = layer_bytes
+        self._symmetric_weight_arena = None
+        self._symmetric_weight_range = None
         error = None
         try:
             self.allocate_inputs()
+            if symmetric_weight_layers:
+                physical_device = _physical_device_id(self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+                self._symmetric_weight_arena = require_native("MegaMoE")._SymmetricWeightArena(
+                    symmetric_weight_layers * layer_bytes, physical_device
+                )
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
@@ -309,10 +332,44 @@ class SymmBuffer:
             bf16=bf16,
             bf16_training=bf16 and need_grad,
             udma_qps=udma_qps,
+            weight_arena=self._symmetric_weight_arena,
             debug_collectives=debug_collectives,
         )
+        if self._symmetric_weight_arena is not None:
+            arena = self._symmetric_weight_arena
+            self._symmetric_weight_range = (arena.local_address(0, 1), arena.symmetric_address(0, 1), arena.size)
         if bf16:
             self._runtime.barrier()
+
+    def _symmetric_weight_addresses(self, planes):
+        sym_range = getattr(self, "_symmetric_weight_range", None)
+        if sym_range is None:
+            return ()
+        local, symmetric, size = sym_range
+        offsets = tuple(plane.data_ptr() - local for plane in planes)
+        registered = tuple(0 <= offset <= size - plane.nbytes for offset, plane in zip(offsets, planes))
+        if all(registered):
+            return tuple(symmetric + offset for offset in offsets)
+        if any(registered):
+            raise ValueError("All weight planes must belong to the same SymmetricWeightArena")
+        return ()
+
+    def _bf16_symmetric_slot_views(self, slot: int, home: int, ffn: int, hidden: int):
+        import torch
+
+        if self._symmetric_weight_arena is None or type(slot) is not int or not 0 <= slot < self._symmetric_weight_layers:
+            raise ValueError("Select a registered symmetric weight layer slot")
+        arena = self._symmetric_weight_arena
+        keepalive = arena.keepalive()
+        view = _extension()._symmetric_weight_view
+        w1_bytes = home * 2 * ffn * hidden * 2
+        w2_bytes = home * hidden * ffn * 2
+        base = slot * self._symmetric_weight_layer_bytes
+        if w1_bytes + w2_bytes > self._symmetric_weight_layer_bytes:
+            raise ValueError("BF16 weights exceed the registered symmetric layer slot")
+        w1 = view(self.x, arena.local_address(base, w1_bytes), (home, 2 * ffn, hidden), torch.bfloat16, keepalive)
+        w2 = view(self.x, arena.local_address(base + w1_bytes, w2_bytes), (home, hidden, ffn), torch.bfloat16, keepalive)
+        return w1, w2
 
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
@@ -483,6 +540,7 @@ class SymmBuffer:
         with self._lock:
             self._runtime.close()
             self._plan = self._plan_bs = self._plan_key = None
+            self._symmetric_weight_arena = self._symmetric_weight_range = None
             self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):

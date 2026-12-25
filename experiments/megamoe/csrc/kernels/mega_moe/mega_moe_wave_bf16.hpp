@@ -126,7 +126,7 @@ private:
         const auto& t = *params_.tilingData;
         const MegaMoeReplicaForward::Descriptor descriptor(params_.replicaDescriptor);
         if ((t.udmaStages & MegaMoeTransport::ForwardDispatch) && t.udmaQps > blockNum_ &&
-            descriptor.ready != nullptr && descriptor.inboxReadyOffset == 0 && descriptor.peerHomeWeights == nullptr)
+            descriptor.ready != nullptr && descriptor.inboxReadyOffset == 0)
             return Min(blockNum_, t.udmaQps - blockNum_);
 #endif
         return 0U;

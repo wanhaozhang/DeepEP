@@ -391,7 +391,9 @@ private:
     __aicore__ inline bool UpdateGroupParams(uint32_t expertIdx);
     __aicore__ inline bool UseDxRing() const
     {
-        return params_.tilingData->replaySourceX && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+        // Saved modes always use 256x256 WideM GMM1GradCombineGM with 1-expert
+        // staggered doReleased (halving W1 HBM reads and avoiding AIV0 UB contention).
+        return false;
     }
 
     __aicore__ inline __gm__ int32_t* DynamicOrderSlot(uint32_t visit) const

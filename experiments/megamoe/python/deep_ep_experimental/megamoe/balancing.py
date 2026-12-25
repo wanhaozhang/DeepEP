@@ -149,6 +149,7 @@ class BalancedBF16Buffer:
         in_kernel_backward_restore: bool = True,
         zero_copy_home_weights: bool = False,
         external_vmm_buffers=(),
+        symmetric_weight_layers: int = 0,
         udma_stages: int | None = None,
         replica_weight_udma: bool = False,
         tile_rows: int = 256,
@@ -200,6 +201,7 @@ class BalancedBF16Buffer:
                 raise ValueError(
                     "Legacy zero_copy_home_weights / external_vmm_buffers were replaced by SymmetricWeightArena"
                 )
+            integer("symmetric_weight_layers", symmetric_weight_layers, 0, 1024)
             integer("tile_rows", tile_rows, 1, (1 << 20))
             integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
             integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
@@ -232,6 +234,8 @@ class BalancedBF16Buffer:
             fuse_shared_and_redispatch, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
             udma_stages, replica_weight_udma,
         )
+        if symmetric_weight_layers:
+            signature += (symmetric_weight_layers,)
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
         if getattr(ext, "balance_protocol", None) != 4:
@@ -245,13 +249,20 @@ class BalancedBF16Buffer:
             collective_check(group, "large-EP balance capability", error)
         home = num_experts // world
         physical = home + replica_slots
+        use_sym_weights = symmetric_weight_layers > 0
+        sym_layer_bytes = (((6 * home * hidden * intermediate_hidden + 511) // 512) * 512) if use_sym_weights else 0
         extra = (
             ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots, True)
-            if zero_copy_home_weights
+            if use_sym_weights
             else ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
         )
         if planner in RANK_PLANNERS:
             extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
+        sym_kw = (
+            dict(symmetric_weight_layers=symmetric_weight_layers, _symmetric_weight_layer_bytes=sym_layer_bytes)
+            if use_sym_weights
+            else {}
+        )
         self._buffer = api.SymmBuffer(
             group, world * physical, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             mma_type="bf16xbf16", need_grad=need_grad, gmm1_save_type=gmm1_save_type,
@@ -260,6 +271,7 @@ class BalancedBF16Buffer:
             _extra_symmetric_bytes=int(extra),
             udma_stages=udma_stages,
             _reserve_replica_weight_qps=replica_weight_udma and replica_slots > 0,
+            **sym_kw,
         )
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world
@@ -275,7 +287,8 @@ class BalancedBF16Buffer:
         self.locality_quota = locality_quota
         self.gradient_return = gradient_return
         self.in_kernel_backward_restore = in_kernel_backward_restore
-        self.zero_copy_home_weights = zero_copy_home_weights
+        self.zero_copy_home_weights = use_sym_weights
+        self.symmetric_weight_layers = symmetric_weight_layers
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.redispatch_x = redispatch_x
         self.dispatch_rebuilder = None
@@ -283,6 +296,7 @@ class BalancedBF16Buffer:
         self.last_plan = None
         self._sequence = 0
         self._shared_exec_weights = None
+        self._peer_home_weights_cache = {}
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
         error = None
         try:
@@ -290,7 +304,7 @@ class BalancedBF16Buffer:
                 address, b._runtime.native.capacity, b._base_symmetric_bytes, rank, world, self.x,
                 hidden, intermediate_hidden, home, replica_slots,
             )
-            self._balance = ext.BalancePlan(*plan_args, True) if zero_copy_home_weights else ext.BalancePlan(*plan_args)
+            self._balance = ext.BalancePlan(*plan_args, True) if use_sym_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
                 if planner_mode != "default" or locality_quota:
                     self._balance.enable_rank_planner(
@@ -433,6 +447,48 @@ class BalancedBF16Buffer:
         """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
         raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
+    def allocate_symmetric_weights(self, slot: int = 0, *, requires_grad: bool = True):
+        """Return zero-copy BF16 (w1, w2) views backed directly by SymmetricWeightArena."""
+        w1, w2 = self._buffer._bf16_symmetric_slot_views(
+            slot, self.home_experts, self.intermediate_hidden, self.hidden
+        )
+        if requires_grad:
+            w1.requires_grad_(True)
+            w2.requires_grad_(True)
+        return w1, w2
+
+    def stage_symmetric_weights(self, w1, w2, slot: int = 0):
+        """Copy canonical BF16 (w1, w2) into SymmetricWeightArena slot on caller stream."""
+        import torch
+
+        sym_w1, sym_w2 = self._buffer._bf16_symmetric_slot_views(
+            slot, self.home_experts, self.intermediate_hidden, self.hidden
+        )
+        with torch.no_grad():
+            sym_w1.copy_(w1)
+            sym_w2.copy_(w2)
+        return sym_w1, sym_w2
+
+    def _resolve_peer_home_weights(self, w1, w2):
+        import torch
+
+        if not getattr(self, "symmetric_weight_layers", 0):
+            return None
+        addrs = self._buffer._symmetric_weight_addresses((w1, w2))
+        if not addrs:
+            raise ValueError(
+                "Weights must reside in SymmetricWeightArena when symmetric_weight_layers > 0; "
+                "use allocate_symmetric_weights() or stage_symmetric_weights()"
+            )
+        cached = self._peer_home_weights_cache.get(addrs)
+        if cached is None:
+            table = torch.empty((2, 128), dtype=torch.int64, device=w1.device)
+            table[0].fill_(int(addrs[0]))
+            table[1].fill_(int(addrs[1]))
+            self._peer_home_weights_cache[addrs] = table
+            cached = table
+        return cached
+
     def _get_shared_execution_weights(self, w1, w2, *, compact: bool = False):
         """Return the single reusable replica/execution weight buffer shared across layers."""
         import torch
@@ -464,6 +520,7 @@ class BalancedBF16Buffer:
         self.x = self.topk_idx = self.topk_weights = None
         self.last_plan = self.last_counts = self.dispatch_rebuilder = None
         self._shared_exec_weights = None
+        self._peer_home_weights_cache = {}
 
 
 def balanced_bf16_mega_moe(
@@ -542,6 +599,8 @@ def balanced_bf16_mega_moe(
                 raise ValueError("set dispatch_rebuilder(physical_ids) before this forward")
             if gradients and not owner.need_grad:
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
+            if peer_home_weights is None:
+                peer_home_weights = owner._resolve_peer_home_weights(l1_weights, l2_weights)
         except Exception as failure:
             error = str(failure)
         signature = None if error else (

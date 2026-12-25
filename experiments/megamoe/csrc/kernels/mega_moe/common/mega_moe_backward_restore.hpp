@@ -8,6 +8,7 @@
 
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
+#include "shmem.h"
 #include "catlass/arch/arch.hpp"
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "catlass/layout/layout.hpp"
@@ -213,8 +214,10 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                 GM_ADDR peerMirror = nullptr;
                 if (active) {
                     peerMirror = (peerWeights != nullptr)
-                                     ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
-                                           peerWeights + static_cast<uint64_t>(projection) * MegaMoeBalance::kMaxWorld + owner))
+                                     ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(
+                                           reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                                               peerWeights + static_cast<uint64_t>(projection) * MegaMoeBalance::kMaxWorld)),
+                                           static_cast<int>(owner)))
                                      : (peerWindows[owner] + balanceOffset + srcWeightOffset);
                 }
                 const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
@@ -343,8 +346,10 @@ struct W2PanelStepper {
                 GM_ADDR peerMirror = nullptr;
                 if (active) {
                     peerMirror = (peerWeights != nullptr)
-                                     ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
-                                           peerWeights + MegaMoeBalance::kMaxWorld + owner))
+                                     ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(
+                                           reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                                               peerWeights + MegaMoeBalance::kMaxWorld)),
+                                           static_cast<int>(owner)))
                                      : (peerWindows[owner] + balanceOffset + w2SrcOffset);
                 }
                 const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);

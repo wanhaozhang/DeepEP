@@ -14,9 +14,9 @@
 #endif
 
 #if defined(__NPU_DEVICE__)
+#include "shmem.h"
 #include "timer/ascend_timer_device.hpp"
 #ifdef DEEPEP_MEGAMOE_UDMA
-#include "shmem.h"
 #include "mega_moe_utils.hpp"
 #endif
 #endif
@@ -377,8 +377,10 @@ public:
                                                       cursor_.Depth(), cursor_.Width(), 0, source);
             GM_ADDR sourceBase =
                 (!pushed && descriptor_.peerHomeWeights != nullptr)
-                    ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
-                          descriptor_.peerHomeWeights + static_cast<uint64_t>(matrix) * MegaMoeBalance::kMaxWorld + source))
+                    ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(
+                          reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                              descriptor_.peerHomeWeights + static_cast<uint64_t>(matrix) * MegaMoeBalance::kMaxWorld)),
+                          static_cast<int>(source)))
                     : (peerWindows[pushed ? rank_ : source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]);
             GM_ADDR srcSlot = sourceBase + uint64_t(pushed ? slot - descriptor_.home : expert) * elements * sizeof(bfloat16_t);
             GM_ADDR dstSlot = (matrix == 0U ? weight1 : weight2) +
@@ -461,16 +463,24 @@ private:
         const uint64_t plane = cursor.Plane() * elementBytes;
         const uint64_t expertBytes = plane * (cursor.matrix ? 1U : 2U);
         const uint64_t stripeOffset = uint64_t(cursor.stripe) * kStripeColumns * cursor.Depth() * elementBytes;
-        auto* src = localWindow + desc_.baseOffset + desc_.weightOffset[cursor.matrix] + expert * expertBytes;
+        GM_ADDR symBase = (desc_.peerHomeWeights != nullptr)
+                              ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                                    desc_.peerHomeWeights +
+                                    static_cast<uint64_t>(cursor.matrix) * MegaMoeBalance::kMaxWorld))
+                              : (localWindow + desc_.baseOffset + desc_.weightOffset[cursor.matrix]);
+        auto* src = symBase + expert * expertBytes;
         auto* dst = weights + uint64_t(cursor.Slot() - offset_) * expertBytes;
         const auto part = SplitWeightGet(cursor.Width() * cursor.Depth() * elementBytes, block_, workers_);
         for (uint32_t half = 0; half < (cursor.matrix ? 1U : 2U); ++half) {
             const uint64_t begin = half * plane + stripeOffset + part.offset;
             if (part.bytes == 0U) continue;
             if (peer_ == rank_) {
+                GM_ADDR localSrc = (desc_.peerHomeWeights != nullptr)
+                                       ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(src, static_cast<int>(rank_)))
+                                       : src;
                 AscendC::LocalTensor<uint8_t> scratch{AscendC::TPosition::VECIN,
                     static_cast<uint32_t>(CopyUbBase(cursor.hidden)), kCopyElements * elementBytes};
-                MegaMoeImpl::CopyContiguous(dst + begin, src + begin, part.bytes, 0, 1, scratch);
+                MegaMoeImpl::CopyContiguous(dst + begin, localSrc + begin, part.bytes, 0, 1, scratch);
             } else {
                 aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst + begin, src + begin, nullptr, part.bytes, peer_, qp_);
             }
