@@ -79,7 +79,9 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             options["compact_replica_weights"] = True
     if call.online_plan is not None:
         options["planner_status"] = call.online_plan.status_words
-    async_fast = bool(getattr(owner, "async_dispatch", False)) and call.rank_launch is not None
+    async_fast = bool(getattr(owner, "async_dispatch", False)) and (
+        call.rank_launch is not None or (call.online_plan is not None and call.peer_home_weights is not None)
+    )
     if call.rank_launch is not None:
         logical, mapping, work, signature, proportional, prefix = call.rank_launch
         options.update(rank_planner=owner._native_rank_plan, planner_inputs=(logical, mapping, work),

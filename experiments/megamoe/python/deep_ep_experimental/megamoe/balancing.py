@@ -425,7 +425,7 @@ class BalancedBF16Buffer:
         prefix = self.planner == "moonep_rank_prefix_proportional"
         proportional = prefix or self.planner == "moonep_rank_proportional"
         options = dict(rank_prefix=prefix)
-        if defer_status:
+        if defer_status and self.fuse_shared_and_redispatch:
             options["integrated_admission"] = True
         self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
                                 proportional, signature=signature, probabilities=probabilities, **options)
@@ -715,7 +715,10 @@ def balanced_bf16_mega_moe(
         hy4_replay = error is None and _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights)
         call_key = (signature, online_rank, owner.planner, hy4_replay)
         direct_home = online_rank and (owner.forward_schedule == 1 or hy4_replay)
-        defer_status = direct_home and fused
+        # Registered home weights need no host-side identity decision or publication.
+        # Enqueue the planner on the caller stream and let the routed kernel check admission.
+        async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None
+        defer_status = direct_home and (fused or async_home)
         if online_rank and error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)
@@ -738,7 +741,7 @@ def balanced_bf16_mega_moe(
             signature_id = 0 if async_fast else call_signature("rank call", call_key)
             rank_launch = None
             if defer_status:
-                if not getattr(b, "_replica_weight_udma", False) or peer_home_weights is not None:
+                if fused and (not getattr(b, "_replica_weight_udma", False) or peer_home_weights is not None):
                     prefix = owner.planner == "moonep_rank_prefix_proportional"
                     proportional = prefix or owner.planner == "moonep_rank_proportional"
                     physical, mapping, work = outputs

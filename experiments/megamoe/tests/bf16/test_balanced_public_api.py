@@ -639,3 +639,30 @@ def test_async_dispatch_skips_planner_readback(owner):
     )
     assert events == [("launch", True)]
     assert online_plan.is_identity is False
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_registered_home_admission_without_shared_experts(owner, asynchronous):
+    b, events, _, _ = owner
+    b.async_dispatch = asynchronous
+    x, p, w1, w2 = inputs(b)
+    status = torch.tensor([1, 0], dtype=torch.int32)
+    plan = SimpleNamespace(
+        status_words=status, is_identity=True, check_status=lambda: events.append("readback"),
+    )
+
+    def launch(*args, **kwargs):
+        assert kwargs["planner_status"] is status
+        assert "rank_planner" not in kwargs
+        events.append("launch")
+        return SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
+
+    call = balance._BalancedCall(
+        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None), direct_home=True,
+        online_plan=plan, peer_home_weights=object(),
+    )
+    autograd.forward_call(
+        b, SimpleNamespace(forward=launch), call, b.topk_idx, None, x, p, w1, w2, torch.empty_like(x), ()
+    )
+    assert events == (["launch"] if asynchronous else ["launch", "readback"])
+    assert plan.is_identity is not asynchronous
