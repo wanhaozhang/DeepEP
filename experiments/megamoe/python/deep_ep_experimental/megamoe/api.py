@@ -162,6 +162,8 @@ class SymmBuffer:
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
+        redispatch_x: bool = False,
+        shared_gmm1_save_type: str = "bf16",
         _extra_symmetric_bytes: int = 0,
         _external_buffers=(),
         udma_stages: int | None = None,
@@ -193,7 +195,18 @@ class SymmBuffer:
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if mma_type != "fp8xfp4" and num_shared_experts:
+            if type(redispatch_x) is not bool:
+                raise TypeError("redispatch_x must be bool")
+            if redispatch_x and not (bf16 and need_grad):
+                raise ValueError("redispatch_x requires BF16 training")
+            if shared_gmm1_save_type != "bf16":
+                raise ValueError("shared_gmm1_save_type must be bf16")
+            if bf16 and num_shared_experts:
+                if num_shared_experts != 1 or not need_grad:
+                    raise ValueError("Fused BF16 requires one shared expert and need_grad=True")
+                if not save_dispatched_x:
+                    redispatch_x = True
+            elif mma_type != "fp8xfp4" and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
             if num_experts % size or num_experts // size > (64 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {64 if bf16 else 128} local experts")
@@ -258,6 +271,7 @@ class SymmBuffer:
             max_recv_tokens,
             debug_collectives,
             save_dispatched_x,
+            redispatch_x,
             _extra_symmetric_bytes,
             udma_stages,
             udma_qps,
@@ -309,7 +323,9 @@ class SymmBuffer:
         self._udma_stages = udma_stages
         self._udma_qps = udma_qps
         self._replica_weight_udma = udma_qps > token_qps
-        self.save_dispatched_x = save_dispatched_x
+        self.redispatch_x = redispatch_x
+        self.shared_gmm1_save_type = shared_gmm1_save_type
+        self.save_dispatched_x = save_dispatched_x and not redispatch_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
         self.max_recv_tokens = max_recv_tokens
@@ -691,8 +707,21 @@ def mega_moe(
     x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
     FP8 is copied into the original communication record, never dequantized/requantized.
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
+    BF16 accepts explicit inputs and returns (y, counts), including fused shared training.
     W8A8 training uses the plan selected when creating the buffer.
     """
+    if getattr(sym_buffer, "mma_type", None) == "bf16xbf16":
+        import torch
+        from ._bf16 import run
+
+        if timer is not None or weight_grad_dtype not in (None, torch.bfloat16):
+            raise ValueError("Use BF16 timer capture and BF16 weight gradients")
+        y = torch.empty_like(x) if out is None else out
+        counts = run(
+            y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
+            None, "swiglu", activation_clamp, True, weight_grad_out=weight_grad_out, inputs=(x, topk_idx, topk_weights),
+        )
+        return y, counts
     training = getattr(sym_buffer, "_training_api", None)
     if training is not None:
         return training.mega_moe(
@@ -930,6 +959,8 @@ def bf16_mega_moe(
     activation="swiglu",
     activation_clamp=None,
     fast_math=True,
+    *,
+    weight_grad_out=None,
 ) -> None:
     """Write BF16 y in place; inputs and save configuration belong to sym_buffer."""
     from ._bf16 import run
@@ -945,4 +976,5 @@ def bf16_mega_moe(
         activation,
         activation_clamp,
         fast_math,
+        weight_grad_out=weight_grad_out,
     )

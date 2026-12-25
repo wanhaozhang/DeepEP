@@ -13,7 +13,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
-| BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
+| BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe`、`mega_moe` | 训练支持一个 BF16 共享专家 |
 
 本分支新增 BF16 训练负载均衡入口 `BalancedBF16Buffer` / `balanced_bf16_mega_moe`。
 它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
@@ -168,7 +168,11 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 
 ### BF16 接口
 
-推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。BF16 只计算路由专家，`num_shared_experts` 取 0，两个共享权重参数均留空。
+推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。推理以及仅含路由专家的训练使用 `num_shared_experts=0`，两个共享权重参数留空。
+
+融合训练配置 `num_shared_experts=1`、`need_grad=True`、`shared_gmm1_save_type="bf16"`。共享权重分别为连续 BF16 张量 `[1,2F_shared,H]` 和 `[1,H,F_shared]`，共享宽度为 64 的倍数。使用 `redispatch_x=True` 时，反向从保留的源 X 和路由状态在核内重派发。单共享专家下 `save_dispatched_x=False` 也会启用这条路径。选择保存已派发的 X 时使用 `save_dispatched_x=True, redispatch_x=False`。不融合时，原有的 `dispatch_rebuilder` 用法仍然有效。
+
+显式输入接口 `y, counts = mega_moe(x, ids, p, w1, w2, buffer, shared_l1_weights=sw1, shared_l2_weights=sw2)` 保持缓冲区输入不变。两种接口均可传入 `weight_grad_out=(dw1, dw2)`，融合训练还支持 `(dw1, dw2, dsw1, dsw2)`。这些张量须与对应权重的形状、设备和 BF16 类型一致，连续、无重叠且不要求梯度。反向覆盖指定输出，相应权重不再通过 autograd 累加梯度。
 
 ```python
 # 公开调用签名；原位写入 y，返回 None。
@@ -177,6 +181,7 @@ def bf16_mega_moe(
     shared_l1_weights=None, shared_l2_weights=None,
     cumulative_local_expert_recv_stats=None,
     activation="swiglu", activation_clamp=None, fast_math=True,
+    *, weight_grad_out=None,
 ) -> None: ...
 ```
 

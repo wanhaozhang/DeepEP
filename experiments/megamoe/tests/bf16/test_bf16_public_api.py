@@ -31,7 +31,11 @@ def buffer(monkeypatch):
         def prepare(self, *args):
             self.spec = args
 
-        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True):
+        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True,
+                    shared=()):
+            self.shared = tuple(t.data_ptr() for t in shared)
+            if shared:
+                assert shared[0] is x and shared[3].shape == (2, len(x), shared[2].shape[-1])
             calls.append((p.dtype, mode, self.before, limit))
             out.copy_(x)
             return SimpleNamespace(
@@ -42,7 +46,17 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer):
+        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer,
+                     shared=(), source_replay=False, weight_grad_out=()):
+            if shared:
+                assert self.shared == tuple(t.data_ptr() for t in shared[:4])
+                assert (dispatch is shared[0]) == source_replay
+                assert source_replay or dispatch.dtype == torch.uint8
+                shared[4].fill_(5)
+                shared[5].fill_(6)
+            if weight_grad_out:
+                weight_grad_out[0].fill_(3)
+                weight_grad_out[1].fill_(4)
             assert mode == self.spec[-2]
             return SimpleNamespace(
                 dx=dy,
@@ -126,6 +140,7 @@ def test_public_signature_and_export():
         "activation",
         "activation_clamp",
         "fast_math",
+        "weight_grad_out",
     ]
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe
@@ -301,8 +316,8 @@ def test_invalid_output_rejected_before_launch(buffer, kind):
 @pytest.mark.parametrize(
     "kwargs,error",
     [
-        ({"shared_l1_weights": torch.ones(1)}, NotImplementedError),
-        ({"shared_l2_weights": torch.ones(1)}, NotImplementedError),
+        ({"shared_l1_weights": torch.ones(1)}, ValueError),
+        ({"shared_l2_weights": torch.ones(1)}, ValueError),
         ({"activation": "relu"}, NotImplementedError),
         ({"fast_math": False}, NotImplementedError),
         ({"activation_clamp": float("nan")}, ValueError),
@@ -368,3 +383,42 @@ def test_fp32_router_gradient_stays_connected_to_original_logits(buffer):
     assert torch.equal(p.grad, torch.full_like(p, 2))
     assert torch.count_nonzero(logits.grad) > 0
     assert torch.equal(logits.grad, reference.grad)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("count", [0, 2, 4])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_native_shared_gradients(buffer, replay, count, explicit):
+    b, _, _ = buffer
+    x, p, w1, w2 = inputs(b)
+    b.num_shared_experts, b.redispatch_x, b.save_dispatched_x = 1, replay, not replay
+    sw1, sw2 = (torch.ones(shape, dtype=x.dtype, requires_grad=True) for shape in ((1, 128, 8), (1, 8, 64)))
+    weights = (w1, w2, sw1, sw2)
+    dest = [torch.empty_like(t) for t in weights[:count]]
+    kwargs = dict(shared_l1_weights=sw1, shared_l2_weights=sw2, weight_grad_out=dest or None)
+    if explicit:
+        b.x = None
+        y, counts = api.mega_moe(x, b.topk_idx, p, w1, w2, b, **kwargs)
+        assert b.x is None and counts.tolist() == [7, 7]
+    else:
+        y = call(b, w1, w2, **kwargs)
+    y.sum().backward()
+    assert torch.all(x.grad == 1) and torch.all(p.grad == 2)
+    for i, t in enumerate(weights):
+        if i < count:
+            assert t.grad is None and torch.all(dest[i] == i + 3)
+        else:
+            assert torch.all(t.grad == i + 3)
+
+
+def test_native_shared_rejects_missing_and_aliased_weights(buffer):
+    b, calls, _ = buffer
+    x, _, w1, w2 = inputs(b)
+    b.num_shared_experts = 1
+    sw1, sw2 = (x.new_empty(shape) for shape in ((1, 128, 8), (1, 8, 64)))
+    with pytest.raises(ValueError, match="both"):
+        call(b, w1, w2, shared_l1_weights=sw1)
+    with pytest.raises(ValueError, match="overlap"):
+        call(b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2,
+             weight_grad_out=(w1.detach(), torch.empty_like(w2)))
+    assert not calls

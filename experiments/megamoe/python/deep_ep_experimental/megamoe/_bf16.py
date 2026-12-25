@@ -20,13 +20,15 @@ class Call:
     max_recv: int
     limit: float
     save_type: str
+    weight_grad_out: tuple = ()
 
 
-def validate_buffer_inputs(b, bs):
+def validate_buffer_inputs(b, bs, inputs=None):
+    x, ids, p = inputs if inputs is not None else (b.x, b.topk_idx, b.topk_weights)
     for name, tensor, dtype, width in (
-        ("x", b.x, torch.bfloat16, b.hidden),
-        ("topk_idx", b.topk_idx, torch.int32, b.num_topk),
-        ("topk_weights", b.topk_weights, None, b.num_topk),
+        ("x", x, torch.bfloat16, b.hidden),
+        ("topk_idx", ids, torch.int32, b.num_topk),
+        ("topk_weights", p, None, b.num_topk),
     ):
         if (
             not isinstance(tensor, torch.Tensor)
@@ -40,13 +42,14 @@ def validate_buffer_inputs(b, bs):
             raise ValueError(f"{name} must be contiguous [rows,{width}] on the buffer device, within source capacity")
         if dtype is not None and tensor.dtype != dtype:
             raise ValueError(f"{name} has unsupported dtype")
-    if b.topk_weights.dtype not in (torch.bfloat16, torch.float32):
+    if p.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("topk_weights must be bfloat16 or float32")
 
 
-def prepare_plan(b, bs, limit, save_type):
+def prepare_plan(b, bs, limit, save_type, inputs=None):
     from .api import _extension
 
+    x, _, p = inputs if inputs is not None else (b.x, None, b.topk_weights)
     mode = b.gmm1_save_type if save_type is None else save_type
     if not b.need_grad:
         mode = "none"
@@ -59,7 +62,7 @@ def prepare_plan(b, bs, limit, save_type):
         b.num_topk,
         b.num_experts,
         b.max_recv_tokens,
-        b.topk_weights.dtype,
+        p.dtype,
         b.need_grad,
         b.ranks_per_node,
         mode,
@@ -75,7 +78,7 @@ def prepare_plan(b, bs, limit, save_type):
             b._runtime.native.capacity,
             b._runtime.rank,
             b._runtime.world_size,
-            b.x[:bs],
+            x[:bs],
             b.need_grad,
             b.ranks_per_node,
             **transport,
@@ -91,13 +94,14 @@ def prepare_plan(b, bs, limit, save_type):
             b.max_recv_tokens,
             limit,
             mode,
-            b.topk_weights.dtype == torch.float32,
+            p.dtype == torch.float32,
         )
         b._plan, b._plan_key, b._plan_bs = plan, key, bs
     return b._plan
 
 
-def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math):
+def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math, *,
+        weight_grad_out=None, inputs=None):
     from .api import SymmBuffer
 
     if not isinstance(b, SymmBuffer) or b.mma_type != "bf16xbf16":
@@ -107,8 +111,17 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     if b.gmm1_save_type not in ("bf16", "mxfp8", "none"):
         raise ValueError("gmm1_save_type must be bf16, mxfp8 or none")
     integer("max_recv_tokens", b.max_recv_tokens, 1, (1 << 31) - 1)
-    if shared_w1 is not None or shared_w2 is not None:
-        raise NotImplementedError("BF16 shared experts are not implemented")
+    shared = ()
+    if getattr(b, "num_shared_experts", 0):
+        if not all(isinstance(t, torch.Tensor) and t.ndim == 3 for t in (shared_w1, shared_w2)):
+            raise ValueError("Supply both BF16 shared weights")
+        width = shared_w2.shape[-1]
+        if (not width or width % 64 or shared_w1.shape != (1, 2 * width, b.hidden)
+                or shared_w2.shape != (1, b.hidden, width)):
+            raise ValueError("Expected [1,2F,H] and [1,H,F] with shared width divisible by 64")
+        shared = (shared_w1, shared_w2)
+    elif shared_w1 is not None or shared_w2 is not None:
+        raise ValueError("Set num_shared_experts=1 for BF16 shared weights")
     if activation != "swiglu" or fast_math is not True:
         raise NotImplementedError("BF16 supports SwiGLU and the default math configuration")
     limit = 0.0 if clamp is None else float(clamp)
@@ -121,16 +134,22 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
         raise ValueError("y must be contiguous [M,H] within the source capacity")
     if y.requires_grad:
         raise ValueError("y must not require gradients before this call")
-    validate_buffer_inputs(b, bs)
-    x, ids, p = b.x[:bs], b.topk_idx[:bs], b.topk_weights[:bs]
+    if inputs is None:
+        validate_buffer_inputs(b, bs)
+        x, ids, p = b.x[:bs], b.topk_idx[:bs], b.topk_weights[:bs]
+    else:
+        validate_buffer_inputs(b, bs, inputs)
+        if any(t.shape[0] != bs for t in inputs):
+            raise ValueError("Explicit BF16 inputs and output must have the same number of rows")
+        x, ids, p = inputs
     e, f, h = b.num_experts // b.group.size(), b.intermediate_hidden, b.hidden
     canonical = tuple(w1.shape) == (e, 2 * f, h) and tuple(w2.shape) == (e, h, f)
     legacy = tuple(w1.shape) == (e, h, 2 * f) and tuple(w2.shape) == (e, f, h)
     if not (canonical or legacy):
         raise ValueError("BF16 weights must match [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
-    if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2)):
+    if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2, *shared)):
         raise ValueError("BF16 weights must be contiguous on the buffer device")
-    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2)):
+    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, *shared)):
         raise ValueError("y must not overlap BF16 inputs")
     if stats is not None:
         if (
@@ -140,28 +159,48 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, y)):
+        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, *shared, y)):
             raise ValueError("Cumulative stats must not overlap inputs or output")
-    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2))
+    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
     mode = b.gmm1_save_type if gradients else "none"
-    config = Call(b.max_recv_tokens, limit, mode)
+    destinations = ()
+    if weight_grad_out is not None:
+        if not gradients or not isinstance(weight_grad_out, (list, tuple)) or len(weight_grad_out) not in (2, 2 + len(shared)):
+            raise ValueError("weight_grad_out requires training and two routed or all four weight gradients")
+        destinations = tuple(weight_grad_out)
+        used = [(t.data_ptr(), t.data_ptr() + t.nbytes) for t in (x, ids, p, w1, w2, *shared, y, stats)
+                if t is not None]
+        for dst, weight in zip(destinations, (w1, w2, *shared)):
+            if (not isinstance(dst, torch.Tensor) or dst.shape != weight.shape or dst.dtype != weight.dtype
+                    or dst.device != weight.device or not dst.is_contiguous() or dst.requires_grad):
+                raise ValueError("weight_grad_out must match the contiguous BF16 weights and not require gradients")
+            ptr = dst.data_ptr()
+            if any(ptr < end and ptr + dst.nbytes > start for start, end in used):
+                raise ValueError("weight_grad_out must not overlap inputs or other outputs")
+            used.append((ptr, ptr + dst.nbytes))
+    config = Call(b.max_recv_tokens, limit, mode, destinations)
     with b._lock:
         runtime = b._runtime
         runtime.ensure_alive()
         caller = runtime.use_bf16_caller_stream()
-        plan = prepare_plan(b, bs, limit, mode)
+        plan = prepare_plan(b, bs, limit, mode, inputs)
         if gradients:
-            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y)
+            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y, *shared)
         else:
             capture = getattr(b, "_timer_capture", None)
             if capture is not None:
                 capture.claim()
-            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False)
+            options = {}
+            if shared:
+                options["shared"] = [x, *shared, x.new_empty((2, bs, shared_w2.shape[-1]))]
+            result = plan.forward(y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False,
+                                  **options)
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)
+        return counts
