@@ -5,15 +5,7 @@
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Headers.cmake")
 ascend_deepep_find_mega_moe_headers()
 find_program(BISHENG bisheng PATHS "${ASCEND_HOME_PATH}/tools/bisheng_compiler/bin" NO_DEFAULT_PATH REQUIRED)
-execute_process(COMMAND "${Python_EXECUTABLE}" -c
-    "import torch,torch_npu; from pathlib import Path; print(torch.utils.cmake_prefix_path); print(Path(torch_npu.__file__).parent)"
-    OUTPUT_VARIABLE framework_paths OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-string(REPLACE "\n" ";" framework_paths "${framework_paths}")
-list(GET framework_paths 0 torch_cmake)
-list(GET framework_paths 1 torch_npu_root)
-list(APPEND CMAKE_PREFIX_PATH "${torch_cmake}")
-find_package(Torch REQUIRED)
-find_library(TORCH_NPU_LIBRARY torch_npu PATHS "${torch_npu_root}/lib" NO_DEFAULT_PATH REQUIRED)
+# Reuse the framework and ABI discovered by the top-level build.
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
 
 set(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE "1" CACHE STRING "BF16 training forward: 0=interleaved, 1=staged")
@@ -170,7 +162,7 @@ endif()
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}
-    ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include" "${torch_npu_root}/..")
+    ${TORCH_INCLUDE_DIRS} "${TORCH_NPU_PATH}/include" "${TORCH_NPU_PATH}/..")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
 target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions}
@@ -179,7 +171,7 @@ target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_def
     DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN=${build_w8a8_train}
     DEEPEP_MEGAMOE_BUILD_BF16_TRAIN=${build_bf16_train})
 target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
-    "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime)
+    "${DEEPEP_TORCH_NPU}" megamoe_kernel shmem ascendcl ascend_runtime)
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
 target_link_libraries(megamoe_ext PRIVATE platform tiling_api)
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)

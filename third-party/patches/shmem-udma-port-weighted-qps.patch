@@ -1,5 +1,5 @@
 diff --git a/include/host/shmem_host_def.h b/include/host/shmem_host_def.h
-index f0e2170..dab27c0 100644
+index 0c4f7a7..60e3b38 100644
 --- a/include/host/shmem_host_def.h
 +++ b/include/host/shmem_host_def.h
 @@ -191,11 +191,16 @@ typedef enum : uint32_t {
@@ -21,8 +21,40 @@ index f0e2170..dab27c0 100644
      uint32_t sync_timeout_us = 0;
  } aclshmem_runtime_config_t;
  #define shmem_runtime_config_t aclshmem_runtime_config_t
+diff --git a/src/device/gm2gm/engine/shmem_device_udma.hpp b/src/device/gm2gm/engine/shmem_device_udma.hpp
+index fca7609..1cdd869 100644
+--- a/src/device/gm2gm/engine/shmem_device_udma.hpp
++++ b/src/device/gm2gm/engine/shmem_device_udma.hpp
+@@ -187,14 +187,20 @@ ACLSHMEM_DEVICE uint32_t aclshmemi_udma_poll_cq(uint32_t slot, uint32_t qp_idx,
+             (__gm__ aclshmemi_jfc_cqe_ctx_t*)(cq_base_addr + cqe_size * (cur_tail & (shm::UDMA_CQ_DEPTH_DEFAULT - 1)));
+         bool valid_owner = (cur_tail / shm::UDMA_CQ_DEPTH_DEFAULT) & 1;
+         uint32_t times = 0;
+-        while ((valid_owner ^ cqe_addr->owner) == 0 && times < MAX_RETRY_TIMES) { // util cqe_addr->owner changed
++        // Check the owner after every refresh, including the last permitted one.
++        while ((valid_owner ^ cqe_addr->owner) == 0) {
++            if (times == MAX_RETRY_TIMES) {
++                ACLSHMEM_DEBUG_FUNC(aclshmemi_kernel_abort,
++                    "Poll cq timeout! slot=%u qp=%u cur_tail=%u idx=%u valid=%u owner=%u status=0x%x entry=%u\n",
++                    slot, qp_idx, cur_tail, idx, static_cast<uint32_t>(valid_owner),
++                    static_cast<uint32_t>(cqe_addr->owner),
++                    static_cast<uint32_t>(((cqe_addr->status & 0xFFU) << 8U) | (cqe_addr->substatus & 0xFFU)),
++                    static_cast<uint32_t>(cqe_addr->entry_idx));
++                trap();
++                return 0xFF;
++            }
+             dcci_cachelines((__gm__ uint8_t*)cqe_addr, sizeof(aclshmemi_jfc_cqe_ctx_t));
+-            times++;
+-        }
+-        if (times >= MAX_RETRY_TIMES) {
+-            ACLSHMEM_DEBUG_FUNC(aclshmemi_kernel_abort, "Poll cq timeout! cur_tail=%d idx=%d\n", cur_tail, idx);
+-            trap();
+-            return 0xFF;
++            ++times;
+         }
+         // Check CQE status
+         uint8_t status = cqe_addr->status & 0xFF;
 diff --git a/src/host/init/shmem_init.cpp b/src/host/init/shmem_init.cpp
-index 0694a41..601e085 100644
+index 2422e9d..e7f3759 100644
 --- a/src/host/init/shmem_init.cpp
 +++ b/src/host/init/shmem_init.cpp
 @@ -14,6 +14,7 @@
@@ -33,7 +65,7 @@ index 0694a41..601e085 100644
  #include <algorithm>
  #include <limits>
  #include <memory>
-@@ -215,7 +216,11 @@ static int32_t decode_runtime_config(const aclshmemx_init_attr_t* attributes, ac
+@@ -224,7 +225,11 @@ static int32_t decode_runtime_config(const aclshmemx_init_attr_t* attributes, ac
                  << static_cast<uint32_t>(config.udma_shared_jetty));
              return ACLSHMEM_INVALID_PARAM;
          }
@@ -46,7 +78,7 @@ index 0694a41..601e085 100644
              SHM_LOG_ERROR("runtime_config.reserved must be all zero for unknown slots.");
              return ACLSHMEM_INVALID_PARAM;
          }
-@@ -1405,6 +1410,8 @@ static int32_t aclshmemi_init_attr_impl(
+@@ -1485,6 +1490,8 @@ static int32_t aclshmemi_init_attr_impl(
      // still-unpublished process default.
      shm::transport::UdmaQpConfig udma_qp_config_for_entity = g_udma_qp_config;
      udma_qp_config_for_entity.sharedJettyEnabled = shared_jetty_effective;
@@ -56,7 +88,7 @@ index 0694a41..601e085 100644
          attributes, &g_state, &g_boot_handle, std::move(user_buffer_heap_input), udma_qp_config_for_entity,
          g_rdma_qp_config.qpNum, g_sdma_qp_config.qpNum, sync_timeout_effective));
 diff --git a/src/host/transport/device_udma/device_udma_transport_manager.cpp b/src/host/transport/device_udma/device_udma_transport_manager.cpp
-index b6ce0ad..c5e9886 100644
+index d9bdead..1a98046 100644
 --- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
 +++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
 @@ -29,6 +29,7 @@
@@ -75,7 +107,7 @@ index b6ce0ad..c5e9886 100644
      peer_routes_.clear();
      endpoint_eid_aliases_.clear();
      all_local_routes_.clear();
-@@ -1402,6 +1404,62 @@ Result UdmaTransportManager::GatherEndpointChunks(
+@@ -1399,6 +1401,62 @@ Result UdmaTransportManager::GatherEndpointChunks(
      return ACLSHMEM_SUCCESS;
  }
  
@@ -138,7 +170,7 @@ index b6ce0ad..c5e9886 100644
  Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& exchange) const
  {
      // Saturate instead of truncating so every rank rejects an unrepresentable count below.
-@@ -1412,19 +1470,28 @@ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& excha
+@@ -1409,19 +1467,28 @@ Result UdmaTransportManager::ExchangeEndpointDescriptors(EndpointExchange& excha
          uint32_t count;
          uint32_t qps;
          uint32_t sparse;
@@ -169,7 +201,7 @@ index b6ce0ad..c5e9886 100644
      if (local.sparse) {
          // Initialization-only validation; no operator/Notify communication.
          // EP512 requires 2 MiB. Check both the allocation and bootstrap byte counts.
-@@ -2062,9 +2129,11 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
+@@ -2059,9 +2126,11 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
          return ACLSHMEM_INNER_ERROR;
      }
  
@@ -182,7 +214,7 @@ index b6ce0ad..c5e9886 100644
  
      // Local outbound EID index toward each peer, later allgathered into the full N x N routing
      // matrix the relay path consumes. INVALID_EID_INDEX marks self / unroutable slots.
-@@ -2088,6 +2157,7 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
+@@ -2085,6 +2154,7 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
          // same plane, so the remote index is taken directly (no reverse-lookup allgather needed).
          local_route_by_peer[peer] = static_cast<int32_t>(eid_routes.front().localEidIndex);
          auto& peer_route_info = peer_routes_[peer];
@@ -191,7 +223,7 @@ index b6ce0ad..c5e9886 100644
              QpRoute{eid_routes.front().localEidIndex, eid_routes.front().remoteEidIndex, eid_routes.front().netType,
                      eid_routes.front().netLayer,      eid_routes.front().netInstanceId,  eid_routes.front().planeId,
 diff --git a/src/host/transport/device_udma/device_udma_transport_manager.h b/src/host/transport/device_udma/device_udma_transport_manager.h
-index 9cd890a..e958e21 100644
+index e8221ab..e6125c6 100644
 --- a/src/host/transport/device_udma/device_udma_transport_manager.h
 +++ b/src/host/transport/device_udma/device_udma_transport_manager.h
 @@ -158,6 +158,7 @@ private:
@@ -411,7 +443,7 @@ index 133f437..69f6d7b 100644
      std::map<uint32_t, uint32_t> netLayerPolicy{};
  #ifdef ACLSHMEM_MULTI_LINK_SUPPORT
 diff --git a/tests/unittest/host/init/init_host_test.cpp b/tests/unittest/host/init/init_host_test.cpp
-index 545b0fa..d6a885f 100644
+index f0ef407..431961d 100644
 --- a/tests/unittest/host/init/init_host_test.cpp
 +++ b/tests/unittest/host/init/init_host_test.cpp
 @@ -24,6 +24,7 @@
@@ -540,10 +572,10 @@ index f30467e..3b51b17 100644
  {
      for (const std::string instance : {"server-a", "", "unknown"}) {
 diff --git a/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp b/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp
-index 67586ff..4449856 100644
+index 6b41086..0abfe4a 100644
 --- a/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp
 +++ b/tests/unittest/host/transport/device_udma/endpoint_exchange_test.cpp
-@@ -278,11 +278,11 @@ protected:
+@@ -279,11 +279,11 @@ protected:
          if (lengths_.size() == fail_call_)
              return ACLSHMEM_BOOTSTRAP_ERROR;
          if (lengths_.size() == 1) {
@@ -558,7 +590,7 @@ index 67586ff..4449856 100644
          } else if (lengths_.size() == 2 && !mask_matrix_.empty()) {
              EXPECT_EQ(mask_matrix_.size() * sizeof(uint64_t), static_cast<size_t>(len) * handle->npes);
              std::memcpy(recv, mask_matrix_.data(), mask_matrix_.size() * sizeof(uint64_t));
-@@ -949,9 +949,9 @@ TEST_F(UdmaEndpointExchangeTest, RejectsAsymmetricMasksOnEveryRankBeforeChannelC
+@@ -984,9 +984,9 @@ TEST_F(UdmaEndpointExchangeTest, RejectsAsymmetricMasksOnEveryRankBeforeChannelC
      }
  }
  

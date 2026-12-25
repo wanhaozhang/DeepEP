@@ -18,6 +18,7 @@ Modified by Joyce_An 2026
 | `Buffer` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.legacy` | 按机型选择 V1 后端；Clos/CARD 支持高吞吐 dispatch/combine，Mesh+Clos 仅支持资源构造、通信流、事件与销毁 |
 | `Config` | `deep_ep` | Clos V1 的核数、分块配置与容量查询，默认 32 AIV；不表示 Mesh+Clos 已支持 V1 通信 |
 | `EventHandle`、`EventOverlap` | `deep_ep`、`deep_ep.utils`、`deep_ep.utils.event` | 记录 NPU 事件、建立流依赖和保留相关 Tensor |
+| `permute`、`unpermute`、`PermuteHandle` | `deep_ep` | 本地专家展开、聚合与可复用映射，不要求构造 Buffer 或初始化通信组 |
 
 同一对象的不同导入路径指向同一个类。普通 `import deep_ep` 不加载 Torch、torch_npu 或原生扩展；通信运行时调用按需加载当前安装目录的扩展并校验 SHMEM 库身份。普通导入成功不表示运行环境、算法或设备验证通过。
 
@@ -38,6 +39,62 @@ Mesh+Clos 与 Direct 的同步调用均先建立计算流依赖，再返回 `eve
 清除事件与内部资源，但保留用户传入的 `extra_tensors`，与官方保持一致。NPU Tensor
 的生产/消费流登记和后端资源保活作为内部适配保留，不改变这些公共语义。
 
+## 独立 permute / unpermute
+
+两者使用 Direct 本地 kernel，由 Host 异步提交到调用方当前 NPU 流。运行需要安装原生
+Host/kernel 及其动态库依赖，可以独立于 SHMEM 和通信流调用。`num_sms=0` 默认使用当前设备
+可用且当前编译目标支持的全部 AIV，也可传入合法的偶数核数。
+
+```python
+import torch
+import torch_npu
+from deep_ep import permute, unpermute
+
+torch.npu.set_device(0)
+x = torch.ones((3, 2816), device="npu", dtype=torch.bfloat16)
+routes = torch.tensor([[0, 1], [1, -1], [0, -1]], device="npu", dtype=torch.int64)
+# counts 是每个本地专家的对齐后容量，来自调用方；接口不从 NPU 回读计数。
+expert_x, expert_weights, layout = permute(x, routes, [2, 2])
+# expert_x 可送入本地专家计算。聚合返回连续 [3, 2816]，第 0 行有两份贡献。
+token_x, route_values = unpermute(expert_x, handle=layout)
+# 不需要 PermuteHandle 时可直接传 int32 [tokens, topk] 映射；-1 表示无效路由。
+token_x, _ = unpermute(expert_x, layout.recv_to_expanded_idx, num_sms=8)
+```
+
+`permute` 返回 `(expert_x, expert_weights, layout)`；输入也可为 `(payload, scales)`，
+此时第一个返回值也是二元组。`topk_idx` 必须是本地专家编号，`-1` 为无效槽位；
+`num_tokens_per_expert` 是 Host 整数列表，各项必须与路由及 `expert_alignment` 一致。
+对齐 padding 内容未定义，不应参与计算。相同 token 顺序及路由可调用
+`permute(new_x, handle=layout)` 复用映射，不能同时传入新路由或计数。
+
+`unpermute` 返回 `(token_x, route_values)`：可选 `topk_weights` 是一维 FP32 的展开行权重，
+会乘入 payload；可选 `expanded_values` 仅按映射回收为 `[tokens, topk]`，不乘入 payload。
+无权单来源行保持原始位模式，空路由行清零，多来源按原路由次序以 FP32 累加后转换。
+所有输出行均物化，不依赖 Buffer、rank prefix、single-source 表或通信 handle。
+
+跨流时显式建立 event 依赖；算子内部登记输入存储在执行流上的使用，输出由当前流分配：
+
+```python
+producer = torch.npu.current_stream()
+ready = torch.npu.Event()
+ready.record(producer)
+local_stream = torch.npu.Stream()
+with torch.npu.stream(local_stream):
+    ready.wait()
+    expert_x, _, layout = permute(x, routes, [2, 2])
+    token_x, _ = unpermute(expert_x, handle=layout)
+    done = torch.npu.Event()
+    done.record()
+done.wait(producer)
+token_x.record_stream(producer)  # 后续在 producer 流消费
+```
+
+V2 `dispatch(..., do_expand=True)` 在通信流上提交 permute，展开输出和专家前缀在对应的
+设备任务完成后就绪。异步调用返回的事件可用于在消费流上建立依赖。使用展开 handle 的 V2
+combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送布局。Buffer 成员方法同样
+使用 `permute()` 和 `unpermute()`，沿用各自的流与事件约定。单卡精度及跨流生命周期检查：
+`python tests/clos/source/check_token_layout.py --device 0`。
+
 ## 初始化与资源
 
 调用方先设置当前 NPU。传入 EP 进程组时，每次构造使用组内交换的新 SHMEM UID。Mesh+Clos 的显式 `rank/world_size` 方式使用 `DEEPEP_SHMEM_ENDPOINT=tcp://<IPv4>:<port>`；端口范围为 1024～65535，应为作业独占且未占用，多机时地址须可达。Direct 后端也可通过 `shmem_ip_port` 显式指定 endpoint。
@@ -46,22 +103,29 @@ Mesh+Clos 与 Direct 的同步调用均先建立计算流依赖，再返回 `eve
 
 当前 HT `test_dispatch.py`、`test_combine.py` 使用此方式：`group=None, rank=rank, world_size=ep_size`。Buffer 直接以显式身份初始化 SHMEM，无需创建 Gloo/HCCL 进程组。
 
-`group` 默认值为 `None`，可以省略；此时必须提供 `rank/world_size`，不会自动使用框架的默认进程组。库仅执行本 rank 的配置检查，调用方保证所有 rank 的配置、设备映射和调用顺序一致。LL 也支持此方式，但返回容量缓冲区 `[C,H]`，即使设置 `do_cpu_sync=True`，也不会通过进程组取得精确接收行数。
+`group=None` 时必须提供 `rank/world_size`，不会自动使用框架的默认进程组。Mesh+Clos 仅在本 rank 检查配置和 JIT 准备结果，调用方须保证各 rank 的配置、设备映射和调用顺序一致，并负责处理单个 rank 失败。LL 此时返回容量缓冲区 `[C,H]`，即使设置 `do_cpu_sync=True` 也无法通过进程组取得精确接收行数。
 
 ### 可选的 Gloo/HCCL 进程组
 
 框架已有 EP 进程组、需要借助它进行跨 rank 配置检查，或 LL 需要精确接收行数时，可以传入 `group=ep_group`。首页示例使用此方式。该组必须已初始化，后端为 Gloo 或 HCCL；由组内成员顺序确定 EP rank 和 world size，不能同时传入 `rank/world_size`。
 
-| 使用位置 | 进程组的作用 |
+| Mesh+Clos 使用位置 | 进程组的作用 |
 | --- | --- |
-| Buffer 初始化 | `all_gather` 检查工作区容量、超时、endpoint 和资源状态等配置 |
-| HT dispatch/combine | 默认只做本地检查；`debug_collectives=True` 时通过 `all_gather` 检查调用参数及错误状态 |
+| Buffer 初始化 | `all_gather` 检查 Dispatch 构建模式、工作区容量、超时、endpoint 和资源状态。JIT 版使用动态元数据 SHMEM 时也汇总预加载结果 |
+| HT fresh dispatch（新建路由） | JIT 版每个 Runtime 首次使用 HT 时执行两次 `all_gather`，分别在 Notify 和发送数据前确认各 rank 已准备好。后续默认仅做本地检查 |
+| HT cached dispatch（复用 handle） | 跳过 Notify。JIT 版每个 Runtime 首次使用 HT 时执行一次 `all_gather`，后续默认不再交换准备结果 |
+| HT combine | 默认仅在本地检查参数，`debug_collectives=True` 时通过 `all_gather` 检查参数和错误状态 |
 | LL dispatch，`do_cpu_sync=None/True` | `all_reduce` 汇总路由计数，返回精确的 `[R,H]` |
 | LL dispatch，`do_cpu_sync=False` | 不通过该组汇总精确接收行数，仍返回容量缓冲区 `[C,H]` |
 
 两种身份配置方式下，token payload 均由 SHMEM 和对应 kernel 传输。Gloo/HCCL 在此承担协调和计数，不替代 dispatch/combine 的数据通信后端。LL 系统测试默认使用 HCCL 进程组，测试控制组与 Buffer 是否接收该组的区别见[测试说明](../tests/README.md#ll-正确性与性能)。
 
-`ElasticBuffer(debug_collectives=True)` 需要传入进程组，且各 rank 设置一致。默认模式保留本地参数校验，某个 rank 报错后由框架终止整个作业；调试模式增加跨 rank 检查及 Host 等待，不用于性能测量。
+默认构建预编译版（`DEEPEP_DISPATCH_JIT=OFF`），跳过 JIT 准备及其集体检查。JIT 版首次使用 HT 时，准备结果随表中的第一次检查交换。即使本机命中缓存，也要等其他 rank 通过检查后再保存程序句柄。
+若同一逻辑 Mesh 跨主机且会话支持 LL，两种构建的首次 HT Dispatch 都会先用一次 `all_gather` 汇总 [QP0 路由检查](machine_backends.md)结果。
+两种构建在跨机首次使用 LL 时都检查地址表准备结果。固定地址 SHMEM 的 JIT 版首次使用 LL 时还会汇总程序准备结果，跨机时两项共用一次 `all_gather`，与 `do_cpu_sync` 无关。
+
+`ElasticBuffer(debug_collectives=True)` 需要传入进程组，且各 rank 设置一致。调试模式逐次核对 HT dispatch 参数，检查 HT combine、单独调用的 Notify，并在新建路由时同步通信流。
+默认模式下，各 rank 必须按相同的顺序调用，并一致选择新建或复用路由。首次 HT 准备成功后，新建和复用路由均只做本地检查。若某个 rank 检查失败，调用方需要终止整个作业。
 
 库不创建或销毁调用方的进程组，不初始化、重置或释放调用方的 NPU 设备。使用和销毁 Buffer 时保持创建时的设备与 ACL context。
 
@@ -93,7 +157,11 @@ buffer.destroy()
 
 上述容量仅为示例；实际容量仍按 shape 查询 size hint。同一时刻存活的对象须使用相同设备、EP 进程组与传输/QP 配置；各 rank 按相同顺序构造和销毁。默认 UID 初始化会为每个对象建立独立会话。显式 endpoint 须由调用方为每个存活实例分配独立端口。
 
-V1 路由 handle 和 V2 `EPHandle` 会保留所属 Buffer 的引用；替换外部变量不会让旧实例提前析构。handle 只能交回其原 Buffer，不能交给新对象。显式 `destroy()` 后，旧 handle 不再可用于通信；独立分配的 GM 输出仍由 Tensor 引用管理，zero-copy 视图不在此保证内。
+V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 只能交回其原 Buffer，显式 `destroy()` 会使旧 handle 失效。Direct V1/V2 的 fresh 和 cached dispatch 输出拥有独立 GM 存储。通信完成后，只要保留输出 Tensor 的引用，复用或销毁原 Buffer 都不会覆盖输出。
+
+V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
+
+Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
 
 同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
 
@@ -107,7 +175,7 @@ python tests/clos/source/test_multi_buffer.py \
     --hidden 6144 --num-aiv 32 --cycles 20 --allocate-on-comm-stream
 ```
 
-`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 aggregate/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
+`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
 
 多机 EP64 在 8 台节点上分别执行同一命令；`NODE_RANK` 取 0～7，
 `MASTER_ADDR` 为 0 号节点的可达 IP，`MASTER_PORT` 为该作业独占的空闲端口。
@@ -145,7 +213,9 @@ Mesh+Clos 忘记销毁时只发出警告并保留资源，不在 Python GC 或�
 
 `EventOverlap` 保留事件及相关 Tensor；空包装只表示没有可等待的事件，不代表设备已完成执行。`register_hook_after_wait()` 注册的 hook 在添加等待后执行一次，不是设备执行完成回调。上下文管理器退出时仅对非空事件添加等待。指定 `release_handle=True` 后清除事件及内部资源，保留 `extra_tensors`；该空包装不能再次显式等待。
 
-HT 的 `async_with_compute_stream=True` 不在返回前为计算流添加输出依赖，调用方通过返回事件连接后续计算。fresh Notify 仍回读计数；cached Dispatch 支持 `do_cpu_sync=False`，复用 handle 的计数。Dispatch 控制区首次使用或布局变化时仍有原生 Host 同步，开启 `debug_collectives` 也会增加 Host 等待。cached Combine 复用 handle 的计数和布局，通过通信流上的 barrier 保护工作区，不保证所有调用均无 Host 阻塞。LL 只接受默认流选项。`ElasticBuffer.barrier()` 只支持显式 `with_cpu_sync=True, sequential=True` 的同步用法。
+HT 的 `async_with_compute_stream=True` 不在返回前为计算流添加输出依赖，调用方通过返回事件连接后续计算。fresh Notify 仍回读计数。cached dispatch 支持 `do_cpu_sync=False` 并复用 handle 的计数。首次准备 HT、首次使用控制区或布局变化时仍可能有 Host 同步。
+
+cached combine 复用 handle 的计数和布局，通过通信流上的 barrier 保护工作区，不保证所有调用均无 Host 阻塞。LL 只接受默认流选项。`ElasticBuffer.barrier()` 只支持显式 `with_cpu_sync=True, sequential=True` 的同步用法。
 
 ## 接口兼容范围
 

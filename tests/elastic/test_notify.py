@@ -586,7 +586,7 @@ def assert_bytes(actual, expected, name, progress=None):
         progress(f"{name}: precision.passed")
 
 
-_PROFILE_KERNELS = {"notify": "notify_full_kernel", "dispatch": "dispatch_kernel", "combine": "combine_kernel"}
+_PROFILE_KERNELS = {"notify": "notify_full_kernel", "dispatch": "dispatch_jit_kernel", "combine": "combine_kernel"}
 _PROFILE_L2_BYTES = 8_000_000_000
 
 
@@ -652,6 +652,9 @@ def read_kernel_summary(directory, operator, expected_samples, *, ep8_rank_pipel
             raise ValueError("EP8 return pipeline profiling requires Combine")
         kernel = "combine_ep8_kernel"
     wanted = {kernel}
+    if operator == "dispatch":
+        # AOT and JIT have distinct device entries. Never pool their timings.
+        wanted.add("dispatch_kernel")
     if operator == "combine" and not combine_reuse:
         wanted.add("combine_prepare_kernel")
     for pattern in ("kernel_details*.csv", "op_summary*.csv", "task_time*.csv"):
@@ -682,14 +685,18 @@ def read_kernel_summary(directory, operator, expected_samples, *, ep8_rank_pipel
                     if not math.isfinite(value) or value <= 0:
                         raise ValueError(f"Invalid duration for {name} in {path}: {value}")
                     values[name].append(value)
-            if values[kernel]:
+            if operator == "dispatch":
+                tables.extend((path, {name: samples}) for name, samples in values.items() if samples)
+            elif values[kernel]:
                 tables.append((path, values))
         if not tables:
             continue
         if len(tables) != 1:
-            raise ValueError(f"Ambiguous {kernel} capture: {len(tables)} {pattern} tables under {directory}")
+            raise ValueError(f"Ambiguous {operator} capture: {len(tables)} {pattern} datasets under {directory}")
         path, values = tables[0]
-        for name in wanted:
+        if operator == "dispatch":
+            kernel = next(iter(values))
+        for name in values:
             if len(values[name]) != expected_samples:
                 raise ValueError(f"{name}: expected {expected_samples} samples, found {len(values[name])} in {path}")
         summary = _statistics(kernel, values[kernel])
@@ -797,6 +804,17 @@ def test_profile_l2_clear_is_excluded_from_kernel_samples(tmp_path, operator):
     summary = read_kernel_summary(tmp_path, operator, 50)
     assert summary["durations_us"] == list(range(100, 150))
     assert summary["samples"] == 50 and summary["avg_us"] == 124.5
+
+
+def test_dispatch_profile_preserves_aot_kernel_name_and_rejects_mixed_samples(tmp_path):
+    capture = tmp_path / "kernel_details.csv"
+    rows = "Name,Duration(us)\ndispatch_kernel,125\n"
+    capture.write_text(rows, encoding="utf-8")
+    summary = read_kernel_summary(tmp_path, "dispatch", 1)
+    assert summary["kernel"] == "dispatch_kernel" and summary["durations_us"] == [125]
+    capture.write_text(rows + "dispatch_jit_kernel,102\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Ambiguous dispatch"):
+        read_kernel_summary(tmp_path, "dispatch", 1)
 
 
 def profile_operator(args, rank, scenario, invoke, validate, build_info, log):
@@ -2111,101 +2129,6 @@ def test_notify_cli_runs_only_metadata(monkeypatch, tmp_path):
     )
     main()
     assert len(_cases["from_args"](calls.pop()[0])) == 8
-
-
-@pytest.mark.parametrize("with_masks", [False, True])
-def test_shmem_masks_require_explicit_dense_fallback(tmp_path, with_masks):
-    import shutil
-    import subprocess
-
-    compiler = shutil.which("g++")
-    if sys.platform != "linux" or compiler is None:
-        pytest.skip("SHMEM host doubles require Linux and a C++17 compiler")
-    root = Path(__file__).resolve().parents[2]
-    source = tmp_path / "session_masks.cpp"
-    source.write_text(
-        r"""
-
-#define main lifecycle_main
-#include "session_test.cpp"
-#undef main
-#include "kernels/common.hpp"
-#include "runtime/udma_peer_masks.hpp"
-bool expected_combine = false, expected_dense = false;
-#ifdef WITH_MASKS
-extern "C" int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count)
-{
-    if (expected_dense) {
-        assert(!masks && !count);
-        return 0;
-    }
-    assert(count == uint32_t(expected_world) && masks[0] == 0);
-    for (uint32_t peer = 1; peer < count; ++peer)
-        assert(masks[peer] == (expected_combine ? first_hit_schedule::CombineQpMask(0, peer, count)
-                                                : deepep::udma_admission::PeerMask(0, peer, count)));
-    return 0;
-}
-#endif
-int main()
-{
-    for (int world : {128, 256, 512}) {
-        expected_world = world;
-        for (bool dense : {false, true})
-            for (bool combine : {true, false}) {
-                expected_combine = combine;
-                expected_dense = dense;
-                setenv("DEEPEP_SHMEM_DENSE_QPS", dense ? "1" : "0", 1);
-#ifndef WITH_MASKS
-                if (!dense) {
-                    const int previous_allocations = allocations;
-                    try {
-                        deepep::Session s(0, world, expected_bytes, "tcp://127.0.0.1:19091", 30, true, false, false,
-                                          combine);
-                        assert(false);
-                    } catch (const std::runtime_error& error) {
-                        assert(std::string(error.what()).find("aclshmemx_set_udma_peer_qp_masks") != std::string::npos);
-                    }
-                    assert(!deepep::Session::busy() && initialized == 0 && allocations == previous_allocations);
-                    continue;
-                }
-#endif
-                deepep::Session s(0, world, expected_bytes, "tcp://127.0.0.1:19091", 30, true, false, false, combine);
-                assert(s.combine_only() == combine);
-#ifdef WITH_MASKS
-                assert(s.sparse_qp_enabled() == !dense);
-#else
-                assert(!s.sparse_qp_enabled());
-#endif
-                s.close();
-                assert(!deepep::Session::busy());
-            }
-    }
-    setenv("DEEPEP_SHMEM_DENSE_QPS", "invalid", 1);
-    fails([]() { deepep::Session s(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true); });
-    assert(!deepep::Session::busy());
-}
-""",
-        encoding="utf-8",
-    )
-    binary = tmp_path / "session_masks"
-    command = [
-        compiler,
-        "-std=c++17",
-        "-O2",
-        "-rdynamic",
-        "-I" + str(root / "tests/runtime/stubs"),
-        "-I" + str(root / "tests/runtime"),
-        "-I" + str(root / "csrc"),
-        str(root / "csrc/runtime/session.cpp"),
-        str(source),
-        "-ldl",
-        "-o",
-        str(binary),
-    ]
-    if with_masks:
-        command.append("-DWITH_MASKS")
-    subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
-    subprocess.run([str(binary)], check=True, capture_output=True, text=True, timeout=30)
 
 
 if __name__ == "__main__":

@@ -12,8 +12,15 @@
 #include "ops/dispatch.hpp"
 #include "ops/combine.hpp"
 #include "ops/low_latency.hpp"
+#ifndef DEEPEP_DISPATCH_AOT
+#include "kernels/dispatch/jit_launcher.hpp"
+#endif
 
 namespace py = pybind11;
+#ifdef DEEPEP_BUILD_MEGAMOE
+#include "runtime/megamoe_session.hpp"
+#endif
+
 PYBIND11_MODULE(_C, module)
 {
     module.attr("runtime_protocol") = 1;
@@ -25,6 +32,46 @@ PYBIND11_MODULE(_C, module)
         const auto* bytes = reinterpret_cast<const uint8_t*>(&uid);
         return std::vector<uint8_t>(bytes, bytes + sizeof(uid));
     });
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+    module.attr("shmem_dynamic_meta") = true;
+#else
+    module.attr("shmem_dynamic_meta") = false;
+#endif
+#ifdef DEEPEP_DISPATCH_AOT
+    module.attr("dispatch_jit_enabled") = false;
+#else
+    module.attr("dispatch_jit_enabled") = true;
+    module.attr("dispatch_jit_abi") = 4;
+    py::class_<deepep::dispatch_jit::Prepared>(module, "_PreparedDispatch");
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+    module.def("preload_mesh_dispatch_jit", &deepep::dispatch_jit::preload, py::call_guard<py::gil_scoped_release>());
+#endif
+    module.def("init_dispatch_jit", &deepep::jit::initialize);
+    module.def("prepare_dispatch_jit", &deepep::dispatch_jit::prepare, py::arg("world"),
+               py::call_guard<py::gil_scoped_release>());
+    module.def(
+        "dispatch_jit_metrics",
+        [](uint32_t world) {
+            deepep::dispatch_jit::Metrics metrics;
+            {
+                py::gil_scoped_release release;
+                metrics = deepep::dispatch_jit::diagnostics(world);
+            }
+            py::dict result;
+#ifdef DEEPEP_JIT_DYNAMIC_SHMEM
+            result["cache_mode"] = "preloaded_generic";
+#else
+            result["cache_mode"] = "on_demand_generic";
+#endif
+            result["num_blocks"] = metrics.num_blocks;
+            result["context_load_count"] = metrics.context_load_count;
+            result["artifact"] = metrics.artifact;
+            result["initial_compile_ms"] = metrics.compile_ms;
+            result["key"] = metrics.key;
+            return result;
+        },
+        py::arg("world"));
+#endif
     module.def("shmem_library_path", []() {
         Dl_info info{};
         if (dladdr(reinterpret_cast<void*>(&aclshmemx_init_attr), &info) == 0 || info.dli_fname == nullptr) {
@@ -44,23 +91,27 @@ PYBIND11_MODULE(_C, module)
     module.def(
         "create_combine_runtime",
         [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool mpi,
-           bool use_1g_huge_pages, const std::vector<uint8_t>& uid) {
+           bool use_1g_huge_pages, const std::vector<uint8_t>& uid, const std::vector<uint32_t>& host_ids) {
             return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, true, false, mpi, true,
-                                                     use_1g_huge_pages, uid);
+                                                     use_1g_huge_pages, uid, false, host_ids);
         },
         py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::arg("mpi"),
         py::arg("use_1g_huge_pages") = false, py::arg("uid") = std::vector<uint8_t>{},
-        py::call_guard<py::gil_scoped_release>());
+        py::arg("host_ids") = std::vector<uint32_t>{}, py::call_guard<py::gil_scoped_release>());
     py::class_<deepep::Session>(module, "Runtime")
         .def(py::init([](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
-                         bool use_1g_huge_pages, const std::vector<uint8_t>& uid) {
+                         bool use_1g_huge_pages, const std::vector<uint8_t>& uid,
+                         const std::vector<uint32_t>& host_ids) {
                  return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, udma, false, false,
-                                                          false, use_1g_huge_pages, uid);
+                                                          false, use_1g_huge_pages, uid, false, host_ids);
              }),
              py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"),
              py::arg("udma") = false, py::arg("use_1g_huge_pages") = false, py::arg("uid") = std::vector<uint8_t>{},
-             py::call_guard<py::gil_scoped_release>())
+             py::arg("host_ids") = std::vector<uint32_t>{}, py::call_guard<py::gil_scoped_release>())
         .def("barrier", &deepep::Session::barrier, py::call_guard<py::gil_scoped_release>())
+        .def("check_ht_routes", &deepep::Session::check_ht_routes, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("ht_route_check_pending", &deepep::Session::ht_route_check_pending)
+        .def("abort_initialization", &deepep::Session::abort_initialization, py::call_guard<py::gil_scoped_release>())
         .def("close", &deepep::Session::close, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("instance_id", &deepep::Session::instance_id)
         .def_property_readonly("closed", &deepep::Session::closed)
@@ -68,7 +119,8 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("use_1g_huge_pages", &deepep::Session::use_1g_huge_pages)
         .def_property_readonly("workspace_allocation_bytes", &deepep::Session::workspace_allocation_bytes)
         .def_property_readonly("sparse_qp_enabled", &deepep::Session::sparse_qp_enabled)
-        .def_property_readonly("peer_table", &deepep::Session::peer_table);
+        .def_property_readonly("peer_table", &deepep::Session::peer_table)
+        .def_property_readonly("peer_access_error", &deepep::Session::peer_access_error);
 #ifdef DEEPEP_BUILD_MEGAMOE
     using deepep::SymmetricWeightArena;
     py::class_<SymmetricWeightArena, std::shared_ptr<SymmetricWeightArena>>(module, "_SymmetricWeightArena")
@@ -80,18 +132,10 @@ PYBIND11_MODULE(_C, module)
             return py::capsule(new std::shared_ptr<void>(arena), "deepep.weight_arena",
                                [](void* ptr) { delete static_cast<std::shared_ptr<void>*>(ptr); });
         });
-    module.def(
-        "create_megamoe_runtime",
-        [](int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool bf16,
-           uint32_t udma_qps, bool udma_port_weighted_qps, std::shared_ptr<SymmetricWeightArena> weight_arena) {
-            return std::make_unique<deepep::Session>(rank, size, bytes, endpoint, timeout, false, !bf16, false, false,
-                                                     false, std::vector<uint8_t>{}, bf16, udma_qps,
-                                                     udma_port_weighted_qps, std::move(weight_arena));
-        },
-        py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(),
-        py::arg("bf16") = false, py::arg("udma_qps") = 0, py::arg("udma_port_weighted_qps") = false,
-        py::arg("weight_arena") = nullptr,
-        py::call_guard<py::gil_scoped_release>());
+    module.def("create_megamoe_runtime", &deepep::megamoe::create_runtime, py::arg("rank"), py::arg("size"),
+               py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(), py::arg("bf16") = false,
+               py::arg("backend") = "mte", py::arg("udma_qps") = 0, py::arg("udma_port_weighted_qps") = false,
+               py::arg("weight_arena") = nullptr, py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED

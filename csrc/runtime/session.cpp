@@ -18,16 +18,89 @@
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_cc.h"
 #include "host/data_plane/shmem_host_p2p_sync.h"
+#include "host/shmem_host_def.h"
+#include "host_device/shmem_common_types.h"
 #include <limits>
 
 namespace deepep {
 namespace {
+
+// HT groups consecutive EP ranks, regardless of host boundaries.
+constexpr int kRanksPerMesh = 8;
 
 void check(int status, const char* operation)
 {
     if (status != 0) {
         throw std::runtime_error(std::string(operation) + " failed (status=" + std::to_string(status) + ")");
     }
+}
+
+std::string check_peer_access(int rank, int world, uint64_t required_transports)
+{
+    // MegaMoE checks both transports. The SDK exposes the per-peer topology only in its internal host state.
+    const auto* state = static_cast<const aclshmem_device_host_state_t*>(dlsym(RTLD_DEFAULT, "g_state"));
+    if (state == nullptr) return "Cannot verify peer access: SHMEM lacks the pinned SDK's g_state symbol";
+    if (state->mype != rank || state->npes != world)
+        return "Cannot verify peer access: SHMEM host state rank/world mismatch";
+    std::string missing;
+    std::string missing_udma;
+    for (int peer = 0; peer < world; ++peer) {
+        if (peer != rank && (required_transports & ACLSHMEM_TRANSPORT_MTE) &&
+            (state->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE) == 0) {
+            if (!missing.empty()) missing += ",";
+            missing += std::to_string(peer);
+        }
+        if (peer != rank && (required_transports & ACLSHMEM_TRANSPORT_UDMA) &&
+            (state->topo_list[peer] & ACLSHMEM_TRANSPORT_UDMA) == 0) {
+            if (!missing_udma.empty()) missing_udma += ",";
+            missing_udma += std::to_string(peer);
+        }
+    }
+    if (!missing.empty())
+        return "Runtime rank=" + std::to_string(rank) + " has peers without MTE mappings: " + missing +
+               "; all peers must share an MTE-accessible UB domain for completion signals";
+    if (!missing_udma.empty())
+        return "Runtime rank=" + std::to_string(rank) + " has peers without UDMA transport: " + missing_udma;
+    return {};
+}
+
+// HT Dispatch uses QP0 for both direct sends and forwarding within a logical Mesh.
+// Check that SHMEM assigned a Clos route to QP0 for each cross-host peer in that Mesh.
+std::string check_clos_qps(uint32_t rank, uint32_t lanes)
+{
+    if (!lanes) return {};
+    using GetLayer = decltype(&aclshmemx_get_qp_net_layer);
+    const auto get_layer = reinterpret_cast<GetLayer>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_net_layer"));
+    if (!get_layer) return "Cannot verify cross-host Clos routes: SHMEM lacks aclshmemx_get_qp_net_layer";
+    for (uint32_t lane = 0; lane < kRanksPerMesh; ++lane) {
+        if (!(lanes & (1U << lane))) continue;
+        const uint32_t peer = rank / kRanksPerMesh * kRanksPerMesh + lane;
+        aclshmemx_net_layer_t layer = ACLSHMEM_NET_LAYER_DEFAULT;
+        const int status = get_layer(ACLSHMEM_DATA_OP_UDMA, peer, 0U, &layer);
+        if (status != 0 || layer != ACLSHMEM_NET_LAYER_1) {
+            return "Expected a Clos route from rank " + std::to_string(rank) + " to peer " + std::to_string(peer) +
+                   " on QP0 (status=" + std::to_string(status) + ", layer=" + std::to_string(layer) + ")";
+        }
+    }
+    return {};
+}
+
+SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
+                                   bool megamoe_train)
+{
+    if (megamoe && udma)
+        throw std::invalid_argument("MegaMoE UDMA resources must be selected through its backend factory");
+    SessionOptions options;
+    options.megamoe = megamoe;
+    options.megamoe_train = megamoe_train;
+    options.udma = udma;
+    options.dedicated_peer_qp = false;
+    options.maximum_bytes = megamoe ? static_cast<uint64_t>(Session::kMegaMoeCapacityLimit) : ((1ULL << 63) - 1U);
+    options.required_peer_transports = 0;
+    options.mpi = mpi;
+    options.combine_only = combine_only;
+    options.use_1g_huge_pages = use_1g_huge_pages;
+    return options;
 }
 }  // namespace
 
@@ -130,10 +203,26 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, uint32_t megamoe_udma_qps,
-                 bool udma_port_weighted_qps, std::shared_ptr<SymmetricWeightArena> weight_arena)
-    : weight_arena_(std::move(weight_arena))
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, const std::vector<uint32_t>& host_ids)
+    : Session(rank, size, bytes, endpoint, timeout,
+              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train), uid_bytes,
+              host_ids)
 {
+}
+
+Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
+                 const SessionOptions& options, const std::vector<uint8_t>& uid_bytes,
+                 const std::vector<uint32_t>& host_ids)
+{
+    weight_arena_ = options.weight_arena;
+    const auto megamoe_udma_qps = options.megamoe_udma_qps;
+    const bool udma_port_weighted_qps = options.udma_port_weighted_qps;
+    const bool udma = options.udma;
+    const bool megamoe = options.megamoe;
+    const bool megamoe_train = options.megamoe_train;
+    const bool mpi = options.mpi;
+    const bool combine_only = options.combine_only;
+    const bool use_1g_huge_pages = options.use_1g_huge_pages;
     if (weight_arena_ && (!megamoe_train || weight_arena_->symmetric_))
         throw std::invalid_argument("A weight arena requires its own MegaMoE training Session");
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
@@ -142,11 +231,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::invalid_argument("Port-weighted QPs require a MegaMoE training Session with UDMA");
 #ifndef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
     if (udma_port_weighted_qps)
-        throw std::runtime_error("W8A8 UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
+        throw std::runtime_error("MegaMoE training UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
 #endif
+    if (megamoe_udma_qps && !megamoe_train)
+        throw std::invalid_argument("Training QPs require a MegaMoE training Session");
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
     if (use_1g_huge_pages && (!udma || megamoe))
         throw std::invalid_argument("1 GiB huge pages require the Elastic UDMA runtime");
+    if (options.dedicated_peer_qp && (!megamoe || !udma || combine_only))
+        throw std::invalid_argument("Dedicated peer QPs require MegaMoE UDMA");
     use_1g_huge_pages_ = use_1g_huge_pages;
     const char* dense_env = std::getenv("DEEPEP_SHMEM_DENSE_QPS");
     const std::string dense = dense_env == nullptr ? "0" : dense_env;
@@ -155,18 +248,37 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     constexpr uint64_t alignment = 2ULL * 1024 * 1024;
     if (size < 2 || size > (megamoe ? 128 : (megamoe_train ? 1024 : 512)) ||
         (!megamoe && !megamoe_train && (size & (size - 1))) || rank < 0 || rank >= size || bytes < alignment ||
-        bytes > (megamoe ? kMegaMoeCapacityLimit : ((1ULL << 63) - 1U)) || bytes % alignment != 0 || timeout < 1 ||
-        timeout > 3600 || (megamoe && (udma || mpi)) ||
+        bytes > options.maximum_bytes || bytes % alignment != 0 || timeout < 1 || timeout > 3600 || (megamoe && mpi) ||
         (!mpi && uid_bytes.empty() &&
          (endpoint.empty() || endpoint.size() >= ACLSHMEM_MAX_IP_PORT_LEN ||
           endpoint.find('\0') != std::string::npos))) {
         throw std::invalid_argument("Invalid rank, capacity, timeout or bootstrap endpoint");
     }
     // BF16 and FP8 use the same peer-table transport at every supported EP size.
-    peer_table_ = udma;
+    peer_table_ = udma && !megamoe;
     if (peer_table_ && (size < 2 || size > 512 || (size & (size - 1)))) {
         throw std::invalid_argument("peer-table requires EP2/4/8/16/32/64/128/256/512");
     }
+    bool cross_host = false;
+    bool split_mesh = false;
+    if (!host_ids.empty()) {
+        if (!peer_table_ || host_ids.size() != static_cast<size_t>(size))
+            throw std::invalid_argument("host_ids requires one ID per Mesh+Clos UDMA rank");
+        const int local_mesh = rank / kRanksPerMesh;
+        for (int peer = 0; peer < size; ++peer) {
+            const int mesh = peer / kRanksPerMesh;
+            if (host_ids[peer] != host_ids[mesh * kRanksPerMesh]) split_mesh = true;
+            if (host_ids[peer] == host_ids[rank]) continue;
+            cross_host = true;
+            if (mesh == local_mesh) cross_host_lanes_ |= 1U << (peer % kRanksPerMesh);
+        }
+        // LL kernels use MTE. If LL is available, defer the QP0 check until the first HT Dispatch.
+        const bool can_use_ll = !combine_only && bytes == (8ULL << 30) && size >= 16 && size <= 256;
+        ht_route_check_pending_ = split_mesh && can_use_ll;
+    }
+    // In a split Mesh, different cores can post to QP0 for different Clos peers.
+    // Disable sharing on every rank to keep those writers on separate send queues.
+    shared_jetty_ = udma && !options.dedicated_peer_qp && !split_mesh;
     InstanceLock guard(instance_mutex());
     if ((megamoe || megamoe_train || mpi) && deepep_has_instances())
         throw std::runtime_error("MPI bootstrap and MegaMoE require exclusive runtime ownership");
@@ -198,20 +310,16 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
-    using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
-    auto set_masks =
-        udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks")) : nullptr;
-    if (udma && dense != "1" && !set_masks) {
-        throw std::runtime_error(
-            "SHMEM lacks aclshmemx_set_udma_peer_qp_masks; use the SDK pinned in dependencies.lock.json, "
-            "or explicitly select dense channels with DEEPEP_SHMEM_DENSE_QPS=1");
+    if (udma) {
+        attr.runtime_config.udma_shared_jetty = shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
     }
     int32_t device = -1;
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
-           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << megamoe_udma_qps << ':'
-           << udma_port_weighted_qps;
+           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
+    if (!shared_jetty_)
+        for (uint32_t host : host_ids) config << ':' << host;
     const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
@@ -225,27 +333,21 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
 #endif
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, megamoe_udma_qps), "aclshmemx_set_qp_num");
         }
+        sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
         if (udma && first) {
-            // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.
-            // Serialized operators reuse the bank, not concurrent SQ writers.
-            // The pinned SDK shares Clos SQs across peers; MESH routes are separate.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ascend_deepep::udma_layout::kQpCount),
-                  "aclshmemx_set_qp_num");
-            check(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, true), "aclshmemx_set_shared_jetty");
+            // MegaMoE dedicated mode uses one independent QP per remote peer.
+            const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count), "aclshmemx_set_qp_num");
             std::vector<uint64_t> masks;
-            if (dense != "1") {
+            if (sparse_qp_enabled_) {
                 masks.resize(size);
                 for (int peer = 0; peer < size; ++peer)
                     masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
                                                : udma_admission::PeerMask(rank, peer, size);
             }
-            if (set_masks) {
-                check(set_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
-                      "aclshmemx_set_udma_peer_qp_masks");
-                sparse_qp_enabled_ = !masks.empty();
-            }
+            check(aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
+                  "aclshmemx_set_udma_peer_qp_masks");
         }
-        sparse_qp_enabled_ = udma && dense != "1";
         auto mode = mpi ? ACLSHMEMX_INIT_WITH_MPI : ACLSHMEMX_INIT_WITH_DEFAULT;
         if (!uid_bytes.empty()) {
             std::memcpy(&uid, uid_bytes.data(), sizeof(uid));
@@ -303,6 +405,18 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             throw std::runtime_error("SHMEM workspace allocation or translation failed");
         }
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
+        if (options.required_peer_transports) {
+            peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
+        }
+        if (cross_host && peer_access_error_.empty()) {
+            // Completion signals need MTE access to every peer, including peers in other logical Mesh groups.
+            if (aclshmemx_instance_ctx_set(instance_id_) != 0)
+                peer_access_error_ = "Cannot select SHMEM instance for peer access";
+            else
+                peer_access_error_ = check_peer_access(rank, size, ACLSHMEM_TRANSPORT_MTE);
+            if (!ht_route_check_pending_ && peer_access_error_.empty())
+                peer_access_error_ = check_clos_qps(rank, cross_host_lanes_);
+        }
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;
         rank_ = rank;
@@ -493,6 +607,15 @@ uintptr_t Session::workspace_address() const
     return reinterpret_cast<uintptr_t>(workspace_);
 }
 
+void Session::check_ht_routes() const
+{
+    InstanceLock guard(instance_mutex());
+    check_context();
+    select_instance(instance_id_);
+    const auto error = check_clos_qps(rank_, cross_host_lanes_);
+    if (!error.empty()) throw std::runtime_error(error);
+}
+
 void Session::barrier()
 {
     InstanceLock guard(instance_mutex());
@@ -503,13 +626,24 @@ void Session::barrier()
 
 void Session::close()
 {
+    release_resources(true);
+}
+
+void Session::abort_initialization()
+{
+    // Skip the device barrier on initialization failure. All ranks still finalize SHMEM.
+    release_resources(false);
+}
+
+void Session::release_resources(bool synchronize)
+{
     InstanceLock guard(instance_mutex());
     if (closed_) {
         return;
     }
     check_context();
     select_instance(instance_id_);
-    deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
+    if (synchronize) deepep_instance_barrier(instance_id_, shmemx_get_ffts_config());
     if (workspace_ != nullptr && !use_1g_huge_pages_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;

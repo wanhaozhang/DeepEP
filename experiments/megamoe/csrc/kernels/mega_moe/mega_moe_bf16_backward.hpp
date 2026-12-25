@@ -587,12 +587,14 @@ private:
 
     __aicore__ inline void UpdateGlobalBuffer(Bf16GMMAddrInfo& gmmAddrInfo, uint32_t phase, uint32_t expertIdx,
                                               int64_t rowBase = -1);
+    template <bool HasDropped = false>
     __aicore__ inline void UnpermuteBackward(bool aiv0Only = false);
     __aicore__ inline void ReduceDpPartialBatch(uint16_t batchRows, uint16_t partialTiles, uint16_t partialStride);
     __aicore__ inline void ReduceAndRouteTopkGrad(bool aiv0Only = false);
     __aicore__ inline void CopyTopkGradBatch(uint64_t packedRow, uint64_t remoteRow, uint32_t rank, uint32_t rows,
                                              uint32_t partialTiles, uint32_t partialStride, uint32_t expert,
                                              uint32_t expertRow);
+    template <bool HasDropped = false>
     __aicore__ inline void UnpermuteTopkGrad(bool aiv0Only = false);
     __aicore__ inline void CrossRankSyncInWorldSize();
     __aicore__ inline void PublishDy();
@@ -1925,6 +1927,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
 }
 
 template <typename TopkWeightT>
+template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool aiv0Only)
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_UNPERMUTE);
@@ -1944,7 +1947,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
         MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
     }
     const auto sharedDx = params_.tilingData->shared.dx;
-    if (sharedDx && MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true>(
+    if (sharedDx && MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true, HasDropped>(
                         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD,
                         params_.y2GmAddr, k_, topK_, coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE,
                         nullptr, false, reinterpret_cast<GM_ADDR>(sharedDx))) {
@@ -1979,7 +1982,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
         const uint64_t indexBase = uint64_t(tokenIdx) * topK_;
         const auto prefetch = [&](uint32_t slot) __aicore__ {
             const int32_t row = expandedRowIdxGather.GetValue(indexBase + slot);
-            MegaMoeBF16Routing::LoadUnpermuteInput((slot & 1U) ? dataIn1Bf16 : dataIn0Bf16,
+            MegaMoeBF16Routing::LoadUnpermuteInput<HasDropped>((slot & 1U) ? dataIn1Bf16 : dataIn0Bf16,
                                                   ptrD, row, k_, slot & 1U);
         };
         if (topK_ != 0U) prefetch(0U);
@@ -1987,6 +1990,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
 
         // Accumulate in FP32 and round once; BF16 scatter_add may use a different rounding tree.
         for (uint32_t expId = 0; expId < topK_; ++expId) {
+            if (HasDropped && expandedRowIdxGather.GetValue(indexBase + expId) < 0) {
+                if (expId == 0) {
+                    Duplicate(dataResFp32, 0.0F, k_);
+                    PipeBarrier<PIPE_V>();
+                }
+                if (expId + 2U < topK_) prefetch(expId + 2U);
+                continue;
+            }
             auto event = (expId % 2 == 0) ? EVENT_ID0 : EVENT_ID1;
             auto dataInBf16 = (expId % 2 == 0) ? dataIn0Bf16 : dataIn1Bf16;
             auto dataInFp32 = (expId % 2 == 0) ? dataIn0Fp32 : dataIn1Fp32;
@@ -2253,6 +2264,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
 }
 
 template <typename TopkWeightT>
+template <bool HasDropped>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad(bool aiv0Only)
 {
     MegaMoeTrainTimerFixedScope timerStage(timer_, MegaMoeTrainTimer::AIV_BW_TOPK_UNPERMUTE);
@@ -2277,7 +2289,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteTopkGrad(bool 
     __gm__ GradientBits* routedDp = reinterpret_cast<__gm__ GradientBits*>(params_.peermemInfo.ptrTopkGrad);
     __gm__ GradientBits* gradTopk = reinterpret_cast<__gm__ GradientBits*>(gradTopkWeightsGmAddr_);
     for (int32_t route = coreOffset; route < coreOffset + coreLen; ++route) {
-        const GradientBits dpBits = ReadGmByPassDCache(routedDp + routeToPacked[route]);
+        const int32_t packedRow = routeToPacked[route];
+        const GradientBits dpBits =
+            HasDropped && packedRow < 0 ? GradientBits{0} : ReadGmByPassDCache(routedDp + packedRow);
         // Each slot has one owner. Preserve its bits and bypass cross-AIV DCache writeback.
         WriteGmByPassDCache(gradTopk + route, dpBits);
     }
@@ -2312,14 +2326,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
     {
         TPipe pipe;
         const uint64_t routes = uint64_t(m_) * topK_;
+        const bool hasDropped = Bf16Route::HasDroppedRoutes(params_.workspaceInfo.expandedRowIdx, routes);
         if (!MegaMoeBF16Routing::TryGatherTopkWeights<TopkWeightT>(
                 pipe, params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx, peer.ptrRoutedTopkWeights,
-                routes, aivCoreIdx_, blockAivNum_, true)) {
+                routes, aivCoreIdx_, blockAivNum_, true, hasDropped)) {
             using Bits = std::conditional_t<sizeof(TopkWeightT) == 2, uint16_t, uint32_t>;
             MegaMoeBF16Routing::GatherTopkWeightsFallback(
                 params_.probsGmAddr, params_.workspaceInfo.expandedRowIdx, peer.ptrRoutedTopkWeights,
                 routes, aivCoreIdx_, blockAivNum_, scratch.template ReinterpretCast<Bits>(),
-                MegaMoeImpl::kCopyBufferBytes / sizeof(Bits));
+                MegaMoeImpl::kCopyBufferBytes / sizeof(Bits), hasDropped);
         }
     }
     PipeBarrier<PIPE_ALL>();
@@ -2975,6 +2990,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     }
 
     if constexpr (g_coreType == AscendC::AIV) {
+        const bool hasDropped =
+            Bf16Route::HasDroppedRoutes(params_.workspaceInfo.expandedRowIdx, static_cast<uint64_t>(m_) * topK_);
         if (gradients_.map != nullptr) {
             // Decouple AIV0 (Combine -> Unpermute -> dP -> TopK Unpermute) from AIV1
             // (gradients_.Reduce): AIV0 completes P5 immediately under P3 AIC_BW_DW1 via
@@ -2989,7 +3006,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     }
                     DataSyncBarrier<MemDsbT::ALL>();
                 }
-                UnpermuteBackward(true);
+                if (hasDropped) {
+                    UnpermuteBackward<true>(true);
+                } else {
+                    UnpermuteBackward(true);
+                }
                 Aiv0CrossRankSync(6U);
 
                 TPipe topkGradPipe;
@@ -2999,7 +3020,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 topkGradPipe.Destroy();
                 Aiv0CrossRankSync(7U);
 
-                UnpermuteTopkGrad(true);
+                if (hasDropped) {
+                    UnpermuteTopkGrad<true>(true);
+                } else {
+                    UnpermuteTopkGrad(true);
+                }
                 PipeBarrier<PIPE_ALL>();
             } else {
                 // Keep AIV1's cross-rank sync counter aligned with AIV0's 3 barriers (5U, 6U, 7U).
@@ -3028,7 +3053,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 DataSyncBarrier<MemDsbT::ALL>();
             }
             // P5: unpermute dX.
-            UnpermuteBackward();
+            if (hasDropped) {
+                UnpermuteBackward<true>();
+            } else {
+                UnpermuteBackward();
+            }
             SyncAll<true>();
 
             // Finish the dX phase on all ranks before starting the dP exchange.
@@ -3046,7 +3075,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
 
             CrossRankSyncInWorldSize();
 
-            UnpermuteTopkGrad();
+            if (hasDropped) {
+                UnpermuteTopkGrad<true>();
+            } else {
+                UnpermuteTopkGrad();
+            }
             PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
 

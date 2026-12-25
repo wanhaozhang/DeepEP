@@ -1,0 +1,213 @@
+name: DeepEP Nightly CI
+run-name: 'DeepEP Nightly CI ${{ github.ref_name }}'
+
+on:
+  schedule:
+    # 06:05 Asia/Shanghai is 22:05 UTC on the previous day.
+    - cron: '5 22 * * *'
+  workflow_dispatch:
+    inputs:
+      daily_cann:
+        description: Use the CANN 9.3.0 x86_64 daily toolkit and Ascend 950 ops instead of the image SDK
+        type: boolean
+        default: false
+      retry_run_id:
+        description: Retry OBS only, skipping A5. Enter the original Nightly run ID or ID/attempt (default attempt 1)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepep-daily-default
+  queue: max
+  cancel-in-progress: false
+
+env:
+  CI_HEAD_SHA: ${{ github.sha }}
+  CI_BASE_SHA: ${{ github.sha }}
+  CI_TRUSTED_SHA: ${{ github.workflow_sha }}
+  CI_MODE: default
+  CI_PR: ''
+
+jobs:
+  prepare:
+    if: github.event_name != 'schedule' || github.repository == 'Ascend/DeepEP'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        env:
+          CI_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        with:
+          script: |
+            await require('./ci/github.cjs').prepareDaily({ github, context, env: process.env });
+
+  a5:
+    needs: prepare
+    if: ${{ !inputs.retry_run_id }}
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.diagnostic.outputs.build }}
+    runs-on: linux-amd64-a5-4
+    container:
+      image: swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12
+    timeout-minutes: 300
+    steps:
+      - name: Check out trusted CI
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted-ci
+          persist-credentials: false
+      - name: Check out default branch revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - name: Select the next Nightly build number for today in Beijing
+        id: nightly
+        uses: actions/github-script@v8
+        with:
+          result-encoding: string
+          script: |
+            return await require('./trusted-ci/ci/github.cjs').nextNightlyBuild({ github, context });
+      - name: Build and install wheel, then run device checks
+        env:
+          DEEPEP_CI_NIGHTLY_BUILD: ${{ steps.nightly.outputs.result }}
+          DEEPEP_CI_DAILY_CANN: ${{ github.event_name == 'schedule' || inputs.daily_cann }}
+        run: bash trusted-ci/ci/run_a5_container.sh
+      - name: Count only attempts that produced a wheel
+        id: diagnostic
+        if: always()
+        env:
+          NIGHTLY_BUILD: ${{ steps.nightly.outputs.result }}
+        run: |
+          set -- "deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"/package/dist/*.whl
+          if [ -f "$1" ]; then
+            echo "build=$NIGHTLY_BUILD" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=no-wheel" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Preserve reports and logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        env:
+          REPORTS: deepep-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-default-${{ steps.diagnostic.outputs.build }}
+          path: |
+            ${{ env.REPORTS }}/result.json
+            ${{ env.REPORTS }}/*.log
+            ${{ env.REPORTS }}/package/validation.json
+            ${{ env.REPORTS }}/package/*tests.xml
+            ${{ env.REPORTS }}/package/dist/*
+            ${{ env.REPORTS }}/default/**/*.json
+            ${{ env.REPORTS }}/megamoe/**/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  summarize:
+    needs: [prepare, a5]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check the original Nightly upload
+        if: inputs.retry_run_id
+        id: retry
+        uses: actions/github-script@v8
+        with:
+          script: |
+            return await require('./ci/github.cjs').nightlyRetry({ github, context, core, env: process.env });
+      - uses: actions/download-artifact@v6
+        id: reports
+        continue-on-error: true
+        with:
+          github-token: ${{ inputs.retry_run_id && github.token || '' }}
+          run-id: ${{ steps.retry.outputs.run_id || github.run_id }}
+          pattern: ${{ steps.retry.outputs.pattern || format('deepep-{0}-{1}-default-{2}', github.run_id, github.run_attempt, needs.a5.outputs.build) }}
+          path: reports
+      - name: Validate results
+        id: validate
+        uses: actions/github-script@v8
+        env:
+          CI_A5_RESULT: ${{ needs.a5.result }}
+          CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
+          CI_RETRY: ${{ steps.retry.outputs.result }}
+        with:
+          script: |
+            await require('./ci/github.cjs').finalizeDaily({ core, env: process.env });
+      - name: Archive the verified wheel
+        if: ${{ !inputs.retry_run_id }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ascend-deepep-wheel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/package/dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+      - name: Prepare optional OBS uploads
+        id: obs
+        if: >-
+          github.repository == 'Ascend/DeepEP' &&
+          (github.event_name == 'schedule' || inputs.daily_cann || inputs.retry_run_id)
+        env:
+          RETRY_RUN_ID: ${{ inputs.retry_run_id }}
+          STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK != '' }}
+          STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK != '' }}
+          NIGHTLY_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK != '' }}
+          NIGHTLY_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK != '' }}
+        run: |
+          case "$STAGING_AK:$STAGING_SK:$NIGHTLY_AK:$NIGHTLY_SK" in
+            false:false:false:false)
+              if [[ -n "$RETRY_RUN_ID" ]]; then
+                echo "::error::OBS credentials are required for a retry." >&2
+                exit 1
+              fi
+              echo "::notice::OBS credentials are not configured. The wheel is available in GitHub Actions."
+              exit 0 ;;
+            true:true:true:true) ;;
+            *) echo "::error::Configure both staging and nightly OBS key pairs." >&2; exit 1 ;;
+          esac
+          # Publish reruns only while the tested SHA is still the default branch head.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            head=$(git ls-remote --exit-code origin "$GITHUB_REF")
+            if [[ "${head%%[[:space:]]*}" != "$GITHUB_SHA" ]]; then
+              if [[ -n "$RETRY_RUN_ID" ]]; then
+                echo "::error::Start a new run on the latest default branch with the same retry_run_id." >&2
+                exit 1
+              fi
+              echo "::notice::The default branch has advanced. Keeping this rerun in GitHub Actions only."
+              exit 0
+            fi
+          fi
+          python3 -m venv "$RUNNER_TEMP/obs"
+          "$RUNNER_TEMP/obs/bin/python" -m pip install esdk-obs-python==3.26.6 certifi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the verified wheel to staging and nightly
+        if: steps.obs.outputs.enabled == 'true'
+        env:
+          CI_OBS_RUNNER: ${{ steps.validate.outputs.runner_location }}
+          STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+          STAGING_REGION: ${{ vars.CI_ARTIFACTS_STAGING_REGION || 'cn-southwest-2' }}
+          STAGING_DEST: ${{ vars.CI_ARTIFACTS_STAGING_DEST || 'obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/' }}
+          NIGHTLY_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
+          NIGHTLY_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
+          NIGHTLY_REGION: ${{ vars.NIGHTLY_OBS_REGION || 'cn-north-4' }}
+          NIGHTLY_DEST: ${{ vars.NIGHTLY_OBS_DEST || 'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/' }}
+        run: '"$RUNNER_TEMP/obs/bin/python" -I -u ci/publish_wheel.py'

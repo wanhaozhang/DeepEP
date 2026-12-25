@@ -19,6 +19,10 @@
 #endif
 
 extern "C" {
+ASCEND_DEEPEP_EXPORT void cached_notify_combine_trace_kernel_do(
+    uint32_t block_dim, void* stream, uint64_t ffts_addr, uint32_t instance_id, uint64_t slot, uint64_t sequence);
+
+ASCEND_DEEPEP_EXPORT void kernel_trace_clock_do(void* stream, uint8_t* mapped);
 
 ASCEND_DEEPEP_EXPORT void dispatch_layout_kernel_do(
     uint32_t block_dim,
@@ -267,7 +271,7 @@ ASCEND_DEEPEP_EXPORT void direct_combine_udma_reduce_kernel_do(
     uint8_t* tiling_host,
     uint64_t ffts_addr);
 
-ASCEND_DEEPEP_EXPORT void expand_kernel_do(
+ASCEND_DEEPEP_EXPORT void permute_kernel_do(
     uint32_t block_dim,
     void* stream,
     uint8_t* x,
@@ -284,15 +288,15 @@ ASCEND_DEEPEP_EXPORT void expand_kernel_do(
     uint8_t* tiling_host,
     uint64_t ffts_addr);
 
-ASCEND_DEEPEP_EXPORT void aggregate_kernel_do(
+ASCEND_DEEPEP_EXPORT void unpermute_kernel_do(
     uint32_t block_dim,
     void* stream,
     uint8_t* x,
     uint8_t* topk_weights,
     uint8_t* expanded_values,
     uint8_t* recv_to_expanded_idx,
-    uint8_t* aggregated_x,
-    uint8_t* aggregated_values,
+    uint8_t* unpermuted_x,
+    uint8_t* unpermuted_values,
     uint8_t* tiling_host,
     uint64_t ffts_addr);
 

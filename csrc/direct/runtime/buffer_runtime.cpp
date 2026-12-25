@@ -1,15 +1,10 @@
-/**
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+// Copyright (c) 2026, Lu Lu
+// Modified by Jimsu7 2026
 
 #include "runtime/buffer_runtime.h"
 #include "runtime/instances.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -18,15 +13,23 @@
 
 #include "common/check.h"
 #include "common/dispatch_output.h"
+#include "common/platform.h"
+#ifndef DEEPEP_DISPATCH_AOT
+#include "jit/runtime.hpp"
+#endif
 #include "ops/launcher.h"
-#include "ops/aggregate.h"
+#include "ops/unpermute.h"
 #include "ops/combine.h"
 #include "ops/dispatch.h"
-#include "ops/expand.h"
+#include "ops/permute.h"
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
-extern "C" uint64_t direct_multi_instance_abi_4();
+#ifdef DEEPEP_DISPATCH_AOT
+extern "C" uint64_t direct_multi_instance_abi_5();
+#else
+extern "C" uint64_t direct_aot_dispatch_split_abi_5();
+#endif
 
 namespace ascend_deepep::runtime {
 namespace {
@@ -144,12 +147,22 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, shared_jetty,
           token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
           udma_peers_per_group_per_worker, udma_workers_per_peer, udma_qps_per_worker, auto_resources, auto_qp_plans,
-          combine_notify, fused_layout_notify, shmem_init_timeout_secs))
+          combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
+      notify_host_wait_(shmem_->HostWaitControl())
 {
-    TORCH_CHECK(direct_multi_instance_abi_4() == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
-                                                  uint64_t(sizeof(ascend_deepep::CombineTilingData))),
+#ifdef DEEPEP_DISPATCH_AOT
+    const auto kernel_abi = direct_multi_instance_abi_5();
+#else
+    const auto kernel_abi = direct_aot_dispatch_split_abi_5();
+#endif
+    TORCH_CHECK(kernel_abi == ((uint64_t(sizeof(ascend_deepep::DispatchTilingData)) << 32) |
+                               uint64_t(sizeof(ascend_deepep::CombineTilingData))),
                 "Kernel/native tiling ABI mismatch; rebuild and install with scripts/build.sh");
 
+#ifndef DEEPEP_DISPATCH_AOT
+    // Payload Dispatch must have been prepared collectively before SHMEM initialization.
+    direct_jit::ensure_prepared(transport_ == "udma" ? "udma" : "mte");
+#endif
     ValidateHugePageMode(use_1g_huge_pages_, num_bytes_, data_op_engine_type_);
     num_device_aiv_ = GetDeviceNumAiv();
     try {
@@ -171,6 +184,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
     try {
         AllocateCommMeta();
         AllocateWorkspace();
+        if (transport_ == "udma") kernel_trace_ = trace::KernelTrace::Open();
     } catch (...) {
         DestroyNoThrow();
         throw;
@@ -207,6 +221,30 @@ void BufferRuntime::Destroy()
     ReleaseResources(true);
 }
 
+void BufferRuntime::AbortLocal()
+{
+    if (!shmem_) return;
+    shmem_->AbortLocal();
+    kernel_trace_.reset();
+    // The SDK reclaimed the whole symmetric heap. aclshmem_free is collective.
+    dispatch_output_control_ = nullptr;
+    comm_meta_ptr_ = nullptr;
+    workspace_ptr_ = nullptr;
+    initialized_ = false;
+    shmem_.reset();
+}
+
+bool BufferRuntime::LocalAbortStarted() const
+{
+    return shmem_ && shmem_->LocalAbortStarted();
+}
+
+void BufferRuntime::AbortHostWait()
+{
+    // No instance mutex, device call or synchronization: callable by a stop thread.
+    notify_host_wait_->Abort();
+}
+
 void BufferRuntime::AbortInitialization()
 {
     ReleaseResources(false);
@@ -215,8 +253,7 @@ void BufferRuntime::AbortInitialization()
 std::vector<std::string> BufferRuntime::MteMappingErrors() const
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
-    deepep::select_instance(shmem_->InstanceId());
-    RequireShmem();
+    deepep::select_instance(RequireShmem().InstanceId());
     TORCH_CHECK(data_op_engine_type_ == ACLSHMEM_DATA_OP_MTE, "mapping preflight requires MTE-only transport");
     std::vector<std::string> errors;
     for (int peer = 0; peer < num_ranks_; ++peer) {
@@ -236,14 +273,17 @@ std::vector<std::string> BufferRuntime::MteMappingErrors() const
 
 void BufferRuntime::ReleaseResources(bool synchronize)
 {
-    if (!initialized_) {
-        return;
+    if (shmem_ == nullptr) return;
+    TORCH_CHECK(!shmem_->LocalAbortStarted(), "cannot collectively release a locally aborted Buffer");
+    if (initialized_) {
+        if (synchronize) shmem_->Barrier();
+        kernel_trace_.reset();
+        FreeResources();
+        initialized_ = false;
     }
-    if (synchronize && shmem_ != nullptr) {
-        shmem_->Barrier();
-    }
-    FreeResources();
-    initialized_ = false;
+    // Explicit teardown must propagate finalize errors. Otherwise the noexcept
+    // destructor can hide a failed cleanup and Python would start a new runtime.
+    if (synchronize) shmem_->DestroyAfterBarrier();
     shmem_.reset();
 }
 
@@ -355,12 +395,12 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, std::get<0>(layout), std::get<3>(layout), std::get<2>(layout), 0,
         c10::nullopt, c10::nullopt, expert_alignment, num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens,
-        num_max_nvl_chunked_recv_tokens, false, static_cast<int>(rank_), static_cast<int>(num_ranks_),
+        num_max_nvl_chunked_recv_tokens, static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         c10::nullopt, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan, c10::nullopt,
-        false, true, notify_num_aiv);
+        false, true, notify_num_aiv, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return {result, public_handle, std::get<3>(layout)};
 }
@@ -398,7 +438,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
     c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
     int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-    int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
+    int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, const std::vector<int64_t>& launch_plan,
     c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output, int64_t notify_num_aiv)
@@ -411,13 +451,13 @@ BufferRuntime::IntranodeDispatchWithPlan(
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
         cached_num_recv_tokens, cached_rank_prefix_matrix, cached_channel_prefix_matrix, expert_alignment,
-        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, zero_copy,
+        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens,
         static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, nullptr, false, dispatch_output_control_, launch_plan, cached_send_head,
-        allow_omit_topk_output, false, notify_num_aiv);
+        allow_omit_topk_output, false, notify_num_aiv, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return result;
 }
@@ -432,7 +472,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
     c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
     int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-    int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy, c10::optional<int64_t> allocation_stream_id,
+    int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/, c10::optional<int64_t> allocation_stream_id,
     c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
     c10::optional<torch::Tensor> cached_dispatch_plan, bool defer_public_expert_prefix,
     const std::vector<int64_t>& launch_plan, int64_t notify_num_aiv)
@@ -446,13 +486,13 @@ BufferRuntime::IntranodeDispatchWithHandle(
     auto result = ascend_deepep::ops::Dispatch(
         x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
         cached_num_recv_tokens, cached_rank_prefix_matrix, cached_channel_prefix_matrix, expert_alignment,
-        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, zero_copy,
+        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens,
         static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         cached_dispatch_plan, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan,
-        c10::nullopt, false, false, notify_num_aiv);
+        c10::nullopt, false, false, notify_num_aiv, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return {result, public_handle};
 }
@@ -474,7 +514,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Intranode
         static_cast<int>(num_ranks_), static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes),
         notify_workspace_bytes_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(), KernelWorkspace(),
         allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, nullptr,
-        c10::nullopt, c10::nullopt, {}, c10::nullopt, c10::nullopt, 0, 0, launch_plan);
+        c10::nullopt, c10::nullopt, {}, c10::nullopt, c10::nullopt, 0, 0, launch_plan, c10::nullopt,
+        kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return result;
 }
@@ -486,7 +527,7 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
     int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::optional<torch::Tensor> expanded_x,
-    c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> early_aggregate_map,
+    c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> early_unpermute_map,
     int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv, const std::vector<int64_t>& launch_plan,
     c10::optional<torch::Tensor> send_channel_prefix_matrix)
 {
@@ -496,26 +537,26 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
                 "combine communication num_aiv must be zero or >=8 and must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
     TORCH_CHECK(pipeline_chunk_tokens == 0 || pipeline_chunk_tokens == 32 || pipeline_chunk_tokens == 64,
-                "aggregate pipeline chunk must be 0, 32 or 64");
-    TORCH_CHECK(!pipeline_chunk_tokens || (RequireShmem().QpsPerWorker() == 1 && early_aggregate_map.has_value() &&
+                "unpermute pipeline chunk must be 0, 32 or 64");
+    TORCH_CHECK(!pipeline_chunk_tokens || (RequireShmem().QpsPerWorker() == 1 && early_unpermute_map.has_value() &&
                                            (!RequireShmem().TokenSchedule() || (num_aiv == 32 && num_ranks_ <= 8)) &&
                                            (num_aiv == 32 || num_aiv == 64)),
-                "aggregate pipeline requires expanded peer-schedule UDMA with 32/64 AIV");
+                "unpermute pipeline requires expanded peer-schedule UDMA with 32/64 AIV");
     const auto original_values = topk_weights;
-    std::function<void()> aggregate;
-    if (early_aggregate_map.has_value()) {
+    std::function<void()> unpermute;
+    if (early_unpermute_map.has_value()) {
         TORCH_CHECK((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0 && expanded_x.has_value() &&
                         single_source_slots.has_value(),
-                    "early aggregate requires the expanded single-source UDMA path");
-        TORCH_CHECK(x.is_same(*expanded_x), "early aggregate must consume the original expanded tensor");
-        // Preserve the dispatch-sized pre-aggregate when communication cores change.
-        auto plan = ascend_deepep::ops::PrepareAggregate(x, c10::nullopt, topk_weights, *early_aggregate_map,
+                    "early unpermute requires the expanded single-source UDMA path");
+        TORCH_CHECK(x.is_same(*expanded_x), "early unpermute must consume the original expanded tensor");
+        // Preserve the dispatch-sized pre-unpermute when communication cores change.
+        auto plan = ascend_deepep::ops::PrepareUnpermute(x, c10::nullopt, topk_weights, *early_unpermute_map,
                                                          channel_prefix_matrix.size(1), RequireShmem().FftsAddr(),
                                                          allocation_stream_id, single_source_slots, rank_prefix_matrix,
                                                          static_cast<int>(rank_), static_cast<int>(num_ranks_));
         x = plan.x;
         topk_weights = plan.values;
-        if (!pipeline_chunk_tokens) aggregate = std::move(plan.launch);
+        if (!pipeline_chunk_tokens) unpermute = std::move(plan.launch);
     }
     c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> epilogue;
     ascend_deepep::ops::Combine(
@@ -524,9 +565,9 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
         static_cast<int>(num_ranks_), static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes),
         notify_workspace_bytes_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(), KernelWorkspace(),
         allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, &epilogue,
-        expanded_x, single_source_slots, aggregate, pipeline_chunk_tokens ? early_aggregate_map : c10::nullopt,
+        expanded_x, single_source_slots, unpermute, pipeline_chunk_tokens ? early_unpermute_map : c10::nullopt,
         pipeline_chunk_tokens ? original_values : c10::nullopt, pipeline_chunk_tokens, reduce_num_aiv, launch_plan,
-        send_channel_prefix_matrix);
+        send_channel_prefix_matrix, kernel_trace_.get());
     symmetric_workspace_active_ = true;
     epilogue->SetOwner(c10::intrusive_ptr<BufferRuntime>::reclaim_copy(this));
     return epilogue;
@@ -534,33 +575,35 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
            torch::Tensor>
-BufferRuntime::Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
-                      c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
-                      int64_t expert_alignment, int64_t cached_num_expanded_tokens,
-                      c10::optional<torch::Tensor> cached_expert_offsets,
-                      c10::optional<torch::Tensor> cached_actual_expert_counts,
-                      c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
-                      c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
-                      c10::optional<torch::Tensor> public_src_metadata,
-                      c10::optional<torch::Tensor> single_source_slots)
+BufferRuntime::Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
+                       c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
+                       int64_t expert_alignment, int64_t cached_num_expanded_tokens,
+                       c10::optional<torch::Tensor> cached_expert_offsets,
+                       c10::optional<torch::Tensor> cached_actual_expert_counts,
+                       c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
+                       c10::optional<int64_t> allocation_stream_id, c10::optional<torch::Tensor> public_expert_prefix,
+                       c10::optional<torch::Tensor> public_src_metadata,
+                       c10::optional<torch::Tensor> single_source_slots)
 {
-    TORCH_CHECK(num_aiv == 0 || num_aiv <= num_device_aiv_, "expand num_aiv must not exceed the device AIV core count ",
+    num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
+    TORCH_CHECK(num_aiv <= num_device_aiv_, "permute num_aiv must not exceed the device AIV core count ",
                 num_device_aiv_, ", got ", num_aiv);
-    return ascend_deepep::ops::Expand(x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert),
-                                      expert_alignment, cached_num_expanded_tokens, cached_expert_offsets,
-                                      cached_actual_expert_counts, cached_recv_to_expanded_idx, num_aiv,
-                                      RequireShmem().FftsAddr(), allocation_stream_id, public_expert_prefix,
-                                      public_src_metadata, single_source_slots);
+    return ascend_deepep::ops::Permute(x, x_scales, topk_idx, topk_weights, std::move(num_tokens_per_expert),
+                                       expert_alignment, cached_num_expanded_tokens, cached_expert_offsets,
+                                       cached_actual_expert_counts, cached_recv_to_expanded_idx, num_aiv,
+                                       RequireShmem().FftsAddr(), allocation_stream_id, public_expert_prefix,
+                                       public_src_metadata, single_source_slots);
 }
 
-std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Aggregate(
+std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Unpermute(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> expanded_values,
     torch::Tensor recv_to_expanded_idx, int64_t num_aiv, c10::optional<int64_t> allocation_stream_id,
     c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> rank_prefix_matrix)
 {
-    TORCH_CHECK(num_aiv == 0 || num_aiv <= num_device_aiv_,
-                "aggregate num_aiv must not exceed the device AIV core count ", num_device_aiv_, ", got ", num_aiv);
-    return ascend_deepep::ops::Aggregate(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv,
+    num_aiv = num_aiv == 0 ? std::min(num_device_aiv_, ascend_deepep::platform::kMaxNumAiv) : num_aiv;
+    TORCH_CHECK(num_aiv <= num_device_aiv_, "unpermute num_aiv must not exceed the device AIV core count ",
+                num_device_aiv_, ", got ", num_aiv);
+    return ascend_deepep::ops::Unpermute(x, topk_weights, expanded_values, recv_to_expanded_idx, num_aiv,
                                          RequireShmem().FftsAddr(), allocation_stream_id, single_source_slots,
                                          rank_prefix_matrix, static_cast<int>(rank_), static_cast<int>(num_ranks_));
 }

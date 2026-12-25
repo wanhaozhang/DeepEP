@@ -1,11 +1,5 @@
-/**
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
+// Copyright (c) 2026, Lu Lu
+// Modified by Jimsu7 2026
 
 #pragma once
 
@@ -20,6 +14,7 @@
 #include <torch/extension.h>
 
 #include "runtime/shmem_instance.h"
+#include "runtime/kernel_trace.h"
 #include "ops/combine.h"
 
 namespace ascend_deepep::runtime {
@@ -46,6 +41,9 @@ public:
     void Barrier();
     void Destroy();
     void AbortInitialization();
+    void AbortHostWait();
+    void AbortLocal();
+    bool LocalAbortStarted() const;
     std::vector<std::string> MteMappingErrors() const;
     int64_t CommMetaPtr() const;
     int64_t WorkspacePtr() const;
@@ -147,23 +145,24 @@ public:
         c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
         int64_t udma_wqes_per_visit = 8, c10::optional<torch::Tensor> expanded_x = c10::nullopt,
         c10::optional<torch::Tensor> single_source_slots = c10::nullopt,
-        c10::optional<torch::Tensor> early_aggregate_map = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
+        c10::optional<torch::Tensor> early_unpermute_map = c10::nullopt, int64_t pipeline_chunk_tokens = 0,
         int64_t reduce_num_aiv = 0, const std::vector<int64_t>& launch_plan = {},
         c10::optional<torch::Tensor> send_channel_prefix_matrix = c10::nullopt);
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor,
                torch::Tensor>
-    Expand(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
-           c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
-           int64_t expert_alignment, int64_t cached_num_expanded_tokens,
-           c10::optional<torch::Tensor> cached_expert_offsets, c10::optional<torch::Tensor> cached_actual_expert_counts,
-           c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
-           c10::optional<int64_t> allocation_stream_id = c10::nullopt,
-           c10::optional<torch::Tensor> public_expert_prefix = c10::nullopt,
-           c10::optional<torch::Tensor> public_src_metadata = c10::nullopt,
-           c10::optional<torch::Tensor> single_source_slots = c10::nullopt);
+    Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
+            c10::optional<torch::Tensor> topk_weights, std::vector<int64_t> num_tokens_per_expert,
+            int64_t expert_alignment, int64_t cached_num_expanded_tokens,
+            c10::optional<torch::Tensor> cached_expert_offsets,
+            c10::optional<torch::Tensor> cached_actual_expert_counts,
+            c10::optional<torch::Tensor> cached_recv_to_expanded_idx, int64_t num_aiv,
+            c10::optional<int64_t> allocation_stream_id = c10::nullopt,
+            c10::optional<torch::Tensor> public_expert_prefix = c10::nullopt,
+            c10::optional<torch::Tensor> public_src_metadata = c10::nullopt,
+            c10::optional<torch::Tensor> single_source_slots = c10::nullopt);
 
-    std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Aggregate(
+    std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Unpermute(
         torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> expanded_values,
         torch::Tensor recv_to_expanded_idx, int64_t num_aiv, c10::optional<int64_t> allocation_stream_id = c10::nullopt,
         c10::optional<torch::Tensor> single_source_slots = c10::nullopt,
@@ -194,6 +193,9 @@ private:
     bool symmetric_workspace_active_{false};
 
     std::shared_ptr<ShmemInstance> shmem_;
+    // Kept independently of shmem_: abort never dereferences a released runtime.
+    const std::shared_ptr<NotifyHostWait> notify_host_wait_;
+    std::shared_ptr<trace::KernelTrace> kernel_trace_;
     void* comm_meta_ptr_{nullptr};
     void* workspace_ptr_{nullptr};
     void* dispatch_output_control_{nullptr};

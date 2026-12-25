@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-from contextlib import contextmanager
 from dataclasses import asdict
 import datetime
 import json
@@ -76,29 +75,6 @@ def host_durations(rows, fields, samples, mode):
     return result
 
 
-@contextmanager
-def store_topology_collective(group):
-    """Adapt constructor topology discovery to this benchmark's TCPStore group.
-
-    Keep bind_group's real host identities and topology inference. Other EP
-    groups retain their normal collective; restore it even if initialization fails.
-    """
-    from deep_ep import _machine
-
-    original = _machine.gather_records
-
-    def gather_records(ep_group, record):
-        if ep_group is group:
-            return group.gather(record)
-        return original(ep_group, record)
-
-    _machine.gather_records = gather_records
-    try:
-        yield
-    finally:
-        _machine.gather_records = original
-
-
 def parse_capture(directory, fused, samples, expanded=False, guards=0, simt_layout=False):
     if fused and simt_layout:
         raise ValueError("SIMT layout must be separate from notify")
@@ -107,16 +83,13 @@ def parse_capture(directory, fused, samples, expanded=False, guards=0, simt_layo
         raise RuntimeError(f"expected one kernel_details.csv, found {len(paths)}")
     with paths[0].open(encoding="utf-8-sig", newline="") as f:
         rows = sorted(csv.DictReader(f), key=lambda r: float(r["Start Time(us)"]))
-    from stage_metrics import normalize_kernel_rows
-
-    rows = normalize_kernel_rows(rows)
     names = ["cached_notify_combine_kernel"]
     if not fused:
         names.append("dispatch_layout_simt_kernel" if simt_layout else "dispatch_layout_kernel")
     names += ["notify_dispatch_kernel", "direct_dispatch_udma_kernel"]
     if expanded:
-        names.append("expand_kernel")
-    known = set(names) | {"dispatch_layout_kernel", "dispatch_layout_simt_kernel", "expand_kernel"}
+        names.append("permute_kernel")
+    known = set(names) | {"dispatch_layout_kernel", "dispatch_layout_simt_kernel", "permute_kernel"}
     selected = [r for r in rows if r["Name"] in known]
     if [r["Name"] for r in selected] != names * (samples + 2 * guards):
         raise RuntimeError("unexpected barrier/layout/notify/comm sequence or sample count")
@@ -221,20 +194,19 @@ def main():
     rows = []
     old_env = {key: os.environ.get(key) for key in (HOST_PREP_ENV, DEFER_PLAN_ENV, HOST_TIMING_ENV, SIMT_LAYOUT_ENV)}
     os.environ[HOST_TIMING_ENV] = "0"
-    with store_topology_collective(group):
-        buffer = ElasticBuffer(
-            group,
-            combine_notify=True,
-            fused_layout_notify=args.fused_layout_notify,
-            num_max_tokens_per_rank=args.tokens,
-            hidden=args.hidden,
-            num_topk=args.topk,
-            explicitly_destroy=True,
-            transport="udma",
-            udma_auto_policy=True,
-            use_1g_huge_pages=args.huge_pages,
-            shmem_ip_port=f"tcp://{os.environ['MASTER_ADDR']}:{args.shmem_port}",
-        )
+    buffer = ElasticBuffer(
+        group,
+        combine_notify=True,
+        fused_layout_notify=args.fused_layout_notify,
+        num_max_tokens_per_rank=args.tokens,
+        hidden=args.hidden,
+        num_topk=args.topk,
+        explicitly_destroy=True,
+        transport="udma",
+        udma_auto_policy=True,
+        use_1g_huge_pages=args.huge_pages,
+        shmem_ip_port=f"tcp://{os.environ['MASTER_ADDR']}:{args.shmem_port}",
+    )
     if rank == 0:
         print(f"BUFFER_READY EP={world} AIV={args.aiv} initializations=1", flush=True)
     flush = L2CacheFlush(torch, buffer, args.flush_l2)
@@ -498,7 +470,7 @@ def main():
                 "notify_us",
                 "layout_notify_us",
                 "comm_us",
-                "expand_us",
+                "permute_us",
                 "api_wall_us",
                 "payload_gbps",
             ]
@@ -518,7 +490,7 @@ def main():
                         notify_us=s["notify_dispatch_kernel"],
                         layout_notify_us=s["layout_plus_notify"],
                         comm_us=s["direct_dispatch_udma_kernel"],
-                        expand_us=s.get("expand_kernel", 0),
+                        permute_us=s.get("permute_kernel", 0),
                         api_wall_us=s["api_wall_us_unprofiled"],
                         payload_gbps=row["payload_gbps"],
                     )

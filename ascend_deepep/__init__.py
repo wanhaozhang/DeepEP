@@ -13,7 +13,7 @@ _SUBMODULES = {
     "elastic": ("deep_ep.buffers.elastic", ("ElasticBuffer", "EPHandle")),
     "config": ("deep_ep", ("Config",)),
     "event": ("deep_ep.utils.event", ("EventHandle", "EventOverlap")),
-    "expand": ("deep_ep.backends.direct.expand", ("ExpandHandle",)),
+    "token_layout": ("deep_ep.token_layout", ("PermuteHandle",)),
     "resources": ("deep_ep.backends.direct.resources", ("Handle", "Slot", "SlotState")),
     "dtypes": ("deep_ep.backends.direct.dtypes", ("topk_idx_t",)),
     "utils": ("deep_ep.backends.direct.utils", ("align_up",)),
@@ -53,7 +53,7 @@ __all__ = [
     "topk_idx_t",
     "EventHandle",
     "EventOverlap",
-    "ExpandHandle",
+    "PermuteHandle",
     "Handle",
     "Slot",
     "SlotState",
@@ -64,9 +64,7 @@ __all__ = [
 
 def __getattr__(name):
     if name in {"BufferRuntime", "ShmemInstance"}:
-        from deep_ep.backends.direct._native import get_native_class
-
-        return get_native_class(name)
+        return getattr(_import_module("deep_ep.backends.direct"), name)
     if name in __all__:
         import deep_ep
 

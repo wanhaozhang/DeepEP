@@ -16,7 +16,6 @@
 #endif
 
 namespace deepep {
-
 class SymmetricWeightArena {
 public:
     SymmetricWeightArena(uint64_t bytes, int32_t physical_device);
@@ -44,6 +43,21 @@ private:
     std::vector<Segment> segments_;
 };
 
+struct SessionOptions {
+    uint32_t megamoe_udma_qps = 0;
+    bool udma_port_weighted_qps = false;
+    std::shared_ptr<SymmetricWeightArena> weight_arena;
+    bool megamoe = false;
+    bool megamoe_train = false;
+    bool udma = false;
+    bool dedicated_peer_qp = false;
+    uint64_t maximum_bytes = (1ULL << 63) - 1U;
+    uint64_t required_peer_transports = 0;
+    bool mpi = false;
+    bool combine_only = false;
+    bool use_1g_huge_pages = false;
+};
+
 // The framework owns ACL initialization, device and context. Only this workspace
 // and the SHMEM instance are owned here. Destruction is an explicit collective.
 class Session {
@@ -51,13 +65,19 @@ public:
     static constexpr int64_t kMegaMoeCapacityLimit = 1LL << 30;
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
             bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
-            const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false, uint32_t megamoe_udma_qps = 0,
-            bool udma_port_weighted_qps = false, std::shared_ptr<SymmetricWeightArena> weight_arena = {});
+            const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false,
+            const std::vector<uint32_t>& host_ids = {});
+    Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
+            const SessionOptions& options, const std::vector<uint8_t>& uid_bytes = {},
+            const std::vector<uint32_t>& host_ids = {});
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
     void barrier();
     void close();
+    // If initial peer checks fail, all ranks must call this together
+    // before the first device barrier or operator launch.
+    void abort_initialization();
     bool closed() const
     {
         return closed_;
@@ -110,6 +130,19 @@ public:
     {
         return sparse_qp_enabled_;
     }
+    bool shared_jetty() const
+    {
+        return shared_jetty_;
+    }
+    uint32_t cross_host_lanes() const
+    {
+        return cross_host_lanes_;
+    }
+    bool ht_route_check_pending() const
+    {
+        return ht_route_check_pending_;
+    }
+    void check_ht_routes() const;
     bool peer_table() const
     {
         return peer_table_;
@@ -138,12 +171,17 @@ public:
     {
         return udma_;
     }
+    const std::string& peer_access_error() const
+    {
+        return peer_access_error_;
+    }
 
 private:
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
     Session() = default;
 #endif
     void check_context() const;
+    void release_resources(bool synchronize);
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
     std::shared_ptr<SymmetricWeightArena> weight_arena_;
@@ -162,8 +200,13 @@ private:
     int rank_ = 0;
     int world_ = 0;
     bool udma_ = false;
+    std::string peer_access_error_;
     bool combine_only_ = false;
     bool sparse_qp_enabled_ = false;
+    bool shared_jetty_ = false;
+    // Python copies this initial value and clears its own flag after the first successful HT route check.
+    bool ht_route_check_pending_ = false;
+    uint32_t cross_host_lanes_ = 0;
     bool peer_table_ = false;
     uint64_t generation_ = 0;
     bool dispatch_controls_valid_ = false;

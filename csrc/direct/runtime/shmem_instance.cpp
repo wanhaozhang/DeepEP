@@ -1,6 +1,7 @@
 #include "shmem_instance.h"
 #include "runtime/instances.hpp"
 #include "runtime/instance_endpoint.hpp"
+#include "runtime/kernel_trace.h"
 
 #include <algorithm>
 #include <charconv>
@@ -396,33 +397,35 @@ void ShmemInstance::AllocateHugePageWorkspace()
 
 void ShmemInstance::ReleaseHugePageWorkspace()
 {
-    std::ostringstream errors;
     if (workspace_source_mapped_) {
-        const auto status = aclrtUnmapMem(workspace_source_ptr_);
-        if (status != ACL_SUCCESS) {
-            errors << "aclrtUnmapMem status=" << status << "; ";
-        }
+        ASCEND_DEEPEP_CHECK_ACL(aclrtUnmapMem(workspace_source_ptr_));
         workspace_source_mapped_ = false;
     }
     if (workspace_source_ptr_ != nullptr) {
-        const auto status = aclrtReleaseMemAddress(workspace_source_ptr_);
-        if (status != ACL_SUCCESS) {
-            errors << "aclrtReleaseMemAddress status=" << status << "; ";
-        }
+        ASCEND_DEEPEP_CHECK_ACL(aclrtReleaseMemAddress(workspace_source_ptr_));
         workspace_source_ptr_ = nullptr;
     }
     if (workspace_handle_ != nullptr) {
-        const auto status = aclrtFreePhysical(workspace_handle_);
-        if (status != ACL_SUCCESS) {
-            errors << "aclrtFreePhysical status=" << status << "; ";
-        }
+        ASCEND_DEEPEP_CHECK_ACL(aclrtFreePhysical(workspace_handle_));
         workspace_handle_ = nullptr;
     }
     workspace_ptr_ = nullptr;
     workspace_allocation_size_ = 0;
-    if (!errors.str().empty()) {
-        throw std::runtime_error("failed to release 1 GiB huge-page workspace: " + errors.str());
-    }
+}
+
+std::vector<uint64_t> ShmemInstance::PeerQpMasks() const
+{
+    if (!qp_reservation_.Masks().empty()) return qp_reservation_.Masks();
+    std::vector<uint64_t> masks(world_size_);
+    for (int peer = 0; peer < world_size_; ++peer)
+        masks[peer] = (tuning_session_ || auto_resources_)
+                          ? ascend_deepep::udma::TuningPeerMask(rank_, peer, world_size_, ranks_per_group_)
+                      : token_schedule_
+                          ? ascend_deepep::udma::TokenPeerMask(rank_, peer)
+                          : ascend_deepep::udma::PeerMask(
+                                rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_, ranks_per_group_,
+                                peers_per_group_per_worker_, workers_per_peer_ * qps_per_worker_);
+    return masks;
 }
 
 void ShmemInstance::InitRuntime()
@@ -432,6 +435,7 @@ void ShmemInstance::InitRuntime()
     }
 
     deepep::InstanceLock lock(deepep::instance_mutex());
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&device_context_));
     int32_t device = -1;
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetDevice(&device));
     std::ostringstream config;
@@ -441,46 +445,14 @@ void ShmemInstance::InitRuntime()
            << qps_per_worker_ << ':' << tuning_session_ << ':' << auto_resources_ << ':' << bootstrap_key_
            << ":qp_plans=" << qp_plan_spec_;
     const bool first = !deepep_has_instances();
+    TORCH_CHECK(!LocalAbortStarted(), "locally aborted instance cannot be reinitialized");
     instance_id_ = deepep_reserve_instance(config.str().c_str());
+    sdk_released_ = false;
     bool runtime_started = false;
     try {
-        if (first) {
-            if ((data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0) {
-                if (shared_jetty_) {
-                    if (world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
-                        throw std::invalid_argument("shared Jetty supports at most 257 ranks");
-                    // Refuse the SDK's independent-queue fallback on older HCOMM.
-                    void* hcomm = dlopen("libhcomm.so", RTLD_NOW | RTLD_LOCAL);
-                    if (!hcomm) throw std::runtime_error("shared Jetty requires libhcomm.so");
-                    const char* missing = nullptr;
-                    for (const char* symbol : {"HcommChannelConfigCreate", "HcommChannelConfigDestroy",
-                                               "HcommChannelConfigSetInt", "HcommChannelCreateWithConfig"}) {
-                        if (!dlsym(hcomm, symbol)) missing = symbol;
-                    }
-                    dlclose(hcomm);
-                    if (missing) throw std::runtime_error(std::string("shared Jetty requires HCOMM symbol ") + missing);
-                }
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(
-                    ACLSHMEM_DATA_OP_UDMA, shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount));
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_shared_jetty(ACLSHMEM_DATA_OP_UDMA, shared_jetty_));
-                if (shared_jetty_) {
-                    std::vector<uint64_t> masks(world_size_);
-                    for (int peer = 0; peer < world_size_; ++peer)
-                        masks[peer] =
-                            !qp_reservation_.Masks().empty() ? qp_reservation_.Masks()[peer]
-                            : (tuning_session_ || auto_resources_)
-                                ? ascend_deepep::udma::TuningPeerMask(rank_, peer, world_size_, ranks_per_group_)
-                            : token_schedule_ ? ascend_deepep::udma::TokenPeerMask(rank_, peer)
-                                              : ascend_deepep::udma::PeerMask(
-                                                    rank_, peer, world_size_, dispatch_peer_order_, combine_peer_order_,
-                                                    ranks_per_group_, peers_per_group_per_worker_,
-                                                    workers_per_peer_ * qps_per_worker_);
-                    ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(masks.data(), masks.size()));
-                } else {
-                    ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_peer_qp_masks(nullptr, 0));
-                }
-            }
-        }
+        const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
+        if (first && shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
+            throw std::invalid_argument("shared Jetty supports at most 257 ranks");
         aclshmemx_init_attr_t attributes{};
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
         // Keep an aligned, rank-local copy alive throughout both initialization paths.
@@ -499,6 +471,18 @@ void ShmemInstance::InitRuntime()
         attributes.option_attr.shm_create_timeout = shmem_init_timeout_secs_;
         attributes.option_attr.control_operation_timeout = shmem_init_timeout_secs_;
         attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
+        // SHMEM copies the masks and freezes process-wide QP settings on first init.
+        if (first && udma) {
+            const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
+            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
+            const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
+            ASCEND_DEEPEP_CHECK_SHMEM(
+                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+        }
+        if (udma) {
+            attributes.runtime_config.udma_shared_jetty =
+                shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
+        }
         attributes.instance_id = instance_id_;
         deepep::InstanceEndpoint endpoint(attributes);
         {
@@ -570,8 +554,54 @@ void ShmemInstance::Destroy()
     DestroyImpl(true);
 }
 
+void ShmemInstance::DestroyAfterBarrier()
+{
+    DestroyImpl(false);
+}
+
+void ShmemInstance::ReleaseNotifyHostCounts()
+{
+    if (!notify_host_counts_) return;
+    if (notify_device_counts_) {
+        ASCEND_DEEPEP_CHECK_ACL(aclrtHostUnregister(notify_host_counts_));
+        notify_device_counts_ = nullptr;
+    }
+    ASCEND_DEEPEP_CHECK_ACL(aclrtFreeHost(notify_host_counts_));
+    notify_host_counts_ = nullptr;
+    notify_count_capacity_ = 0;
+    notify_host_pending_ = false;
+}
+
+void ShmemInstance::AbortLocal()
+{
+    deepep::InstanceLock lock(deepep::instance_mutex());
+    if (!acquired_global_runtime_) return;
+    aclrtContext current = nullptr;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
+    TORCH_CHECK(current && current == device_context_, "abort_local requires the original Buffer device context");
+    // An earlier attempt may have removed the context before returning an error.
+    // Resolve the reserved ID again so a retry cannot abort the fallback instance.
+    if (!sdk_released_) deepep::select_instance(instance_id_);
+    // A collective finalize cannot replace local abort on a legacy SDK.
+    auto abort_instance = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "aclshmemx_abort"));
+    TORCH_CHECK(sdk_released_ || abort_instance, "abort_local requires SHMEM with aclshmemx_abort");
+    local_abort_started_ = true;
+    initialized_ = false;
+    if (!sdk_released_) {
+        ASCEND_DEEPEP_CHECK_SHMEM(abort_instance());
+        sdk_released_ = true;
+    }
+    ReleaseNotifyHostCounts();
+    ReleaseHugePageWorkspace();
+    bootstrap_keys.erase(instance_id_);
+    deepep_release_instance(instance_id_);
+    acquired_global_runtime_ = false;
+    ffts_addr_ = 0;
+}
+
 void ShmemInstance::DestroyImpl(bool synchronize)
 {
+    TORCH_CHECK(!LocalAbortStarted(), "cannot collectively destroy a locally aborted SHMEM instance");
     if (!initialized_ && !acquired_global_runtime_ && workspace_source_ptr_ == nullptr &&
         workspace_handle_ == nullptr) {
         return;
@@ -584,29 +614,27 @@ void ShmemInstance::DestroyImpl(bool synchronize)
     if (notify_host_counts_ != nullptr) {
         // A failed polling call may leave a writer running. Never unmap its target.
         ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeDevice());
-        ASCEND_DEEPEP_CHECK_ACL(aclrtHostUnregister(notify_host_counts_));
-        ASCEND_DEEPEP_CHECK_ACL(aclrtFreeHost(notify_host_counts_));
-        notify_host_counts_ = nullptr;
-        notify_device_counts_ = nullptr;
-        notify_count_capacity_ = 0;
-        notify_host_pending_ = false;
+        ReleaseNotifyHostCounts();
     }
 
     deepep::InstanceLock lock(deepep::instance_mutex());
-    if (acquired_global_runtime_) {
+    if (acquired_global_runtime_ && !sdk_released_) {
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_finalize(instance_id_));
-        ReleaseHugePageWorkspace();
-        bootstrap_keys.erase(instance_id_);
-        deepep_release_instance(instance_id_);
-        acquired_global_runtime_ = false;
+        sdk_released_ = true;
     }
     initialized_ = false;
     ffts_addr_ = 0;
     ReleaseHugePageWorkspace();
+    if (acquired_global_runtime_) {
+        bootstrap_keys.erase(instance_id_);
+        deepep_release_instance(instance_id_);
+        acquired_global_runtime_ = false;
+    }
 }
 
 void ShmemInstance::DestroyNoThrow() noexcept
 {
+    if (LocalAbortStarted()) return;
     try {
         DestroyImpl(false);
     } catch (...) {
@@ -653,6 +681,7 @@ bool ShmemInstance::Use1gHugePages() const
 
 void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 {
+    notify_host_wait_->Check();
     TORCH_CHECK(initialized_, "Notify host counts require an initialized Buffer");
     TORCH_CHECK(!notify_host_pending_, "previous Notify host-count publication did not complete");
     if (notify_host_unavailable_) return nullptr;
@@ -689,35 +718,28 @@ void* ShmemInstance::PrepareNotifyHostCounts(std::size_t count)
 
 std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns)
 {
+    auto* probe = ascend_deepep::trace::CurrentHostDispatchProbe();
+    using ProbePoint = ascend_deepep::trace::DispatchProbePoint;
+    using Stage = ascend_deepep::runtime::NotifyHostWait::Stage;
     TORCH_CHECK(notify_host_pending_ && count <= notify_count_capacity_, "Notify host counts were not prepared");
-    const auto start = std::chrono::steady_clock::now();
-    const auto timeout = std::chrono::seconds(notify_host_timeout_seconds_);
     const auto* slots = static_cast<const uint32_t*>(notify_host_counts_);
-    std::vector<int32_t> counts(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        uint32_t value;
-        while ((value = __atomic_load_n(slots + i, __ATOMIC_ACQUIRE)) == 0) {
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            if (elapsed >= timeout) {
-                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
-                std::fprintf(stderr,
-                             "[DEEPEP_CPU_TIMEOUT] op=notify_dispatch stage=host_counts rank=%d instance_id=%u "
-                             "count_slot=%zu count_slots=%zu observed=%u elapsed_us=%lld timeout_s=%u\n",
-                             rank_, instance_id_, i, count, value, static_cast<long long>(elapsed_us),
-                             notify_host_timeout_seconds_);
-                std::fflush(stderr);
-                TORCH_CHECK(false, "timed out waiting for Notify host counts on rank ", rank_, " at slot ", i,
-                            " after ", notify_host_timeout_seconds_, " seconds");
-            }
+    const auto observe = [probe](Stage stage) {
+        switch (stage) {
+            case Stage::Pending:
+                if (!probe->Has(ProbePoint::FirstPending)) probe->Mark(ProbePoint::FirstPending);
+                break;
+            case Stage::FirstReady:
+                probe->Mark(ProbePoint::FirstCountReady);
+                break;
+            case Stage::AllReady:
+                probe->Mark(ProbePoint::AllCountsReady);
+                break;
         }
-        TORCH_CHECK(value - 1U <= uint32_t(std::numeric_limits<int32_t>::max()), "invalid Notify host count");
-        counts[i] = static_cast<int32_t>(value - 1U);
-        if (i == 0 && total_observed_ns != nullptr) {
-            *total_observed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-        }
-    }
+    };
+    auto counts = probe ? notify_host_wait_->Wait(slots, count, notify_host_timeout_seconds_, rank_, instance_id_,
+                                                  total_observed_ns, observe)
+                        : notify_host_wait_->Wait(slots, count, notify_host_timeout_seconds_, rank_, instance_id_,
+                                                  total_observed_ns);
     notify_host_pending_ = false;
     return counts;
 }

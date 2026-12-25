@@ -3,18 +3,28 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#ifndef TEST_LEGACY_SHMEM
+#define ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS 1
+#endif
 constexpr int ACLSHMEM_MAX_IP_PORT_LEN = 64;
 constexpr int ACLSHMEM_STATUS_NOT_INITIALIZED = 0;
 constexpr int ACLSHMEM_DATA_OP_MTE = 1;
 constexpr int ACLSHMEM_DATA_OP_UDMA = 8;
-constexpr uint32_t ACLSHMEM_MAX_QP_NUM = 56;
-constexpr int ACLSHMEM_CONFIG_DEFAULT = 0;
-constexpr int ACLSHMEM_CONFIG_ENABLED = 2;
-#define ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS 1
 using data_op_engine_type_t = int;
+enum aclshmemx_net_layer_t : uint32_t {
+    ACLSHMEM_NET_LAYER_0 = 0U,
+    ACLSHMEM_NET_LAYER_1 = 1U,
+    ACLSHMEM_NET_LAYER_DEFAULT = 0xffffffffU,
+};
+extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t, int, uint32_t, aclshmemx_net_layer_t*);
 constexpr int ACLSHMEMX_INIT_WITH_DEFAULT = 1;
 constexpr int ACLSHMEMX_INIT_WITH_MPI = 2;
 constexpr int ACLSHMEMX_INIT_WITH_UNIQUEID = 4;
+enum aclshmem_config_state_t : uint32_t {
+    ACLSHMEM_CONFIG_DEFAULT,
+    ACLSHMEM_CONFIG_DISABLED,
+    ACLSHMEM_CONFIG_ENABLED,
+};
 struct aclshmemx_uniqueid_t {
     char bytes[128]{};
 };
@@ -30,8 +40,10 @@ struct aclshmemx_init_attr_t {
         unsigned shm_init_timeout = 120, shm_create_timeout = 120, control_operation_timeout = 120;
     } option_attr;
     struct {
-        int udma_shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
-        int udma_port_weighted_qps = ACLSHMEM_CONFIG_DEFAULT;
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        aclshmem_config_state_t udma_port_weighted_qps = ACLSHMEM_CONFIG_DEFAULT;
+#endif
+        aclshmem_config_state_t udma_shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
     } runtime_config;
 };
 int aclshmemx_init_status();
@@ -51,7 +63,7 @@ int aclshmemx_init_attr_with_buffers(int, aclshmemx_init_attr_t*, const aclshmem
 void* aclshmemx_get_buffer_ptr(const void*);
 int aclshmem_finalize();
 int aclshmemx_set_qp_num(data_op_engine_type_t, uint32_t);
-int aclshmemx_set_shared_jetty(data_op_engine_type_t, bool);
+int aclshmemx_set_udma_peer_qp_masks(const uint64_t*, uint32_t);
 
 int aclshmemx_instance_ctx_set(uint64_t);
 int aclshmemx_finalize(uint64_t);

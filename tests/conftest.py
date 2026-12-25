@@ -6,6 +6,12 @@
 import os
 import pytest
 
+# These files are standalone NPU launchers with no pytest cases.
+collect_ignore = [
+    "clos/source/test_multi_buffer.py",
+    "clos/source/test_v1_v2_shared_backend.py",
+]
+
 
 @pytest.fixture
 def shmem_wheel_payload():
@@ -164,3 +170,37 @@ def device_session():
 
     with npu_session() as session:
         yield session
+
+
+@pytest.fixture
+def run_gloo_pair(tmp_path):
+    """Run both ranks under one deadline, even when a collective stalls."""
+    import multiprocessing
+    import time
+
+    dist = pytest.importorskip("torch.distributed")
+    if not dist.is_gloo_available():
+        pytest.skip("Requires CPU Gloo")
+
+    def run(target):
+        context = multiprocessing.get_context("spawn")
+        store = (tmp_path / "store").resolve().as_uri()
+        workers = [context.Process(target=target, args=(rank, store)) for rank in range(2)]
+        try:
+            for worker in workers:
+                worker.start()
+            deadline = time.monotonic() + 90
+            for worker in workers:
+                worker.join(max(0, deadline - time.monotonic()))
+            assert [worker.exitcode for worker in workers] == [0, 0]
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                if worker.pid is not None:
+                    worker.join(5)
+                    if worker.is_alive():
+                        worker.kill()
+                        worker.join(5)
+
+    return run

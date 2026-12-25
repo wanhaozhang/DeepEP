@@ -8,10 +8,13 @@ of complete dependency isolation. CANN remains external; the wheel carries SHMEM
 """
 
 import argparse
+from datetime import datetime
+from email import message_from_bytes
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -54,7 +57,48 @@ def one(directory, pattern):
     return matches[0]
 
 
-def inspect_wheel(path):
+def dated_version(source, day, build_number, channel="nightly"):
+    if channel not in ("nightly", "release"):
+        raise ValueError("Unknown wheel channel")
+    if build_number is not None and not re.fullmatch(r"[1-9][0-9]*", build_number):
+        raise ValueError("--wheel-build-number must be positive with no leading zeros")
+    if day is None:
+        if channel == "release":
+            raise ValueError("Release wheels require --wheel-date")
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{7}", day):
+        raise ValueError("--wheel-date must be YYYYMMDD")
+    datetime.strptime(day, "%Y%m%d")
+    base = (source / "VERSION").read_text(encoding="utf-8").strip()
+    part = r"(?:0|[1-9][0-9]*)"
+    match = re.fullmatch(rf"({part}\.{part}\.{part})(?:\.dev{part})?", base)
+    if not match:
+        raise ValueError(f"Expected VERSION in X.Y.Z or X.Y.Z.devN format, got {base!r}")
+    marker = "dev" if channel == "nightly" else ""
+    return f"{match[1]}.{marker}{day}"
+
+
+def stage_dated_source(source, destination, version):
+    # setup.py, the native build identity and the sdist all read the same VERSION.
+    # Keep the provisioned SDKs external, just as for the sdist rebuild.
+    def ignore(directory, names):
+        skipped = {".git", "__pycache__", ".pytest_cache"}
+        if Path(directory) == source:
+            skipped.update({"VERSION", "build", "dist", "venv", ".venv"})
+            skipped.update(name for name in names if name.endswith(".egg-info"))
+        elif Path(directory) == source / "third-party":
+            skipped.update({"shmem", "catlass", "catccos"})
+        elif Path(directory) == source / "deep_ep":
+            skipped.update({".native-build", ".libs", "jit", "_kernel_src", "_build_info.json"})
+            skipped.update(name for name in names if name.endswith(".so"))
+        return skipped
+
+    shutil.copytree(source, destination, ignore=ignore)
+    (destination / "VERSION").write_text(version + "\n", encoding="utf-8")
+    return destination
+
+
+def inspect_wheel(path, version=None, build_number=None, *, source=None):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         if len([n for n in names if n.startswith("deep_ep/_C.") and n.endswith(".so")]) != 1:
@@ -66,6 +110,17 @@ def inspect_wheel(path):
         if len([n for n in names if n.endswith("deepseek-deepep.LICENSE")]) != 1:
             raise RuntimeError("Wheel must include the adopted API's third-party license")
         info = json.loads(archive.read("deep_ep/_build_info.json"))
+        if version is not None:
+            stem = f"ascend_deepep-{version}"
+            metadata = message_from_bytes(archive.read(f"{stem}.dist-info/METADATA"))
+            wheel = message_from_bytes(archive.read(f"{stem}.dist-info/WHEEL"))
+            if (
+                path.stem.rsplit("-", 3)[0] != (f"{stem}-{build_number}" if build_number else stem)
+                or info.get("source_version") != version
+                or metadata["Version"] != version
+                or wheel["Build"] != build_number
+            ):
+                raise RuntimeError("Wheel filename, build identity or metadata differs from requested version")
         megamoe_enabled = info.get("megamoe", {}).get("enabled", False)
         component = "deep_ep_experimental/megamoe/"
         members = [n for n in names if n.startswith(component)]
@@ -75,11 +130,11 @@ def inspect_wheel(path):
             required = (
                 "__init__.py",
                 "api.py",
-                "_bf16.py",
-                "_autograd.py",
                 "balancing.py",
                 "balancing_plan.py",
                 "_balanced_autograd.py",
+                "_bf16.py",
+                "_autograd.py",
                 "benchmark.py",
                 "configs/smoke.json",
                 "libmegamoe_kernel.so",
@@ -132,6 +187,56 @@ def inspect_wheel(path):
                 raise RuntimeError("Kernel capabilities require their packaged Device library")
         if "deep_ep/libdeepep_notify.so" in names:
             raise RuntimeError("Wheel contains a stale libdeepep_notify.so; rebuild the package")
+        backends = info.get("machine_backends", {})
+        # Old wheels predate the explicit switch. New builds must agree with
+        # their CMake backend manifest and the actual installed contents.
+        has_jit = any("device_jit" in entry for entry in backends.values())
+        jit = info.get("dispatch_jit_enabled", has_jit)
+        if jit is not has_jit or (
+            jit and "dispatch_jit_enabled" in info and not isinstance(info.get("dispatch_jit"), dict)
+        ):
+            raise RuntimeError("Dispatch JIT mode differs from the build metadata")
+        if not jit and (
+            "dispatch_jit" in info or "jit_sources" in info or any(n.startswith("deep_ep/jit/") for n in names)
+        ):
+            raise RuntimeError("Stale Dispatch JIT payload in an AOT wheel")
+        direct_backends = [backends.get(name, {}) for name in ("mesh_pcie", "global_clos")]
+        if jit or "dispatch_jit_enabled" in info:
+            if (
+                "deep_ep/libdeepep_kernels.so" not in names
+                or backends.get("mesh_clos", {}).get("device_library") != "libdeepep_kernels.so"
+            ):
+                raise RuntimeError("Mesh operators require their packaged Device library")
+            if "deep_ep/libdeepep_clos_kernels.so" not in names or any(
+                entry.get("device_library") != "libdeepep_clos_kernels.so" for entry in direct_backends
+            ):
+                raise RuntimeError("Direct AOT operators require their packaged Device library")
+            if len([n for n in names if n.startswith("deep_ep/_clos_C.") and n.endswith(".so")]) != 1:
+                raise RuntimeError("Direct requires exactly one Host extension")
+        if jit:
+            mesh = {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
+            direct = {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"}
+            if backends.get("mesh_clos", {}).get("device_jit") != mesh:
+                raise RuntimeError("Invalid Mesh Device JIT metadata")
+            if any(entry.get("device_jit") != direct for entry in direct_backends):
+                raise RuntimeError("Invalid Direct Device JIT metadata")
+            manifest = (source or Path(__file__).resolve().parents[1]) / "cmake/DispatchJitSources.txt"
+            expected = set(manifest.read_text(encoding="utf-8").splitlines()) | {"DeepJIT.LICENSE"}
+            sources = info.get("jit_sources")
+            if not isinstance(sources, dict) or set(sources) != expected:
+                raise RuntimeError("Device JIT sources differ from the build manifest")
+            check_payload(archive, "deep_ep/jit/", sources)
+        needs_sdk = jit or (megamoe_enabled and "dispatch_jit_enabled" in info)
+        if needs_sdk:
+            sdk = info.get("shmem", {})
+            headers = {
+                key: digest for key, digest in sdk.get("sha256", {}).items() if key.startswith(("include/", "src/"))
+            }
+            if not {"include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"} <= headers.keys():
+                raise RuntimeError("Missing SHMEM JIT headers")
+            check_payload(archive, "deep_ep/_kernel_src/shmem/", headers)
+        elif not megamoe_enabled and any(n.startswith("deep_ep/_kernel_src/") for n in names):
+            raise RuntimeError("Stale JIT SDK in an AOT wheel")
         operations = info.get("communication_operations")
         known = {
             "Buffer.get_dispatch_layout",
@@ -157,13 +262,24 @@ def inspect_wheel(path):
             raise RuntimeError("Wheel must contain the complete SHMEM runtime manifest")
         if not any(n.endswith("cann.LICENSE") for n in names):
             raise RuntimeError("Missing CANN license for bundled SHMEM")
-        for name, digest in runtime.items():
-            member = "deep_ep/.libs/" + name
-            if member not in names or hashlib.sha256(archive.read(member)).hexdigest() != digest:
-                raise RuntimeError(f"Missing or corrupt bundled SHMEM library: {name}")
-        if {n.removeprefix("deep_ep/.libs/") for n in names if n.startswith("deep_ep/.libs/")} != required_runtime:
-            raise RuntimeError("Unexpected files in the bundled SHMEM runtime")
+        if needs_sdk:
+            if sdk["sha256"].get("lib/libshmem.so") != runtime["libshmem.so"]:
+                raise RuntimeError("JIT SHMEM SDK differs from the bundled runtime")
+            if sdk.get("metadata_mode") == "dynamic":
+                runtime = {**runtime, "libshmem_device.a": sdk["sha256"].get("lib/libshmem_device.a")}
+        check_payload(archive, "deep_ep/.libs/", runtime)
         return info
+
+
+def check_payload(archive, prefix, hashes):
+    files = {
+        name.removeprefix(prefix) for name in archive.namelist() if name.startswith(prefix) and not name.endswith("/")
+    }
+    if files != hashes.keys():
+        raise RuntimeError(f"Unexpected or missing JIT/SHMEM files under {prefix}")
+    for name, digest in hashes.items():
+        if hashlib.sha256(archive.read(prefix + name)).hexdigest() != digest:
+            raise RuntimeError(f"Corrupt JIT/SHMEM file: {prefix}{name}")
 
 
 def resolve_component_paths(env, source):
@@ -179,8 +295,12 @@ def resolve_component_paths(env, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="Source checkout to build and test (defaults to this repository)")
     parser.add_argument("--output", type=Path, required=True, help="New, dedicated artifact directory")
     parser.add_argument("--system-site-packages", action="store_true")
+    parser.add_argument("--wheel-date", "--nightly-date", metavar="YYYYMMDD", help="Build date for a versioned wheel")
+    parser.add_argument("--wheel-channel", choices=("nightly", "release"), default="nightly")
+    parser.add_argument("--wheel-build-number", metavar="N", help="Optional positive wheel build tag")
     parser.add_argument(
         "--wheelhouse",
         type=Path,
@@ -195,7 +315,11 @@ def main():
     args = parser.parse_args()
     if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
         parser.error("Package validation requires Python assertions; unset PYTHONOPTIMIZE and do not use -O")
-    source = Path(__file__).resolve().parents[1]
+    source = args.source.resolve() if args.source else Path(__file__).resolve().parents[1]
+    try:
+        version = dated_version(source, args.wheel_date, args.wheel_build_number, args.wheel_channel)
+    except ValueError as error:
+        parser.error(str(error))
     if sys.platform != "linux":
         parser.error("Native package validation requires Linux")
     output = args.output.resolve()
@@ -203,9 +327,11 @@ def main():
         parser.error("output cannot contain the source tree")
     if args.ep_roundtrip and output.is_relative_to(source):
         parser.error("EP roundtrip output must be outside the source tree")
+    if version and output.is_relative_to(source):
+        parser.error("Dated wheel output must be outside the source tree")
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1")
-    # sdist 不包含子模块源码；两次构建必须使用原 checkout 的同一份依赖。
+    # SHMEM 和 CATLASS 不随 sdist 分发；两次构建使用同一份外部依赖。
     env.setdefault("SHMEM_ROOT", str(source / "third-party/shmem/install/shmem"))
     env.setdefault("CATLASS_ROOT", str(source / "third-party/catlass"))
     env.pop("PYTHONPATH", None)
@@ -234,6 +360,30 @@ def main():
             or len(set(devices)) != len(devices)
         ):
             parser.error("Runtime tests require an explicit, distinct device per rank and DEEPEP_SHMEM_ENDPOINT")
+    dispatch_mode = env.get("DEEPEP_DISPATCH_JIT", "OFF")
+    if dispatch_mode not in {"ON", "OFF"}:
+        parser.error("DEEPEP_DISPATCH_JIT must be ON or OFF")
+    dispatch_jit = dispatch_mode == "ON"
+    needs_deepjit = dispatch_jit
+    # Include the locked JIT headers in the sdist as well as the checkout build.
+    if (
+        needs_deepjit
+        and (source / ".git").exists()
+        and not all(
+            (source / path).is_file()
+            for path in (
+                "third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp",
+                "third-party/fmt/include/fmt/format.h",
+            )
+        )
+    ):
+        git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
+        run(
+            ["git", "submodule", "update", "--init", "--checkout", "--", "third-party/deep_jit", "third-party/fmt"],
+            source,
+            dict(git_env, GIT_TERMINAL_PROMPT="0"),
+            timeout=300,
+        )
     virtual = output / "venv"
     venv.EnvBuilder(with_pip=True, system_site_packages=args.system_site_packages).create(virtual)
     python = virtual / "bin/python"
@@ -266,6 +416,10 @@ def main():
         source,
         env,
     )
+    build_source = stage_dated_source(source, output / "wheel-source", version) if version else source
+    build_options = []
+    if args.wheel_build_number is not None:
+        build_options.append(f"-C--build-option=--build-number={args.wheel_build_number}")
     run(
         [
             python,
@@ -274,15 +428,18 @@ def main():
             "--sdist",
             "--wheel",
             "--no-isolation",
+            *build_options,
             "--outdir",
             output / "dist",
-            source,
+            build_source,
         ],
         output,
         env,
     )
     wheel = one(output / "dist", "*.whl")
-    info = inspect_wheel(wheel)
+    info = inspect_wheel(wheel, version, args.wheel_build_number, source=source)
+    if info.get("dispatch_jit_enabled") is not dispatch_jit:
+        raise RuntimeError("Wheel Dispatch mode differs from DEEPEP_DISPATCH_JIT")
     unpacked = output / "sdist"
     unpacked.mkdir()
     with tarfile.open(one(output / "dist", "*.tar.gz")) as archive:
@@ -300,6 +457,7 @@ def main():
             "wheel",
             "--no-deps",
             "--no-build-isolation",
+            *build_options,
             "--wheel-dir",
             output / "rebuilt",
             rebuild_source,
@@ -308,7 +466,7 @@ def main():
         env,
     )
     rebuilt = one(output / "rebuilt", "*.whl")
-    if inspect_wheel(rebuilt) != info:
+    if inspect_wheel(rebuilt, version, args.wheel_build_number, source=source) != info:
         raise RuntimeError("sdist rebuild has a different capability/build identity")
     with zipfile.ZipFile(wheel) as original, zipfile.ZipFile(rebuilt) as reconstructed:
         original_files = {
@@ -337,13 +495,22 @@ def main():
         output,
         env,
     )
+    env.pop("SHMEM_ROOT", None)
     probe = (
         "import pathlib,sys,json; import deep_ep; from deep_ep._native import require_native; "
         "root=pathlib.Path(sys.prefix).resolve(); p=pathlib.Path(deep_ep.__file__).resolve(); "
         "assert p.is_relative_to(root), 'Package shadowed by another installation'; "
-        "m=require_native('installation check'); assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
-        "import torch,torch_npu; assert not torch.npu.is_initialized(); print('Installed native package verified')"
+        "import torch,torch_npu; m=require_native('installation check'); "
+        "assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
+        "from deep_ep.backends.direct._native import load_native_module; direct=load_native_module(); "
+        "assert pathlib.Path(direct.__file__).resolve().is_relative_to(root); "
+        f"assert m.dispatch_jit_enabled is direct.dispatch_jit_enabled is {dispatch_jit!r}; "
     )
+    if version:
+        probe += f"from importlib.metadata import version; assert version('ascend-deepep') == {version!r}; "
+    if dispatch_jit:
+        probe += "from deep_ep import _jit; _jit.initialize(m,p.parent); "
+    probe += "assert not torch.npu.is_initialized(); print('Installed native package verified')"
     if info.get("ep_gmm_fused", {}).get("enabled", False):
         # Both extensions must coexist and load exactly the same external SDK.
         probe += (
@@ -378,6 +545,11 @@ def main():
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     shutil.copy2(source / "pytest.ini", output / "pytest.ini")
+    # Keep source-dependent checks runnable without putting the checkout on sys.path.
+    for name in ("csrc", "scripts"):
+        (output / name).symlink_to(source / name, target_is_directory=True)
+    (output / "experiments/megamoe").mkdir(parents=True)
+    (output / "experiments/megamoe/csrc").symlink_to(source / "experiments/megamoe/csrc", target_is_directory=True)
     run(
         [
             python,
@@ -428,6 +600,8 @@ def main():
         "npu_tensor_roundtrip_tested": args.ep_roundtrip is not None,
         "ep_communication_tested": args.ep_roundtrip == "native",
     }
+    if version:
+        result["wheel_filename"] = wheel.name
     (output / "validation.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
