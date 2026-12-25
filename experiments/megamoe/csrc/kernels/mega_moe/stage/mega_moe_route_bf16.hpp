@@ -139,7 +139,17 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
         }
         SyncAll();
         uint32_t firstRow = 0;
-        if (owned.count > 0) {
+        // Reuse the ID scratch between scans. Each worker needs only the
+        // prefix preceding its first expert, in the original expert order.
+        if (owned.count > 0 && owned.begin > 0 && owned.begin <= kBatch) {
+            GlobalTensor<int32_t> table;
+            table.SetGlobalBuffer(counts);
+            DataCopyPad(scratch.ids, table, {1U, uint32_t(owned.begin) * 4U, 0U, 0U, 0U},
+                        DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+            MegaMoeImpl::SyncCopyStage<HardEvent::MTE2_S>();
+            for (int32_t e = 0; e < owned.begin; ++e) firstRow += scratch.ids.GetValue(e);
+            MegaMoeImpl::SyncCopyStage<HardEvent::S_MTE2>();
+        } else if (owned.count > 0) {
             for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
         }
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
