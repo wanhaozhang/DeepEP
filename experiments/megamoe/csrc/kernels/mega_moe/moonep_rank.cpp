@@ -249,9 +249,11 @@ __simt_vf__ __launch_bounds__(256) inline void BuildEp32ProportionalBoundaries(
     asc_syncthreads();
 
     int total = 0, prefix = 0, active = 0, ordinal = 0;
+    int last_dest = 0;
     for (int i = 0; i < ranks; ++i) {
         const int src = state[i];
         const int present = state[ranks + i] > 0;
+        if (present) last_dest = i;
         total += src;
         if (i < rank) prefix += src;
         if (i < lane) ordinal += present;
@@ -293,11 +295,16 @@ __simt_vf__ __launch_bounds__(256) inline void BuildEp32ProportionalBoundaries(
         }
         asc_syncthreads();
     }
-    if (active > 1 && lane == rank) localRows[dest[active - 1]] = remaining;
+    if (active > 1 && lane == rank) localRows[last_dest] = remaining;
     asc_syncthreads();
+    // Keep the UB read sequence uniform. Only the prefix contribution varies by lane.
+#pragma unroll
+    for (int d = 0; d < ranks; ++d) {
+        const int value = localRows[d];
+        prefix += d <= lane ? value : 0;
+    }
     // Unsplit experts retain the original allocation boundaries.
     if (active > 1) {
-        for (int d = 0; d <= lane; ++d) prefix += localRows[d];
         boundaries[(first + e) * ranks + lane] = prefix;
     }
 }
