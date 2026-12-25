@@ -46,3 +46,55 @@ def test_proportional_remap_conserves_tokens_with_hot_and_empty_experts(ep):
 
     with pytest.raises(ValueError, match="capacity"):
         plan_from_quota(source, copies, quota, home_experts=home, max_recv_tokens=capacity - 1)
+
+
+def test_cross_core_bypass_release_fences():
+    """Guard against removing DataSyncBarrier<MemDsbT::ALL>() around cross-core bypass flag releases."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe"
+    checks = [
+        (
+            root / "mega_moe_wave_a8w8.hpp",
+            "void SetSharedFlag(SharedWaveFlag flag, uint32_t worker, int32_t value, bool fence = true)",
+            ("if (fence) DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_token_dispatch.hpp",
+            "WriteGmByPassDCache(countTableReady, static_cast<int32_t>(1));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "common" / "mega_moe_gradient_tiles.hpp",
+            "WriteGmByPassDCache(handoff->aiv0Done, OwnerReplyFor(share, handoff->fold));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "common" / "mega_moe_gradient_tiles.hpp",
+            "WriteGmByPassDCache(handoff->aiv0Done, int32_t(OwnerComplete));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_vector_backward.hpp",
+            "WriteGmByPassDCache(pair->mine, int32_t(next + OwnerDpTail::bias));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "common" / "gmm2_aiv_completion.hpp",
+            "AscendC::WriteGmByPassDCache(submitted, sequence);",
+            ("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();",),
+            1,
+        ),
+    ]
+    for path, anchor, needles, min_count in checks:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        hits = [i for i, line in enumerate(lines) if anchor in line]
+        assert len(hits) == 1, f"{path.name}: expected 1 anchor match for {anchor!r}, got {len(hits)}"
+        window = "\n".join(lines[max(0, hits[0] - 4) : min(len(lines), hits[0] + 6)])
+        total = sum(window.count(n) for n in needles)
+        assert total >= min_count, f"{path.name}: expected >= {min_count} DSB ALL fences around {anchor!r}"

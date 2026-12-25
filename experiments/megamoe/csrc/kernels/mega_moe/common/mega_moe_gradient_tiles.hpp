@@ -1196,6 +1196,7 @@ struct GradientTiles {
                 // The request arrived before completion. In dual-fold mode
                 // AIV1 takes the remaining fold even for an unsplittable SUM.
                 WriteGmByPassDCache(handoff->aiv0Done, OwnerReplyFor(share, handoff->fold));
+                DataSyncBarrier<MemDsbT::ALL>();
                 handedOff = true;
             }
             bool progressed = false;
@@ -1327,6 +1328,7 @@ struct GradientTiles {
             drain.takeFold = handoff->fold;
             DataSyncBarrier<MemDsbT::ALL>();
             WriteGmByPassDCache(handoff->aiv0Done, int32_t(OwnerComplete));
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         return early && maxReady != budget;
     }
