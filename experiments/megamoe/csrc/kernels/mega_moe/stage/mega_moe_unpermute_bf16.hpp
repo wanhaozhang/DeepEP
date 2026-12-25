@@ -12,6 +12,7 @@
 namespace MegaMoeBF16Routing {
 
 struct UnpermutePlan {
+    static constexpr uint32_t kInterleaveRows = 4;
     static constexpr uint32_t kIndexElements = 1024;
     static constexpr uint32_t kIndexBytes = kIndexElements * sizeof(int32_t);
     static constexpr uint32_t kBf16Rows = 4;
@@ -117,7 +118,8 @@ template <typename TopkWeightT = bfloat16_t, bool Backward = false, bool HasDrop
 __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr, uint32_t hidden,
                                     uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount, uint32_t ubBytes,
                                     GM_ADDR weightsAddr = nullptr, bool applyWeights = false,
-                                    GM_ADDR sharedAddr = nullptr, __gm__ int32_t* sharedReady = nullptr)
+                                    GM_ADDR sharedAddr = nullptr, __gm__ int32_t* sharedReady = nullptr,
+                                    uint32_t groupStride = 1U)
 {
     using namespace AscendC;
     const UnpermutePlan plan(hidden, topK, ubBytes);
@@ -154,10 +156,12 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t lastSharedGroup = UINT32_MAX;
     for (uint32_t offset = 0; offset < tokenCount;) {
-        const uint32_t count = plan.BatchCount(tokenCount - offset);
+        const uint32_t count = groupStride > 1U ? UnpermutePlan::kInterleaveRows
+                                                : plan.BatchCount(tokenCount - offset);
+        const uint64_t begin = uint64_t{tokenBegin} + uint64_t{offset} * groupStride;
         // Scalar must finish reading the old index batch before MTE2 reuses UB.
         SyncFunc<HardEvent::S_MTE2>();
-        DataCopyPad(indices, indicesGm[(uint64_t{tokenBegin} + offset) * topK],
+        DataCopyPad(indices, indicesGm[begin * topK],
                     DataCopyExtParams{1U, count * topK * uint32_t{sizeof(int32_t)}, 0U, 0U, 0U},
                     DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
         SyncFunc<HardEvent::MTE2_S>();
@@ -181,7 +185,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
                     WaitFlag<HardEvent::MTE2_V>(inputEvent);
                     const float weight =
                         applyWeights
-                            ? RouteWeight<TopkWeightT>(weightsAddr, (uint64_t{tokenBegin} + offset + token) * topK + expert)
+                            ? RouteWeight<TopkWeightT>(weightsAddr, (begin + token) * topK + expert)
                             : 1.0F;
                     if constexpr (Backward) {
                         // Match the legacy dX reduction, including addition of +0 to slot 0.
@@ -205,7 +209,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
             }
             // Reusing a BF16 writeback slot must wait for its previous DMA.
             WaitFlag<HardEvent::MTE3_V>(outputEvent);
-            const uint64_t row = uint64_t{tokenBegin} + offset + token;
+            const uint64_t row = begin + token;
             Cast(result, sum, RoundMode::CAST_RINT, hidden);
             if (sharedAddr) {
                 auto input = rows[2 * hidden];

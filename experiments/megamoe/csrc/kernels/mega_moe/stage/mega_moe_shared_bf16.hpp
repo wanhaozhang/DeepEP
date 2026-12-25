@@ -70,6 +70,12 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     }
     for (uint32_t job = firstJob; job < scheduler.GetCoreLoops(); job += GetBlockNum()) {
         auto coord = scheduler.GetBlockCoord(job);
+        if constexpr (PublishRows) {
+            // Finish the columns of a row group together so Unpermute can
+            // consume it while later groups are still being produced.
+            const uint32_t cols = (n + tileN - 1U) / tileN;
+            coord = Catlass::GemmCoord{job / cols, job % cols, 0U};
+        }
         auto shape = scheduler.GetActualBlockShape(coord);
         const uint32_t i = coord.m() * tileM, j = coord.n() * tileN;
         if (activation && readyChunk != i / MegaMoeImpl::kSharedActivationRows) {
