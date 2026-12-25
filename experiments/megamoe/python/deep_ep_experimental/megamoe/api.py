@@ -1753,6 +1753,32 @@ def register_w8a8_weights(
         )
 
 
+def prepare_quantized_w8a8_weights(
+    w1: WeightPair, w2: WeightPair, *,
+    expert_kind: Literal["routed", "shared"],
+    phase: Literal["forward", "backward", "backward_recompute"],
+    forward_w1: WeightPair | None = None,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight] | PreparedSharedW8A8Weights:
+    """Consume one expert group's already quantized (E4M3 data, E8M0 scale) pairs.
+
+    Routed W1/W2 use [E,H,2F] / [E,F,H] with column scales for forward,
+    row scales for backward. Shared W1/W2 use [1,2F,H] / [1,H,F] with
+    row scales for forward, column scales for backward. For [E,R,C] data,
+    row scales are [E,R,C/64,2] and column scales are [E,R/64,C,2].
+    All inputs must be contiguous. Shared dgrad is packed on the current
+    stream. The other operands borrow their input storage.
+
+    Call on the producer stream after all inputs are ready. Pass the results
+    as prepared_weights and prepared_shared_weights for forward. Return
+    (routed, shared) from backward_weights_provider for the same parameter
+    version. Only backward_recompute takes an extra forward_w1 pair, in
+    forward layout. Do not overwrite borrowed storage while it is in use.
+    """
+    from ._w8a8 import prepare_quantized_weights
+
+    return prepare_quantized_weights(w1, w2, expert_kind, phase, forward_w1)
+
+
 def prepare_shared_w8a8_weights(
     l1: PreparedW8A8Weight, l2: PreparedW8A8Weight
 ) -> PreparedSharedW8A8Weights:

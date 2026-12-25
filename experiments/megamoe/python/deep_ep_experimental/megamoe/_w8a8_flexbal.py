@@ -20,6 +20,7 @@ from ._w8a8 import (
     _canonical_shared_weights,
     _check_routed_forward_pair,
     _ordered_pairs,
+    _pack_shared_dgrad,
     _quantize,
     _saved_gate_up_planes,
     _shared_operand,
@@ -43,17 +44,7 @@ def _shared_dgrad_from_blocks(first, second):
                      for t in (q, scale.view(torch.uint8).view(q.shape[0], -1)))
     q1, _, st1 = first
     q2, _, st2 = second
-    # Treat Gate/Up as a batch of two matrices. Transpose directly into
-    # consumer order so neither plane needs a separate transpose and concat.
-    rows, hidden = q1.shape
-    w1 = q1.view(torch.uint8).view(2, rows // 2, hidden).transpose(1, 2).contiguous()
-    s1 = st1.view(torch.uint8).reshape(2, -1, hidden, 2).transpose(1, 2).contiguous()
-    return (
-        w1.view(2 * hidden, rows // 2).view(q1.dtype),
-        s1.view(2 * hidden, -1),
-        q2.view(torch.uint8).T.contiguous().view(q2.dtype),
-        st2.view(torch.uint8).transpose(0, 1).contiguous().flatten(1),
-    )
+    return _pack_shared_dgrad(q1, st1, q2, st2)
 
 
 class _PreparedSharedWeights:

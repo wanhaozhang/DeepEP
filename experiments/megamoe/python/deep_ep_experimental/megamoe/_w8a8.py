@@ -205,6 +205,90 @@ def prepare_weights(w1, w2, weight_quant, *, allocate=None, phase="both"):
     )
 
 
+def _pack_shared_dgrad(q1, st1, q2, st2):
+    # Split before transposing. Each contiguous write lands in final kernel order.
+    rows, hidden = q1.shape
+    w1 = q1.view(torch.uint8).view(2, rows // 2, hidden).transpose(1, 2).contiguous()
+    s1 = st1.view(torch.uint8).reshape(2, -1, hidden, 2).transpose(1, 2).contiguous()
+    return (
+        w1.view(2 * hidden, rows // 2).view(q1.dtype),
+        s1.view(2 * hidden, -1),
+        q2.view(torch.uint8).T.contiguous().view(q2.dtype),
+        st2.view(torch.uint8).transpose(0, 1).contiguous().flatten(1),
+    )
+
+
+def _quantized_pair(pair, name):
+    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+        raise TypeError(f"{name} requires a (data, scale) pair")
+    data, scale = pair
+    if not isinstance(data, torch.Tensor) or not isinstance(scale, torch.Tensor):
+        raise TypeError(f"{name} requires two tensors")
+    if data.dtype != torch.float8_e4m3fn or scale.dtype != torch.float8_e8m0fnu:
+        raise TypeError(f"{name} requires E4M3 data and E8M0 scales")
+    if data.ndim != 3 or not data.is_contiguous() or not scale.is_contiguous():
+        raise ValueError(f"{name} requires contiguous [E,R,C] data and contiguous scales")
+    return data, scale
+
+
+@torch.no_grad()
+def prepare_quantized_weights(w1, w2, expert_kind, phase, forward_w1):
+    if expert_kind not in ("routed", "shared"):
+        raise ValueError("expert_kind must be 'routed' or 'shared'")
+    if phase not in ("forward", "backward", "backward_recompute"):
+        raise ValueError("phase must be 'forward', 'backward' or 'backward_recompute'")
+    if (forward_w1 is not None) != (phase == "backward_recompute"):
+        raise ValueError("forward_w1 is required exactly for backward_recompute")
+
+    routed = expert_kind == "routed"
+    forward = phase == "forward"
+    w1 = _quantized_pair(w1, "W1")
+    w2 = _quantized_pair(w2, "W2")
+    device = w2[0].device
+    experts, rows, cols = w2[0].shape
+    hidden, ffn = (cols, rows) if routed else (rows, cols)
+    if min(experts, hidden, ffn) <= 0 or hidden % 64 or ffn % 64 or (not routed and experts != 1):
+        raise ValueError("Expected positive 64-aligned H and F and one expert for shared weights")
+    first_shape = (experts, hidden, 2 * ffn) if routed else (1, 2 * ffn, hidden)
+
+    def check(pair, name, shape, column):
+        value, scale = pair
+        e, r, c = shape
+        scales = (e, r // 64, c, 2) if column else (e, r, c // 64, 2)
+        if value.device != device or scale.device != device:
+            raise ValueError(f"{name} and both weight pairs must be on {device}")
+        if value.shape != shape or scale.shape != scales:
+            raise ValueError(f"{name} expects data {tuple(shape)} and scale {scales}")
+
+    check(w1, "W1", first_shape, routed == forward)
+    check(w2, "W2", w2[0].shape, routed == forward)
+    if forward_w1 is not None:
+        forward_w1 = _quantized_pair(forward_w1, "forward_w1")
+        check(forward_w1, "forward_w1", first_shape, routed)
+
+    stream = torch.npu.current_stream(device)
+    if routed:
+        ready = stream.record_event()
+        first = w1 if forward else forward_w1
+        return (
+            PreparedW8A8Weight(first, None if forward else w1, stream, ready, forward_row_major=first is not None),
+            PreparedW8A8Weight(w2 if forward else None, None if forward else w2, stream, ready, forward_row_major=forward),
+        )
+
+    def planes(pair):
+        value, scale = pair
+        return value[0], scale[0].view(torch.uint8).flatten(1)
+
+    if forward:
+        shared_forward = (*planes(w1), *planes(w2))
+        dgrad = ()
+    else:
+        shared_forward = planes(forward_w1) if forward_w1 is not None else ()
+        (q1, st1), (q2, st2) = w1, w2
+        dgrad = _pack_shared_dgrad(q1[0], st1[0], q2[0], st2[0])
+    return PreparedSharedW8A8Weights(shared_forward, dgrad, stream, stream.record_event())
+
+
 @torch.no_grad()
 def prepare_shared_weights(w1, w2):
     if not all(isinstance(weight, PreparedW8A8Weight) for weight in (w1, w2)):
