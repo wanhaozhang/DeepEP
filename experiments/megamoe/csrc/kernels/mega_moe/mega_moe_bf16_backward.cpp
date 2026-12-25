@@ -79,7 +79,9 @@ __mix__(1, 2) __global__ __aicore__
                                                                   : MegaMoeBackwardRestore::RestoreStage::kW2Only);
                     }
                 }
-            });
+            },
+            publishDyDuringShared && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveBf16
+                ? op.SharedSyncAddr() : nullptr);
     } else if (tilingData.replaySourceX) {
         if constexpr (g_coreType == AscendC::AIV) {
             op.PublishReplay();
