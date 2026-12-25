@@ -11,6 +11,34 @@
 #endif
 
 namespace MegaMoeBF16Impl {
+// P1 borrows a prefix of each core's P2 dW2 work. Only nonempty experts
+// advance the round-robin start, by one full output grid regardless of K.
+struct Dw2TilePlan {
+    static constexpr uint32_t tileM = 256, tileN = 256;
+    uint32_t total;
+
+    MEGAMOE_BWD_WAVE_HD constexpr Dw2TilePlan(uint32_t m, uint32_t n)
+        : total(((m + tileM - 1) / tileM) * ((n + tileN - 1) / tileN))
+    {
+    }
+
+    MEGAMOE_BWD_WAVE_HD static constexpr uint32_t First(uint32_t core, uint32_t start, uint32_t cores)
+    {
+        return (core < start ? core + cores : core) - start;
+    }
+
+    MEGAMOE_BWD_WAVE_HD constexpr uint32_t Owned(uint32_t core, uint32_t start, uint32_t cores) const
+    {
+        const uint32_t first = First(core, start, cores);
+        return first < total ? 1 + (total - 1 - first) / cores : 0;
+    }
+
+    MEGAMOE_BWD_WAVE_HD constexpr uint32_t NextStart(uint32_t start, uint32_t cores) const
+    {
+        return (start + total) % cores;
+    }
+};
+
 // Track capacity-clipped rows and the ordinal of each nonempty expert in group-list order.
 struct PreparedExpertCursor {
     int64_t previousGroupEnd = 0;

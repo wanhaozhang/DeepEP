@@ -1488,20 +1488,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             Get<M_VALUE>(shape) = TransW ? k_ : n_ / 2;
                             Get<N_VALUE>(shape) = TransW ? n_ / 2 : k_;
                             Get<K_VALUE>(shape) = rows;
-                            constexpr uint32_t dw2TileM = tla::get<0>(Dw1L1Tile{});
-                            BlockScheduler sched(
-                                {static_cast<uint32_t>(Get<M_VALUE>(shape)), static_cast<uint32_t>(Get<N_VALUE>(shape)),
-                                 static_cast<uint32_t>(rows)},
-                                Catlass::MakeCoord(dw2TileM, L1_TILE_N));
-                            const uint32_t total = sched.GetCoreLoops();
+                            const MegaMoeBF16Impl::Dw2TilePlan dw2(Get<M_VALUE>(shape), Get<N_VALUE>(shape));
                             const uint32_t curStart = usePerExpertBorrow_ ? ((donor * 16U) % blockNum_) : donorStart;
                             const uint32_t curDone = usePerExpertBorrow_ ? borrowedDw2PerExpert_[donor] : donorDone;
-                            const uint32_t offset = (gmm2Params.blockIdx + blockNum_ - curStart) % blockNum_;
-                            const uint32_t owned = offset < total ? 1 + (total - 1 - offset) / blockNum_ : 0;
+                            const uint32_t owned = dw2.Owned(gmm2Params.blockIdx, curStart, blockNum_);
                             if (curDone == owned) {
                                 ++donorVisit;
                                 donorDone = 0;
-                                donorStart = (donorStart + total) % blockNum_;
+                                donorStart = dw2.NextStart(donorStart, blockNum_);
                                 continue;
                             }
                             auto* hpReady =
@@ -1712,13 +1706,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                     GMM2DW(dw2Params, dwShape, dwAddr, start, expertIdx, skip);
                 } else {
                     if (borrowedDw2Tiles_ != 0) {
-                        const uint32_t mm = Get<M_VALUE>(dwShape), nn = Get<N_VALUE>(dwShape);
-                        constexpr uint32_t dw2TileM = tla::get<0>(Dw1L1Tile{});
-                        BlockScheduler sched({mm, nn, static_cast<uint32_t>(rows)},
-                                             Catlass::MakeCoord(dw2TileM, L1_TILE_N));
-                        const uint32_t total = sched.GetCoreLoops();
-                        const uint32_t offset = (dw2Params.blockIdx + blockNum_ - dw2StartBlockIdx) % blockNum_;
-                        const uint32_t local = offset < total ? 1 + (total - 1 - offset) / blockNum_ : 0;
+                        const MegaMoeBF16Impl::Dw2TilePlan dw2(Get<M_VALUE>(dwShape), Get<N_VALUE>(dwShape));
+                        const uint32_t local = dw2.Owned(dw2Params.blockIdx, dw2StartBlockIdx, blockNum_);
                         skip = borrowedDw2Tiles_ < local ? borrowedDw2Tiles_ : local;
                         borrowedDw2Tiles_ -= skip;
                     }

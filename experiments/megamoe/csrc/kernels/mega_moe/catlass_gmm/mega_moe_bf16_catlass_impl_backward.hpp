@@ -1019,13 +1019,12 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
     constexpr uint32_t tileM = tla::get<0>(Dw1L1Tile{});
     static_assert(tileM == 2 * MegaMoeBalance::kGradTileM);
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
-    const uint32_t coreLoops = scheduler.GetCoreLoops();
-    const uint32_t startLoopIdx =
-        (gmm2Params.blockIdx < startBlockIdx ? gmm2Params.blockIdx + gmm2Params.blockNum : gmm2Params.blockIdx) -
-        startBlockIdx;
+    static_assert(tileM == MegaMoeBF16Impl::Dw2TilePlan::tileM && L1_TILE_N == MegaMoeBF16Impl::Dw2TilePlan::tileN);
+    const MegaMoeBF16Impl::Dw2TilePlan plan(m, n);
+    const uint32_t startLoopIdx = plan.First(gmm2Params.blockIdx, startBlockIdx, gmm2Params.blockNum);
 
     uint32_t done = 0;
-    for (uint32_t loopIdx = startLoopIdx + firstLocal * gmm2Params.blockNum; loopIdx < coreLoops && done < count;
+    for (uint32_t loopIdx = startLoopIdx + firstLocal * gmm2Params.blockNum; loopIdx < plan.total && done < count;
          loopIdx += gmm2Params.blockNum) {
         if (priority && done && AscendC::ReadGmByPassDCache(priority) >= arrivals) break;
         ++done;
@@ -1054,7 +1053,7 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
         }
     }
     if (completed) *completed = done;
-    startBlockIdx = (startBlockIdx + coreLoops) % gmm2Params.blockNum;
+    startBlockIdx = plan.NextStart(startBlockIdx, gmm2Params.blockNum);
 }
 
 }  // namespace MegaMoeBF16BackwardCatlassImpl

@@ -221,6 +221,55 @@ static void CheckCanonicalPeerPrefixReuse()
     }
 }
 
+// A single stalled AIC can borrow across several earlier experts while its
+// peers borrow nothing. Check against the actual 256x256 output rectangles.
+static void CheckDw2Borrow(uint32_t cores, uint32_t m, uint32_t n, uint32_t stalled)
+{
+    const MegaMoeBF16Impl::Dw2TilePlan plan(m, n);
+    const uint32_t tiles = ((m + 255) / 256) * ((n + 255) / 256);
+    const std::vector<uint32_t> rows{1024, 0, 1152, 1, 1024};
+    for (uint32_t budget : {0U, 1U, 3U, tiles}) {
+        std::vector<unsigned> visits(rows.size() * tiles);
+        for (uint32_t core = 0; core < cores; ++core) {
+            uint32_t borrowed = 0, start = 0;
+            auto write = [&](uint32_t e, uint32_t local) {
+                const uint32_t job = plan.First(core, start, cores) + local * cores;
+                assert(job < tiles);
+                assert(++visits[e * tiles + job] == 1);
+            };
+            // P1 waits on the last expert. A donor with no local work still rotates the start.
+            for (uint32_t e = 0; core == stalled && e + 1 < rows.size() && borrowed < budget; ++e) {
+                if (!rows[e]) continue;
+                const uint32_t take = std::min(budget - borrowed, plan.Owned(core, start, cores));
+                for (uint32_t i = 0; i < take; ++i) write(e, i);
+                borrowed += take;
+                start = plan.NextStart(start, cores);
+            }
+            // P2 consumes exactly that core's prefix, including partial experts.
+            start = 0;
+            uint32_t preceding = 0;
+            for (uint32_t e = 0; e < rows.size(); ++e) {
+                if (!rows[e]) continue;
+                const uint32_t owned = plan.Owned(core, start, cores);
+                uint32_t expected = 0;
+                for (uint32_t job = 0; job < tiles; ++job) {
+                    if ((preceding + job) % cores == core) ++expected;
+                }
+                assert(owned == expected);
+                const uint32_t skip = std::min(borrowed, owned);
+                borrowed -= skip;
+                for (uint32_t i = skip; i < owned; ++i) write(e, i);
+                start = plan.NextStart(start, cores);
+                preceding += tiles;
+            }
+            assert(borrowed == 0);
+        }
+        for (uint32_t e = 0; e < rows.size(); ++e) {
+            for (uint32_t job = 0; job < tiles; ++job) assert(visits[e * tiles + job] == (rows[e] != 0));
+        }
+    }
+}
+
 static void CheckTokenCountExchange()
 {
     using namespace MegaMoeBF16Impl;
@@ -336,6 +385,12 @@ static void CheckBf16LargeEpTransport()
 int main()
 {
     CheckBf16LargeEpTransport();
+    CheckDw2Borrow(36, 1024, 1024, 0);
+    CheckDw2Borrow(32, 1280, 1024, 16);
+    CheckDw2Borrow(32, 1024, 1280, 16);
+    CheckDw2Borrow(36, 7168, 2560, 0);
+    CheckDw2Borrow(32, 1792, 3584, 31);
+    CheckDw2Borrow(36, 1152, 896, 7);
     CheckForwardPeerTopology();
     CheckTokenCountExchange();
     CheckCanonicalPeerPrefixReuse();
