@@ -75,6 +75,7 @@ def _build_lifecycle(tmp_path_factory, *options):
         "megamoe-train",
         "megamoe-train-udma",
         "megamoe-uid",
+        "megamoe-train-uid",
         "megamoe-arena-uid",
         "megamoe-urma",
         "megamoe-urma-elastic",
@@ -228,5 +229,8 @@ def test_notify_host_wait_cancellation(notify_wait_binary, case):
 
 def test_legacy_shmem_without_port_weighted_qps(tmp_path_factory):
     binary = _build_lifecycle(tmp_path_factory, "-rdynamic", "-DTEST_LEGACY_SHMEM")
-    for mode in ("megamoe", "megamoe-train", "megamoe-train-udma"):
+    for mode in (
+        "megamoe", "megamoe-train", "megamoe-train-udma",
+        "megamoe-uid", "megamoe-train-uid", "megamoe-arena-uid",
+    ):
         subprocess.run([binary, mode], check=True, timeout=15)

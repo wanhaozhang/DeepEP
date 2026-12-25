@@ -678,7 +678,7 @@ int main(int argc, char** argv)
         assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);
         missing->close();
         assert(!deepep::Session::busy());
-    } else if (mode == "megamoe-uid" || mode == "megamoe-arena-uid") {
+    } else if (mode == "megamoe-uid" || mode == "megamoe-train-uid" || mode == "megamoe-arena-uid") {
         test_uid = true;
         test_arena = mode == "megamoe-arena-uid";
         std::vector<uint8_t> uid(sizeof(aclshmemx_uniqueid_t));
@@ -686,8 +686,15 @@ int main(int argc, char** argv)
         fails([&]() { deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, false, "mte", 0, false, {}, {1}); });
         assert(!allocations && !deepep::Session::busy());
         auto arena = test_arena ? std::make_shared<deepep::SymmetricWeightArena>(1ULL << 30, 3) : nullptr;
-        auto session = deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, test_arena, "mte",
-                                                       test_arena ? 32 : 0, test_arena, arena, uid);
+        const bool training = test_arena || mode == "megamoe-train-uid";
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        const bool weighted = test_arena;
+#else
+        // Unweighted UDMA and UNIQUEID must still work with the original SDK.
+        const bool weighted = false;
+#endif
+        auto session = deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, training, "mte",
+                                                       test_arena ? 32 : 0, weighted, arena, uid);
         if (arena) assert(arena->symmetric_address(0, 1) == reinterpret_cast<uintptr_t>(symmetric_address));
         session->close();
         if (arena) fails([&]() { arena->symmetric_address(0, 1); });
