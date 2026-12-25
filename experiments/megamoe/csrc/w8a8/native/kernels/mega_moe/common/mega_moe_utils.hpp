@@ -542,6 +542,7 @@ __aicore__ inline void WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 /*
@@ -608,6 +609,7 @@ __aicore__ inline void WaitUntilGmFlagEquals(__gm__ int32_t* flagAddr, int32_t e
         while (AscendC::GetSystemCycle() - startCycle < pollBackoffCycles) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // 轮询 GM 中的 int32 计数直至不小于目标值，并在两次读取之间加入短暂退避。
@@ -618,6 +620,7 @@ __aicore__ inline void WaitUntilGmFlagAtLeast(__gm__ int32_t* flagAddr, int32_t 
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // Each producer owns one cache line. No barrier includes the concurrently running AIV1 Combine cores.

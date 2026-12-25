@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <numeric>
 
 #include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp"
 #include "experiments/megamoe/csrc/kernels/mega_moe/common/moonep_rank_layout.hpp"
@@ -123,8 +124,24 @@ static void CheckOwnerRotation()
     }
 }
 
+static void CheckRankRouteSlices()
+{
+    for (int cores : {1, 7, 32, 56}) {
+        for (int width = 1; width <= 32; ++width) {
+            for (int rows = 0; rows <= 513; ++rows) {
+                const int items = rows * width;
+                const int slice = MegaMoeBalance::RankRouteSlice(items, cores, width);
+                assert(slice % 8 == 0 && slice % width == 0);
+                assert(slice * cores >= items);
+                assert((slice - std::lcm(8, width)) * cores < items);
+            }
+        }
+    }
+}
+
 int main()
 {
+    CheckRankRouteSlices();
     CheckOwnerRotation();
     static_assert(MegaMoeBalance::kForwardDescriptorWords == 10);
     static_assert(MegaMoeBalance::kRankWindowBytes == 3648);

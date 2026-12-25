@@ -997,8 +997,10 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     auto tpe_all = base + ws.sources;
     auto mapping = reinterpret_cast<__gm__ int32_t*>(physical_map);
     const int32_t route_core_num = IntMin(core_num, kMaxPlanningCores);
-    const int32_t items_per_core = (N + route_core_num - 1) / route_core_num;
-    const int32_t begin = core_idx * items_per_core;
+    // Align per-core slices to 32-byte GM blocks so concurrent DataCopyPad stores
+    // into dst_gm never collide on a shared cache line for odd N.
+    const int32_t items_per_core = AlignUpInt32((N + route_core_num - 1) / route_core_num);
+    const int32_t begin = IntMin(core_idx * items_per_core, N);
     const int32_t end = IntMin(begin + items_per_core, N);
     AscendC::GlobalTensor<int32_t> topk_gm;
     topk_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_idx));
@@ -1372,7 +1374,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             }
             if (wid == 0) {
                 AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(group), valid ? 1 : 0);
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
         }
         AscendC::SyncAll<true>();
@@ -1398,7 +1400,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 AscendC::WriteGmByPassDCache(candGm + off + 0, sc);
                 AscendC::WriteGmByPassDCache(candGm + off + 1, pk);
                 AscendC::WriteGmByPassDCache(candGm + off + 2, mv.take);
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
             AscendC::SyncAll<true>();
             candSlot ^= 1;
@@ -1431,7 +1433,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                     AscendC::WriteGmByPassDCache(colGm + off + 0, sc);
                     AscendC::WriteGmByPassDCache(colGm + off + 1, pk);
                     AscendC::WriteGmByPassDCache(colGm + off + 2, mv.take);
-                    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
                 AscendC::SyncAll<true>();
                 candSlot ^= 1;
@@ -1465,7 +1467,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         if (active && wid == 0) {
             const int32_t sc = valid ? MegaMoeBalance::V4PackScore(bestTot) : 0x7fffffff;
             AscendC::WriteGmByPassDCache<int32_t>(z_gm.GetPhyAddr(group), sc);
-            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         RANK_STAMP(DEST_QUOTA);
         AscendC::SyncAll<true>();
@@ -1486,7 +1488,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                         AscendC::WriteGmByPassDCache(alloc_cumsum + e * R + d, prefix);
                     }
                 }
-                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
         }
         RANK_STAMP(EXPERT_ALLOC);
@@ -1572,7 +1574,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             balance_ub.SetValue(surplus_rank, max_balance - move_tokens);
             balance_ub.SetValue(deficit_rank, 0);
         }
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     RANK_STAMP(DEST_QUOTA);
     AscendC::SyncAll<true>();
@@ -1762,7 +1764,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 AscendC::WriteGmByPassDCache<int32_t>(record + 4 + 3*i, choice.receiver[i]);
                 AscendC::WriteGmByPassDCache<int32_t>(record + 5 + 3*i, choice.rows[i]);
             }
-            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         AscendC::SyncAll<true>();
         if (core_idx < 32) {

@@ -734,8 +734,8 @@ struct GradientTiles {
                 GlobalTensor<float> out0, out1;
                 out0.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output) + start0);
                 out1.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output) + start1);
-                out0.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
-                out1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
+                out0.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                out1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 constexpr uint32_t bytes = sizeof(float);
                 DataCopyExtParams stCp{Rows, kGradTileN * bytes, 0, (cols - kGradTileN) * bytes, 0};
 

@@ -1073,6 +1073,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                                                        candidate.tokenIndexInExpert / L1_TILE_M_256);
 #endif
                     WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                } else {
+                    DataSyncBarrier<MemDsbT::ALL>();
                 }
                 MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
                                                     candidate.tokenIndexInExpert + owned.start, owned.count);

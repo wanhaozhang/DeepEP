@@ -659,7 +659,9 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
     } else {
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
+        DataSyncBarrier<MemDsbT::ALL>();
         AscendC::AtomicAdd(ready + DxDoneWord(coord.n()), int32_t(1));
+        DataSyncBarrier<MemDsbT::ALL>();
     }
     earlyDx_.Retire(job, workers);
     ++earlyDxJobs_;

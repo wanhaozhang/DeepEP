@@ -857,7 +857,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 if (!blocking && ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_)) return false;
                 // Logical group counters only increase after FIX. A successful
                 // training probe already observed every N tile, even with slot reuse.
-                if (!TopkWeightsPrefetch || blocking) WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                if (!TopkWeightsPrefetch || blocking) {
+                    WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                } else {
+                    DataSyncBarrier<MemDsbT::ALL>();
+                }
                 MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
                                                     expertRow + owned.start, owned.count);
                 // Routing metadata stays at the logical address under slot reuse.

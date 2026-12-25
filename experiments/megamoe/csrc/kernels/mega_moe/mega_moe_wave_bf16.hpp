@@ -1555,6 +1555,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 const bool canDispatch =
                     dispatch.valid && (reuseInput ? InputsConsumed(priorInput) : OutputSlotAvailable(dispatchWave));
                 if (ready && ((params_.tilingData->forwardSchedule == 0U && preferCombine) || !canDispatch)) {
+                    DataSyncBarrier<MemDsbT::ALL>();
                     const auto sent = combineCursor.wave;
                     if (timer_ != nullptr) timer_->SetWave(sent);
                     const auto scratchRow = scratch_.Row(sent, combineFirstRow, combine.packed);

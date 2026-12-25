@@ -59,6 +59,20 @@ enum RankMark {
 };
 constexpr int kRankTimerInts = 2 * kRankBlocks * kRankMarkCount;
 
+// Each writer owns whole 32-byte GM blocks except for the final tail.
+// Integrated admission also needs complete token rows, so round the
+// per-core extent to lcm(8, rowWidth) int32 elements.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr int RankRouteSlice(int items, int cores, int rowWidth)
+{
+    const int lowBit = rowWidth & -rowWidth;
+    const int unit = (8 / (lowBit < 8 ? lowBit : 8)) * rowWidth;
+    const int perCore = items / cores + (items % cores != 0);
+    return (perCore + unit - 1) / unit * unit;
+}
+
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
 #endif
