@@ -100,14 +100,20 @@ def shared_bf16_activation(gate, up, limit):
 
 def _shared_swiglu_backward(dh, gate_up, limit, clip_source=None):
     """Shared projection gradients and the BF16 activation consumed by dW2."""
+    h, dg, du = _swiglu_h_and_grads(dh, gate_up, limit, clip_source)
+    return h.bfloat16(), dg, du
+
+
+def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None):
+    """Return unweighted FP32 H and BF16 projection gradients."""
     gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit, clip_source)
     if gate.device.type == "npu" and limit > 0:
         # Clipped native SwiGLU uses CANN's division and derivative order.
         # Reapply the original masks after differentiating at the inclusive boundary.
         z = torch.cat((gate, up), dim=-1)
-        hp = _clipped_swiglu_npu(z, limit).bfloat16()
+        h = _clipped_swiglu_npu(z, limit)
         dg, du = _clipped_swiglu_npu(z, limit, dh).chunk(2, dim=-1)
-        return hp, (dg * gate_mask).bfloat16(), (du * up_mask).bfloat16()
+        return h, (dg * gate_mask).bfloat16(), (du * up_mask).bfloat16()
     denominator = 1.0 + torch.exp(-gate)
     sigmoid = 1.0 / denominator
     silu = gate / denominator
@@ -123,7 +129,7 @@ def _shared_swiglu_backward(dh, gate_up, limit, clip_source=None):
     else:
         dgate = ((dh * up) * sigmoid) * slope
         dup = dh * silu
-    return (silu * up).bfloat16(), dgate.bfloat16(), dup.bfloat16()
+    return silu * up, dgate.bfloat16(), dup.bfloat16()
 
 
 @torch.no_grad()

@@ -31,6 +31,7 @@ def test_unclipped_bf16_shared_gradient_order():
 def operands(monkeypatch):
     # Isolate Gate/Up storage. Keep GEMM outputs BF16 and replace only the NPU primitives.
     def quant(value):
+        assert value.dtype == torch.bfloat16
         return value, None
 
     def matmul(left, right, *, output_dtype=torch.bfloat16):
@@ -143,18 +144,43 @@ def test_shared_clipping_uses_raw_decisions_and_decoded_hp(operands, precision, 
     assert torch.equal(dw2[0], expected_hp.expand(32, -1).to(dw2.dtype))
 
 
-@pytest.mark.parametrize("limit", [0.0, 10.0])
-def test_routed_rounds_h_before_weighting_and_dp(operands, limit):
+@pytest.mark.parametrize("limit", [0.0, 10.0, 3.0625])
+@pytest.mark.parametrize("p_dtype,weight,expected_hp", [
+    (torch.float32, 0.26171875, 1.8203125),
+    (torch.bfloat16, 0.26171875, 1.8203125),
+    (torch.float32, 0.26123046875, 1.8125),  # Narrowing p to BF16 would yield 1.8203125.
+])
+@pytest.mark.parametrize("save_mode", ["bf16", "none"])
+def test_routed_rounds_only_weighted_hp(operands, limit, p_dtype, weight, expected_hp, save_mode):
+    x, w1, w2, dy = operands
+    gate, up = w1[0, :, 0].chunk(2)
+    gate.fill_(4.0 if limit == 3.0625 else 3.0625)
+    up.fill_(2.375)
+    # Identity W2 exposes Hp in Y and makes dHp equal to dY. Rounding H
+    # first gives Hp=1.8125 for p=0.26171875 and dP=58.1015625 (58 in BF16).
+    dy.fill_(0.26171875)
+    p = torch.full((1, 1), weight, dtype=p_dtype)
+    inputs = dict(x=x, w1=w1, w2=w2, dy=dy, ids=torch.zeros(1, 1, dtype=torch.int32), p=p)
+    result = mx.run_reference(inputs, "cpu", 0, save_mode, swiglu_limit=limit)
+    route = result["routes"][0]
+    assert (route["y"] == expected_hp).all()
+    assert (result["dw2"] == 0.26171875 * expected_hp).all()
+    g = torch.tensor(3.0625)
+    h = g / (1.0 + torch.exp(-g)) * 2.375
+    assert route["dp"].dtype == p_dtype
+    assert route["dp"].item() == (32 * (h * 0.26171875)).to(p_dtype).item()
+    if limit == 3.0625:
+        assert not result["dw1"][0, :32].count_nonzero()
+
+
+def test_shared_keeps_bf16_activation_without_route_weight(operands):
     x, w1, w2, dy = operands
     gate, up = w1[0, :, 0].chunk(2)
     gate.fill_(3.0625)
     up.fill_(2.375)
-    inputs = dict(x=x, w1=w1, w2=w2, dy=dy, ids=torch.zeros(1, 1, dtype=torch.int32), p=torch.full((1, 1), 0.37890625))
-    result = mx.run_reference(inputs, "cpu", 0, "bf16", swiglu_limit=limit)
-    route = result["routes"][0]
-    assert (route["y"] == 2.625).all()
-    assert (result["dw2"] == 2.625).all()
-    assert route["dp"].item() == 32 * 6.9375
+    y, _, _, dw2 = mx.run_shared_mx_reference(x, w1, w2, dy, 10.0)
+    assert (y == 6.9375).all()
+    assert (dw2 == 6.9375).all()
 
 
 def test_routed_bf16_matches_recompute_without_mxfp8_roundtrip(operands):

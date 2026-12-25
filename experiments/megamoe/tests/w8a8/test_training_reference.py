@@ -113,16 +113,20 @@ def test_reference_quantization_boundaries(monkeypatch, save_mode, dtype, weight
 
 
 @pytest.mark.parametrize("limit", [0.0, 10.0])
-def test_routed_forward_swiglu_bf16_rounding(limit):
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU is required")
-    # H rounds to 6.9375 before weighting; weighting in FP32 first would give 2.640625.
-    gate_up = torch.tensor([[3.0625, 2.375], [3.0625, -2.375]], dtype=torch.bfloat16, device="npu")
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+def test_routed_swiglu_keeps_fp32_h_for_weighting_and_dp(limit, device):
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU is required")
+    gate_up = torch.tensor([[3.0625, 2.375], [3.0625, -2.375]], dtype=torch.bfloat16, device=device)
     h = reference._routed_forward_swiglu(gate_up, limit)
-    assert h.dtype == torch.bfloat16
-    hp = (h.float() * 0.37890625).bfloat16().cpu()
-    assert torch.equal(hp, torch.tensor([[2.625], [-2.625]], dtype=torch.bfloat16))
+    rebuilt, dg, du = reference._dual_axis_backward(torch.ones_like(h), gate_up, limit)
+    assert h.dtype == rebuilt.dtype == torch.float32
+    assert dg.dtype == du.dtype == torch.bfloat16
+    assert torch.equal(h.cpu().view(torch.int32), rebuilt.cpu().view(torch.int32))
+    hp = (h * 0.26171875).bfloat16().cpu()
+    assert torch.equal(hp, torch.tensor([[1.8203125], [-1.8203125]], dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize("save_mode", ["mxfp8", "bf16", "none"])
