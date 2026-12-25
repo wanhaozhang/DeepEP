@@ -126,11 +126,41 @@ def test_cross_core_bypass_release_fences():
             ("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();",),
             2,
         ),
+        (
+            root / "stage" / "mega_moe_w8a8_schedule_backward.hpp",
+            "AscendC::AtomicAdd(ready + DxDoneWord(coord.n()), int32_t(1));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_send_mask.hpp",
+            "PublishExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, arrivalEpoch);",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            1,
+        ),
     ]
     for path, anchor, needles, min_count in checks:
         lines = path.read_text(encoding="utf-8").splitlines()
         hits = [i for i, line in enumerate(lines) if anchor in line]
         assert len(hits) == 1, f"{path.name}: expected 1 anchor match for {anchor!r}, got {len(hits)}"
-        window = "\n".join(lines[max(0, hits[0] - 4) : min(len(lines), hits[0] + 6)])
+        window = "\n".join(lines[max(0, hits[0] - 8) : min(len(lines), hits[0] + 6)])
         total = sum(window.count(n) for n in needles)
         assert total >= min_count, f"{path.name}: expected >= {min_count} DSB ALL fences around {anchor!r}"
+
+
+def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe"
+    moonep = (root / "moonep_rank.cpp").read_text(encoding="utf-8")
+    assert "MemDsbT::DDR" not in moonep, "moonep_rank.cpp must use MemDsbT::ALL instead of DDR"
+    assert "AlignUpInt32((N + route_core_num - 1) / route_core_num)" in moonep
+
+    grad_tiles = (root / "common" / "mega_moe_gradient_tiles.hpp").read_text(encoding="utf-8")
+    assert "CACHE_MODE_NORMAL" not in grad_tiles, "GradientTiles must bypass L2 on reused weight_grad_out"
+
+    utils = (root / "common" / "mega_moe_utils.hpp").read_text(encoding="utf-8")
+    for fn in ("WaitUntilGmFlagIsNonZero", "WaitUntilGmFlagEquals", "WaitUntilGmFlagAtLeast"):
+        idx = utils.index(f"void {fn}(")
+        body = utils[idx : utils.index("\n}", idx)]
+        assert "DataSyncBarrier<AscendC::MemDsbT::ALL>();" in body, f"{fn} missing acquire DSB ALL"
