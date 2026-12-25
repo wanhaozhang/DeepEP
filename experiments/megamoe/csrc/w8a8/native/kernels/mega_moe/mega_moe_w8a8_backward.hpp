@@ -528,6 +528,7 @@ __aicore__ inline void FusedTrain::RankFence(uint32_t phase)
             while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
             }
         }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     SyncAll<true>();
 }

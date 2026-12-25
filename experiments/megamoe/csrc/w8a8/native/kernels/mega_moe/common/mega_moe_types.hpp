@@ -128,11 +128,13 @@ struct NativePendingFix {
     {
         if (!count) return;
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID5);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         for (uint32_t i = 0; i < count; ++i) {
             auto* dst = counters + uint64_t(offset[i]) * INT_CACHELINE;
             if (tag) AscendC::WriteGmByPassDCache(dst, tag);
             else AscendC::AtomicAdd(dst, int32_t(1));
         }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         count = 0;
     }
 };

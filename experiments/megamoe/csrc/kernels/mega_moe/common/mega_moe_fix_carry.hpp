@@ -56,11 +56,13 @@ struct ForwardFixCarry {
                 MegaMoeTrainTimerFlagScope fix(timer, true, tag ? 0x82 : 0x83, 0, GetBlockIdx(), count, true);
 #endif
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 for (uint32_t i = 0; i < count; ++i) {
                     auto* addr = base + uint64_t(offsets[i]) * INT_CACHELINE;
                     if (tag) AscendC::WriteGmByPassDCache(addr, tag);
                     else AscendC::AtomicAdd(addr, int32_t(1));
                 }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 count = 0;
             }
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL

@@ -896,7 +896,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (!twoWaves || (sentWaves & 1U) || sent.expertIdx >= moeExpertPerRank_) flushUrmaCombine();
         if (slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AtomicAdd(released + (sentWaves % slots) * INT_CACHELINE, int32_t(1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         ++sentWaves;
         haveRange = false;
@@ -1143,6 +1145,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         if (GetSubBlockIdx() == 1U) {
             return;
         }
+    }
+
+    if (gmm2Position.expertIdx > waveEndPosition.expertIdx ||
+        (gmm2Position.expertIdx == waveEndPosition.expertIdx &&
+         gmm2Position.tokenIndexInExpert >= waveEndPosition.tokenIndexInExpert)) {
+        return;
     }
 
     while (!IsSameExpertTokenPosition(gmm2Position, waveEndPosition) && gmm2Position.expertIdx < moeExpertPerRank_) {
@@ -1453,7 +1461,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 // drains its remote stores before returning, including tail tiles.
                 auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
                 SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID4>();
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AscendC::AtomicAdd(released + (computeWave % slots) * INT_CACHELINE, int32_t(1));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
         }
         if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
@@ -1528,7 +1538,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             // ActivationDone[0] is cleared before the existing input SyncAll.
             // Each AIV0 contributes exactly once after draining its MTE3 stores.
             auto* done = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::AtomicAdd(done, int32_t(1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 #else
             SetSharedFlag(SharedWaveFlag::ActivationDone, GetBlockIdx() / 2, 1);
 #endif

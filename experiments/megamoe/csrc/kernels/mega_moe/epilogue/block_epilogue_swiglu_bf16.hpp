@@ -137,7 +137,9 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::AtomicAdd(groupFlagListGmAddr_ + tileRow / params_.baseM, 1);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 
     __aicore__ inline void LoadRawTile(GM_ADDR gate, GM_ADDR up, uint64_t expertOffset, uint16_t mSize, uint16_t nSize)

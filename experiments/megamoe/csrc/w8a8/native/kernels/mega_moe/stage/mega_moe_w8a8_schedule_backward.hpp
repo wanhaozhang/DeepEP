@@ -62,7 +62,9 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
         // A fast dZ producer must not contribute to the activation count.
         const bool dz = section == SHARED_VECTOR && value == MegaMoeSharedBF16::kTokenDzReady;
         const uint32_t slot = dz ? MegaMoeSharedBF16::TokenDzSlot() : 0U;
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::AtomicAdd(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, slot)), int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     } else {
         DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker)), int32_t(value));
@@ -75,7 +77,10 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
     auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     // Already-ready dependencies have zero blocking time and need no interval.
-    if (ReadGmByPassDCache(ptr) >= int32_t(value)) return;
+    if (ReadGmByPassDCache(ptr) >= int32_t(value)) {
+        DataSyncBarrier<MemDsbT::ALL>();
+        return;
+    }
     MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
 #endif
     while (ReadGmByPassDCache(ptr) < int32_t(value)) {
@@ -83,6 +88,7 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
         while (GetSystemCycle() - begin < 64) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
@@ -114,6 +120,7 @@ __aicore__ inline void FusedTrain::WaitReplaySource(uint32_t rank)
     auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(rank) * 64));
     while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     cached |= bit;
 }
 
@@ -151,6 +158,7 @@ __aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t grou
         while (GetSystemCycle() - begin < 64) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // All Vector lanes finish publishing source dY/X and send their usual notifications.
@@ -174,6 +182,7 @@ __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
         while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     PublishFlag(SOURCE_PEERS_READY, 0, worker, 1);
     WaitWorkers(SOURCE_PEERS_READY, 0, workers);
 }
@@ -601,6 +610,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
                 if (dp->readyProducers != VCores() &&
                     ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                         FlagAddress(DZ_DONE, a.experts - 1U, 0))) >= static_cast<int32_t>(VCores())) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     dp->readyProducers = VCores();
                 }
                 if (dp->readyProducers != VCores()) continue;
@@ -619,6 +629,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t
                 }
                 PipeBarrier<PIPE_ALL>();
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             SendDxRows(expert, row + band.start, band.count);
         }
         ++sequence;
@@ -1128,6 +1139,7 @@ __aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
                 }
             }
         }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     };
     if (e == hotExpert_) {
         // dX needs all dZ. Its prefix cannot alias the still-live dY.

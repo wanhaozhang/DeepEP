@@ -465,9 +465,11 @@ __aicore__ inline void NotifyCombineConsumersOfTileCompletion(uint32_t rowTileOf
     uint32_t firstSyncSlot = 0;
     uint32_t syncSlotCount = 0;
     GetGroupSyncSlotRange(tokenGroupIndex, slotLayout, firstSyncSlot, syncSlotCount);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     for (uint32_t syncSlot = firstSyncSlot; syncSlot < firstSyncSlot + syncSlotCount; ++syncSlot) {
         AscendC::AtomicAdd(GetCombineSyncCounterAddress(expertCounterBase, syncSlot), int32_t(1));
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // Notifies the AIV consumer assigned to the completed shared-expert token group.
@@ -477,7 +479,9 @@ __aicore__ inline void NotifySharedExpertTileCompletion(uint32_t rowTileOffset, 
     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
 
     uint32_t tokenGroupIndex = rowTileOffset / COMBINE_TOKEN_GROUP_SIZE;
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     AscendC::AtomicAdd(GetCombineSyncCounterAddress(sharedExpertCounterBase, tokenGroupIndex), int32_t(1));
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 namespace GmmKernel {
@@ -499,9 +503,11 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     uint32_t pendingCount = 0U;
     auto publishBatch = [&]() __aicore__ {
         if constexpr (NotifyCombineTileReady && !IsShared) {
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             for (uint32_t pi = 0U; pi < pendingCount; ++pi) {
                 AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingGroups[pi] * INT_CACHELINE, int32_t(1));
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             pendingCount = 0U;
         }
     };
@@ -512,7 +518,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         if constexpr (NotifyCombineTileReady && !IsShared) {
             if (!hasPendingFix) return;
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingFixGroup * INT_CACHELINE, int32_t(1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             hasPendingFix = false;
         }
     };
@@ -562,7 +570,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 const uint32_t group = mLoc / L1_TILE_M_256;
                 headReady = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag +
                     uint64_t(group) * INT_CACHELINE) == Gmm2InputTarget(config, group);
-                if (headReady) prefetchedGroup = group;
+                if (headReady) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                    prefetchedGroup = group;
+                }
             }
         }
         if (headReady) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, gmBlockB, gmBlockScaleB, singleShape);
@@ -603,6 +614,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 if (nextGroup != curGroup) {
                     nextAReady = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) ==
                                  Gmm2InputTarget(config, nextGroup);
+                    if (nextAReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
                 prefetchedGroup = nextAReady ? nextGroup : noGroup;
             }
@@ -1306,7 +1318,9 @@ __aicore__ inline void NotifyTokenCombineSliceReady(const Params& params, uint32
 {
     if constexpr (g_coreType == AIC) {
         SyncFuncStatic<HardEvent::FIX_S, EVENT_ID0>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::AtomicAdd(GetTokenCombineReadyCounter(params, expertIdx, rowStart), 1);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 }
 

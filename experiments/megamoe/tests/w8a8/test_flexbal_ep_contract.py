@@ -177,3 +177,32 @@ def _check_flag_acquires(root):
         idx = utils.index(f"void {fn}(")
         body = utils[idx : utils.index("\n}", idx)]
         assert "DataSyncBarrier<AscendC::MemDsbT::ALL>();" in body, f"{fn} missing acquire DSB ALL"
+
+
+def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "csrc" / "w8a8" / "flexbal" / "kernels" / "mega_moe"
+    wave = (root / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
+    assert "if (gap && produce && lagGmm2 && !stageActivation && wave >= gmm2Queue.depth &&" in wave
+    assert "gmm2Position.expertIdx > waveEndPosition.expertIdx" in wave
+
+    bwd = (root / "stage" / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    idx = bwd.index("if (ownerLane) {")
+    snippet = bwd[idx : idx + 1200]
+    assert "if (replayByExpert) {" in snippet, "ownerLane must acquire phase-0 peers whenever replayByExpert is set"
+    assert "WaitReplaySource(r);" in snippet
+    assert "DataSyncBarrier<MemDsbT::ALL>();" in snippet
+
+    for variant in ("native", "flexbal"):
+        tree = root.parents[2] / variant / "kernels" / "mega_moe"
+        schedule = tree / "stage" / "mega_moe_w8a8_schedule_backward.hpp"
+        wave = (tree / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
+        guard = wave.index("gmm2Position.expertIdx > waveEndPosition.expertIdx")
+        assert guard < wave.index("while (!IsSameExpertTokenPosition(gmm2Position, waveEndPosition)")
+        text = schedule.read_text(encoding="utf-8")
+        start = text.index("void FusedTrain::WaitReplaySource(")
+        wait = text[start : text.index("\n}", start)]
+        assert wait.index("ReadGmByPassDCache(signal)") < wait.index("DataSyncBarrier<MemDsbT::ALL>();") < wait.index(
+            "cached |= bit;"
+        )

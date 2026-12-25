@@ -180,11 +180,17 @@ public:
     __aicore__ inline void FetchReplay();
     __aicore__ inline void FetchReplayAndPublishDy();
     __aicore__ inline GM_ADDR SharedSyncAddr() const { return bwWs_.ptrSharedSync; }
+    __aicore__ inline __gm__ int32_t* Aiv0Arrivals(uint32_t slot) const
+    {
+        return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + (2U + slot) * INT_CACHELINE;
+    }
     __aicore__ inline void Aiv0Barrier(uint32_t slot, uint32_t round = 1U)
     {
-        auto* flag = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + (2U + slot) * INT_CACHELINE;
+        auto* flag = Aiv0Arrivals(slot);
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(flag, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         while (ReadGmByPassDCache(flag) < static_cast<int32_t>(round * blockNum_)) {
         }
         DataSyncBarrier<MemDsbT::ALL>();
@@ -193,7 +199,9 @@ public:
     {
         auto* flag = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrSharedSync) + (10U + slot) * INT_CACHELINE;
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(flag, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         while (ReadGmByPassDCache(flag) < static_cast<int32_t>(blockNum_)) {
         }
         DataSyncBarrier<MemDsbT::ALL>();
@@ -1522,10 +1530,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                         MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT);
                         while (ReadGmByPassDCache(dispatchFlag) < dispatchTarget) {
                         }
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     } else {
                         MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD_WAIT);
                         while (ReadGmByPassDCache(RecomputeReady(expertIdx)) < static_cast<int32_t>(blockNum_)) {
                         }
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     }
                 }
                 // Each AIC takes a prefix of its own P2 output tiles, preserving the complete expert K.
@@ -1654,6 +1664,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ExpertDx()
         if constexpr (g_coreType == AscendC::AIC) {
             MegaMoeTrainTimerWaitScope gap(timer_, MegaMoeTrainTimer::AIC_SYNC_WAIT);
             while (ReadGmByPassDCache(dzReady) < static_cast<int32_t>(2U * blockNum_)) {}
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         Bf16GMMAddrInfo addr{};
         UpdateGlobalBuffer(addr, BW_PHASE_GMM1GRAD, e, offset);
@@ -1751,6 +1762,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DX_WAIT);
                 while (ReadGmByPassDCache(dzReady) < 2 * static_cast<int32_t>(blockNum_)) {
                 }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
 
             {
@@ -1781,7 +1793,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
             }
 
             // GM dX aliases dO, whereas the independent UB ring has no dO readers.
-            if (!ring) AtomicAdd(doReleased, int32_t(1));
+            if (!ring) {
+                DataSyncBarrier<MemDsbT::ALL>();
+                AtomicAdd(doReleased, int32_t(1));
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
             // Only compute remote replica dW1 early in P2 so Owner's cross-rank Reduce
             // receives remote partials immediately; Owner's own SharedHome dW1 runs in P3
             // (prioritized before regular Home) so Owner's dX/Combine is never delayed.
@@ -1824,6 +1840,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                         MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DO_REUSE_WAIT);
                         while (ReadGmByPassDCache(pendingDoReleased) < static_cast<int32_t>(blockNum_)) {
                         }
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     }
                     auto dxShape = problemShape_;
                     Get<M_VALUE>(dxShape) = pendingDxRows;
@@ -1892,6 +1909,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 MegaMoeTrainTimerWaitScope timerWait(timer_, MegaMoeTrainTimer::AIC_BW_DO_REUSE_WAIT);
                 while (ReadGmByPassDCache(pendingDoReleased) < static_cast<int32_t>(blockNum_)) {
                 }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
             auto dxShape = problemShape_;
             Get<M_VALUE>(dxShape) = pendingDxRows;
@@ -2378,6 +2396,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
     if (Hy4Pipe()) {
         const uint64_t bytes = uint64_t(m_) * k_ * sizeof(bfloat16_t);
         CopyContiguous(peer.sourceTokens + bytes, params_.aGmAddr, bytes, aivCoreIdx_, blockAivNum_, scratch);
+        // HY4 skips the later dY handshake. Publish the active table with X and dY here.
+        if (gradients_.map && aivCoreIdx_ == 0) gradients_.Begin(groupList_, false, maxOutputSize_);
     }
     {
         TPipe pipe;
@@ -2397,7 +2417,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
     SyncAll<true>();
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (Hy4Pipe()) {
-        DataSyncBarrier<MemDsbT::DDR>();
+        DataSyncBarrier<MemDsbT::ALL>();
 
         // The existing entry barrier protects the tail of the symmetric
         // window. Reuse the publication barrier below for X and dY.
@@ -2406,7 +2426,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::PublishReplay()
                                                        params_.tilingData->dispatchRanksPerNode,blockNum_);
             Hy4Relay::DeviceIO io{peer.ptrBase, reinterpret_cast<GM_ADDR>(params_.tilingData->replaySourceX), qp};
             Hy4Relay::Drain(relay, io);
-            DataSyncBarrier<MemDsbT::DDR>();
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
@@ -2528,6 +2548,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
             PipeBarrier<PIPE_ALL>();
             DataSyncBarrier<MemDsbT::ALL>();
             AtomicAdd(DynamicOrderSlot(e), int32_t(1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             if (subBlockIdx_ == 0) {
                 // Existing dY dispatcher publishes bwFlagDispatch_ for dHp.
                 // No group fence between expert e's dY and expert e+1's X.
@@ -2700,13 +2721,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     Aiv0Barrier(3U);
                 }
             } else {
-                if (gradients_.map && aivCoreIdx_ == 0)
+                const bool publishActive = gradients_.map && !Hy4Pipe();
+                if (publishActive && aivCoreIdx_ == 0)
                     gradients_.Begin(groupList_, false, maxOutputSize_);
                 PrepareWaveChunks();
-                if (!dyPublishedDuringShared) {
-                    PublishDy();
-                    SyncAll<true>();
-                }
+                if (!dyPublishedDuringShared) PublishDy();
+                // Only one lane writes Active, while different lanes notify the peers.
+                if (!dyPublishedDuringShared || publishActive) SyncAll<true>();
 
                 // The shared path keeps the mixed-core fence after local publish. The
                 // bulk peer pull starts only after that fence and this rank handshake.
@@ -2944,6 +2965,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                         while (GetSystemCycle() - start < 100) {
                         }
                     }
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
             }
         }
@@ -2977,6 +2999,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         // P1 released all its credits. P2 needs only AIC and AIV0, so this
         // lane can retire owner tiles while dX and other WGrad GEMMs run.
         if constexpr (g_coreType == AscendC::AIV) {
+            // AIV1 skipped the two AIV0 exchanges. Round two of slot 2 follows
+            // every peer's Active publication, including peers with no local rows.
+            if ((deferredSharedGrads || doDispatchedDuringShared) && gradients_.sharedHomes) {
+                WaitUntilGmFlagAtLeast(Aiv0Arrivals(2U), static_cast<int32_t>(2U * blockNum_));
+            }
             gradients_.Reduce(blockIdx_, blockNum_, gradWeight1GmAddr_, gradWeight2GmAddr_, useGmDataGrad, timer_);
         }
     } else {
@@ -3060,6 +3087,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 while (GetSystemCycle() - start < 100) {
                 }
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
 
         if (!useGmDataGrad) {
