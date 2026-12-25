@@ -54,13 +54,14 @@ SessionOptions options_for(bool bf16, const std::string& backend)
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
                                         unsigned timeout, bool bf16, const std::string& backend,
                                         uint32_t udma_qps, bool udma_port_weighted_qps,
-                                        std::shared_ptr<SymmetricWeightArena> weight_arena)
+                                        std::shared_ptr<SymmetricWeightArena> weight_arena,
+                                        const std::vector<uint8_t>& uid)
 {
     auto options = options_for(bf16, backend);
     options.megamoe_udma_qps = udma_qps;
     options.udma_port_weighted_qps = udma_port_weighted_qps;
     options.weight_arena = std::move(weight_arena);
-    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options);
+    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options, uid);
 }
 
 }  // namespace deepep::megamoe

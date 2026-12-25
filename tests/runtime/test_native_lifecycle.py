@@ -74,6 +74,8 @@ def _build_lifecycle(tmp_path_factory, *options):
         "megamoe",
         "megamoe-train",
         "megamoe-train-udma",
+        "megamoe-uid",
+        "megamoe-arena-uid",
         "megamoe-urma",
         "megamoe-urma-elastic",
         "low-latency",

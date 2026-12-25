@@ -135,7 +135,8 @@ PYBIND11_MODULE(_C, module)
     module.def("create_megamoe_runtime", &deepep::megamoe::create_runtime, py::arg("rank"), py::arg("size"),
                py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(), py::arg("bf16") = false,
                py::arg("backend") = "mte", py::arg("udma_qps") = 0, py::arg("udma_port_weighted_qps") = false,
-               py::arg("weight_arena") = nullptr, py::call_guard<py::gil_scoped_release>());
+               py::arg("weight_arena") = nullptr, py::arg("uid") = std::vector<uint8_t>{},
+               py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED

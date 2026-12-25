@@ -51,6 +51,9 @@ python -m pip wheel -v --no-deps --no-build-isolation . -w "dist/$DEEPEP_MEGAMOE
 使用已安装的对应 wheel。输入为 [32,4096,8] 整数 NPY，专家编号 0–255，每个 token 无重复。
 P50-corr 文件 SHA256 为 `6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8`。
 
+传入 ProcessGroup 或 StoreGroup 时，默认由组内 rank 0 生成 SHMEM UID，所有 rank 经组内通信取得同一份 UID。
+若使用已有 TCP 建链脚本，可在所有 rank 上显式设置相同的 `DEEPEP_SHMEM_ENDPOINT`。下例第一行可省略。
+
 ```bash
 export DEEPEP_SHMEM_ENDPOINT="tcp://$MASTER_ADDR:$((MASTER_PORT+1))"
 torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \

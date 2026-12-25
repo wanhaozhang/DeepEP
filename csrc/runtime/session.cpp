@@ -298,7 +298,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.n_pes = size;
     const uint64_t allocation_bytes = bytes + ((bytes == (8ULL << 30)) ? (2ULL << 20) : 0ULL);
     attr.local_mem_size = allocation_bytes;
-    if (!mpi) {
+    if (!mpi && uid_bytes.empty()) {
         std::memcpy(attr.ip_port, endpoint.c_str(), endpoint.size() + 1);
     }
     // A null communicator selects MPI_COMM_WORLD. The SHMEM MPI plugin owns

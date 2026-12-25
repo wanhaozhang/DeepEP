@@ -125,7 +125,10 @@ class Runtime:
                 raise ValueError("MPI bootstrap requires an MPICH launcher with PMI_RANK/PMI_SIZE") from exc
             if (rank, world_size) != (mpi_rank, mpi_size):
                 raise ValueError("Explicit rank/world_size disagree with MPI_COMM_WORLD")
-        address = "" if bootstrap == "mpi" else endpoint()
+        megamoe = self._megamoe or self._megamoe_train
+        # Explicit endpoints keep the DEFAULT bootstrap, including its input validation.
+        megamoe_uid = megamoe and group is not None and "DEEPEP_SHMEM_ENDPOINT" not in os.environ
+        address = "" if bootstrap == "mpi" or megamoe_uid else endpoint()
         if type(combine_only) is not bool or (combine_only and not udma):
             raise ValueError("combine_only requires a UDMA runtime and a bool value")
         self.combine_only = combine_only
@@ -141,7 +144,6 @@ class Runtime:
         if dense_qps not in ("0", "1"):
             raise ValueError("DEEPEP_SHMEM_DENSE_QPS must be 0 or 1")
         self.bootstrap = bootstrap
-        megamoe = self._megamoe or self._megamoe_train
         store_group = megamoe and isinstance(group, StoreGroup)
         if self._megamoe and (group is None or udma):
             raise ValueError("MegaMoE requires a ProcessGroup or StoreGroup and the MTE runtime")
@@ -304,18 +306,26 @@ class Runtime:
                             )
                         devices[key] = peer_rank
             uid = []
-            if group is not None and not megamoe:
+            if group is not None and (not megamoe or megamoe_uid):
                 result = None
                 if rank == 0:
                     try:
                         result = (native.instance_unique_id(), None)
                     except Exception as exc:
                         result = (None, str(exc))
-                gathered = [None] * size
-                dist.all_gather_object(gathered, result, group=group)
+                if store_group:
+                    gathered = group.all_gather(result, "SHMEM unique ID")
+                else:
+                    gathered = [None] * size
+                    with torch.inference_mode(False), torch.no_grad():
+                        dist.all_gather_object(gathered, result, group=group)
                 uid, error = gathered[0]
-                if error:
+                if error is not None:
                     raise RuntimeError(f"SHMEM UID creation failed: {error}")
+                if megamoe_uid:
+                    if not uid:
+                        raise RuntimeError("SHMEM UID creation returned an empty ID")
+                    factory = partial(factory, uid=uid)
             self.rank, self.world_size = rank, size
             self.capacity = capacity
             self.notify_lock = threading.RLock()

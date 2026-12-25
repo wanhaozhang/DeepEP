@@ -42,6 +42,15 @@ size_t page_granularity = 1ULL << 30;
 std::string fault;
 std::vector<std::string> physical_calls;
 bool huge_registered = false;
+bool test_uid = false;
+bool test_arena = false;
+void check_uid(int mode, const aclshmemx_init_attr_t& attr)
+{
+    assert(mode == ACLSHMEMX_INIT_WITH_UNIQUEID && attr.ip_port[0] == 0);
+    const auto* bytes = static_cast<const uint8_t*>(attr.comm_args);
+    assert(bytes != nullptr);
+    for (size_t i = 0; i < sizeof(aclshmemx_uniqueid_t); ++i) assert(bytes[i] == uint8_t(i + 1));
+}
 template <class Action>
 void fails(Action action)
 {
@@ -107,6 +116,7 @@ int aclrtMallocPhysical(aclrtDrvMemHandle* handle, size_t bytes, const aclrtPhys
 }
 int aclrtReserveMemAddress(void** addr, size_t bytes, size_t alignment, void* requested, uint64_t flags)
 {
+    if (test_arena) physical_bytes = bytes;
     assert(bytes == physical_bytes && alignment == 0 && requested == nullptr && flags == 0);
     physical_calls.push_back("reserve");
     if (fault == "reserve") return -1;
@@ -149,6 +159,19 @@ int aclshmemx_init_attr_with_buffers(int mode, aclshmemx_init_attr_t* attr, cons
                                      size_t count)
 {
     assert(attr->runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED);
+    if (test_arena) {
+        check_uid(mode, *attr);
+        assert(attr->local_mem_size == expected_bytes && attr->n_pes == expected_world);
+        assert(count == 1 && descriptors->addr == source_address && descriptors->size == physical_bytes);
+        assert(descriptors->optional_attr->fabric_handle && descriptors->optional_attr->mem_handle == &physical_token);
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        assert(attr->runtime_config.udma_port_weighted_qps == ACLSHMEM_CONFIG_ENABLED);
+#endif
+        assert(qp_count == 32 && !mask_calls);
+        aclshmemx_instance_ctx_set(attr->instance_id);
+        initialized = 2;
+        return 0;
+    }
     assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT || mode == ACLSHMEMX_INIT_WITH_MPI);
     aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == 0 && count == 1);
@@ -175,8 +198,10 @@ int aclshmemx_init_status()
 {
     return initialized;
 }
-int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
+int aclshmemx_init_attr(int mode, aclshmemx_init_attr_t* attr)
 {
+    if (test_uid) check_uid(mode, *attr);
+    if (qp_count && !mask_calls && !test_uid) assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT);
     aclshmemx_instance_ctx_set(attr->instance_id);
     shared_jetty = attr->runtime_config.udma_shared_jetty;
 #ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
@@ -653,6 +678,20 @@ int main(int argc, char** argv)
         assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);
         missing->close();
         assert(!deepep::Session::busy());
+    } else if (mode == "megamoe-uid" || mode == "megamoe-arena-uid") {
+        test_uid = true;
+        test_arena = mode == "megamoe-arena-uid";
+        std::vector<uint8_t> uid(sizeof(aclshmemx_uniqueid_t));
+        for (size_t i = 0; i < uid.size(); ++i) uid[i] = uint8_t(i + 1);
+        fails([&]() { deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, false, "mte", 0, false, {}, {1}); });
+        assert(!allocations && !deepep::Session::busy());
+        auto arena = test_arena ? std::make_shared<deepep::SymmetricWeightArena>(1ULL << 30, 3) : nullptr;
+        auto session = deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, test_arena, "mte",
+                                                       test_arena ? 32 : 0, test_arena, arena, uid);
+        if (arena) assert(arena->symmetric_address(0, 1) == reinterpret_cast<uintptr_t>(symmetric_address));
+        session->close();
+        if (arena) fails([&]() { arena->symmetric_address(0, 1); });
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "megamoe-train-udma") {
         const std::string endpoint = "test-endpoint";
         fails([&]() { deepep::megamoe::create_runtime(0, 2, expected_bytes, endpoint, 30, true, "mte", 0, true); });

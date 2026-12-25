@@ -132,6 +132,9 @@ def _check_fp4_weight_format(weight, name):
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
+    ProcessGroup and StoreGroup distribute the SHMEM UID from group rank zero.
+    Set DEEPEP_SHMEM_ENDPOINT on every rank to use endpoint bootstrap instead.
+
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
     Differentiable BF16 forwards retain independent states for their backwards.
