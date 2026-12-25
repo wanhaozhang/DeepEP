@@ -27,6 +27,28 @@ def test_unclipped_bf16_shared_gradient_order():
     assert torch.equal(du, expected_u.bfloat16().float())
 
 
+def test_w8a8_unclipped_shared_bf16_silu(monkeypatch):
+    # Make the division choice observable without emulating CANN rounding on CPU.
+    gate = torch.tensor([[1.0, -2.0]], requires_grad=True)
+    up = torch.tensor([[3.0, 4.0]], requires_grad=True)
+    dh = torch.tensor([[0.25, 0.5]])
+    silu = torch.tensor([[0.75, -0.25]])
+
+    def cann_swiglu(pair, limit):
+        g, u = pair.chunk(2, dim=-1)
+        assert limit == 0.0 and torch.equal(g, gate)
+        return silu * u
+
+    monkeypatch.setattr(bf, "_clipped_swiglu_npu", cann_swiglu)
+    native = bf.shared_bf16_activation(gate, up, 0.0)
+    w8 = bf.shared_bf16_activation(gate, up, 0.0, w8a8=True)
+    native_dg, native_du = torch.autograd.grad(native, (gate, up), dh)
+    dg, du = torch.autograd.grad(w8, (gate, up), dh)
+    assert torch.equal(w8, silu * up) and not torch.equal(native, w8)
+    assert torch.equal(du, dh * silu) and not torch.equal(du, native_du)
+    assert torch.equal(dg, native_dg)
+
+
 @pytest.fixture
 def operands(monkeypatch):
     # Isolate Gate/Up storage. Keep GEMM outputs BF16 and replace only the NPU primitives.
@@ -40,6 +62,7 @@ def operands(monkeypatch):
     monkeypatch.setattr(mx, "feature_quant", quant)
     monkeypatch.setattr(mx, "block_weight_quant", quant)
     monkeypatch.setattr(mx, "mx_matmul", matmul)
+    monkeypatch.setattr(bf, "_grouped_matmul", lambda x, w, counts: x @ w[0])
     monkeypatch.setattr(bf, "_grouped_wgrad", lambda lhs, rhs, counts: (lhs.T @ rhs).unsqueeze(0))
     x = torch.eye(32, dtype=torch.bfloat16)[:1]
     w1 = torch.zeros((1, 64, 32), dtype=x.dtype)

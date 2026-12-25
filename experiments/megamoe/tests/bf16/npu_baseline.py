@@ -74,13 +74,14 @@ def _clipped_swiglu_npu(gate_up, limit, grad=None):
         return op._clipped_swiglu_grad(dy, x, **args)
 
 
-def shared_bf16_activation(gate, up, limit):
+def shared_bf16_activation(gate, up, limit, *, w8a8=False):
     """Reference for native BF16 shared experts, independent of the training kernel."""
     class NativeSwiGLU(torch.autograd.Function):
         @staticmethod
         def forward(ctx, gate_up):
             ctx.save_for_backward(gate_up)
-            if not limit:
+            # The W8A8 kernel uses CANN's default SiLU division even without clipping.
+            if not limit and not w8a8:
                 return _swiglu_fp32(gate_up, 0.0)
             return _clipped_swiglu_npu(gate_up, limit)
 
@@ -91,20 +92,20 @@ def shared_bf16_activation(gate, up, limit):
                 # Autograd through division uses the quotient rule. Native shared
                 # training instead evaluates ((dh * up) * sigmoid) * slope before
                 # the BF16 projection gradient, also used with MXFP8 checkpoints.
-                _, dg, du = _shared_swiglu_backward(grad, gate_up, 0.0)
+                _, dg, du = _shared_swiglu_backward(grad, gate_up, 0.0, w8a8=w8a8)
                 return torch.cat((dg, du), dim=-1).to(gate_up.dtype)
             return _clipped_swiglu_npu(gate_up, limit, grad)
 
     return NativeSwiGLU.apply(torch.cat((gate, up), dim=-1))
 
 
-def _shared_swiglu_backward(dh, gate_up, limit, clip_source=None):
+def _shared_swiglu_backward(dh, gate_up, limit, clip_source=None, *, w8a8=False):
     """Shared projection gradients and the BF16 activation consumed by dW2."""
-    h, dg, du = _swiglu_h_and_grads(dh, gate_up, limit, clip_source)
+    h, dg, du = _swiglu_h_and_grads(dh, gate_up, limit, clip_source, w8a8=w8a8)
     return h.bfloat16(), dg, du
 
 
-def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None):
+def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None, *, w8a8=False):
     """Return unweighted FP32 H and BF16 projection gradients."""
     gate, up, gate_mask, up_mask = _activation_operands(gate_up, limit, clip_source)
     if gate.device.type == "npu" and limit > 0:
@@ -116,7 +117,12 @@ def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None):
         return h, (dg * gate_mask).bfloat16(), (du * up_mask).bfloat16()
     denominator = 1.0 + torch.exp(-gate)
     sigmoid = 1.0 / denominator
-    silu = gate / denominator
+    if w8a8 and not limit:
+        # A unit Up isolates the SiLU value used in dUp and Hp. The unclipped
+        # dGate still uses the high-precision sigmoid and its original product order.
+        silu = _clipped_swiglu_npu(torch.cat((gate, torch.ones_like(gate)), dim=-1), 0.0)
+    else:
+        silu = gate / denominator
     slope = 1.0 + (1.0 - sigmoid) * gate
     dh = dh.float()
     # Preserve the FP32 product order of the two shared SwiGLU contracts.
@@ -133,24 +139,30 @@ def _swiglu_h_and_grads(dh, gate_up, limit, clip_source=None):
 
 
 @torch.no_grad()
-def run_shared_bf16_reference(x, w1, w2, dy, activate, *, save_mode="bf16", limit=0.0):
+def run_shared_bf16_reference(x, w1, w2, dy, activate, *, save_mode="bf16", limit=0.0, framework_forward=False):
     """Use grouped weight gradients and keep the shared forward uncompressed."""
     if save_mode not in ("bf16", "mxfp8", "none"):
         raise ValueError(f"Unresolved shared save mode: {save_mode}")
     gate_weight, up_weight = w1[0].chunk(2)
+    counts = torch.tensor([x.size(0)], dtype=torch.int64, device=x.device)
 
-    def project():
-        return torch.nn.functional.linear(x, gate_weight), torch.nn.functional.linear(x, up_weight)
+    def project(*, external=False):
+        # The external forward saves the framework's linear results verbatim.
+        if external:
+            return torch.nn.functional.linear(x, gate_weight), torch.nn.functional.linear(x, up_weight)
+        # At H=7168, F=2560 dense linear rounds some of the last 512 columns
+        # differently. Use the same split-M, single-expert GEMM contract as routed.
+        return tuple(_grouped_matmul(x, w.T.unsqueeze(0), counts) for w in (gate_weight, up_weight))
 
     @torch.enable_grad()
     def tracked_activation(gate, up):
         # Keep the supplied activation's derivative, including framework-specific clipping.
         return activate(gate.requires_grad_().float(), up.requires_grad_().float()).bfloat16()
 
-    gate, up = project()
+    gate, up = project(external=framework_forward)
     hp = tracked_activation(gate, up) if save_mode == "bf16" else activate(gate.float(), up.float()).bfloat16()
     y = torch.nn.functional.linear(hp, w2[0])
-    dh = torch.nn.functional.linear(dy, w2[0].T)
+    dh = _grouped_matmul(dy, w2, counts)
     if save_mode == "mxfp8":
         raw = torch.cat((gate, up), dim=-1)
         hp, dgate, dup = _shared_swiglu_backward(dh, _mxfp8_saved_roundtrip(raw), limit, raw)
@@ -161,7 +173,6 @@ def run_shared_bf16_reference(x, w1, w2, dy, activate, *, save_mode="bf16", limi
         dgate, dup = torch.autograd.grad(hp, (gate, up), dh)
 
     dx = (dgate @ gate_weight).float() + (dup @ up_weight).float()
-    counts = torch.tensor([x.size(0)], dtype=torch.int64, device=x.device)
     dw_gate = _grouped_wgrad(dgate, x, counts)
     dw_up = _grouped_wgrad(dup, x, counts)
     dw1 = torch.cat((dw_gate, dw_up), dim=-2).reshape_as(w1)

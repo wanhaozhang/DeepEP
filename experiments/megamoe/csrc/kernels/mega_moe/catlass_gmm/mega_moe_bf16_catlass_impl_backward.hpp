@@ -756,13 +756,17 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
 
 // GMM2 dW: canonical dO.T@Hp -> [K,F]; legacy Hp.T@dO -> [F,K].
 // Saved modes run this before per-expert P2 dO reuse; none runs it in P4.
-template <class OutputT, bool WideM = false>
+using MegaMoeBF16Impl::Dw2TilePlan;
+static_assert(Dw2TilePlan::tileN == L1_TILE_N);
+template <class OutputT>
+using Gmm2DwParams = BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, Dw2TilePlan::tileM, OutputT>;
+
+template <class OutputT>
 __aicore__ inline void GMM2DW(
-    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, OutputT, WideM>& gmm2Params,
-                              const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
-                              const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-                              uint32_t expertIdx, uint32_t firstLocal = 0, uint32_t count = ~0U,
-                              __gm__ int32_t* priority = nullptr, int32_t arrivals = 0, uint32_t* completed = nullptr)
+    Gmm2DwParams<OutputT>& gmm2Params, const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
+    const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, uint32_t expertIdx,
+    uint32_t firstLocal = 0, uint32_t count = ~0U, __gm__ int32_t* priority = nullptr, int32_t arrivals = 0,
+    uint32_t* completed = nullptr)
 {
     if (gmmAddrInfo.timer != nullptr) {
         gmmAddrInfo.timer->SetSlice(expertIdx, 0, Get<M_VALUE>(problemShape));
@@ -788,15 +792,13 @@ __aicore__ inline void GMM2DW(
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
 
-    constexpr uint32_t tileM = WideM ? DW1_TILE_M : L1_TILE_M;
+    constexpr uint32_t tileM = Gmm2DwParams<OutputT>::EffectiveTileM;
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
-    const uint32_t coreLoops = scheduler.GetCoreLoops();
-    const uint32_t startLoopIdx =
-        (gmm2Params.blockIdx < startBlockIdx ? gmm2Params.blockIdx + gmm2Params.blockNum : gmm2Params.blockIdx) -
-        startBlockIdx;
+    const Dw2TilePlan plan(m, n);
+    const uint32_t startLoopIdx = plan.First(gmm2Params.blockIdx, startBlockIdx, gmm2Params.blockNum);
 
     uint32_t done = 0;
-    for (uint32_t loopIdx = startLoopIdx + firstLocal * gmm2Params.blockNum; loopIdx < coreLoops && done < count;
+    for (uint32_t loopIdx = startLoopIdx + firstLocal * gmm2Params.blockNum; loopIdx < plan.total && done < count;
          loopIdx += gmm2Params.blockNum) {
         if (priority && done && AscendC::ReadGmByPassDCache(priority) >= arrivals) break;
         ++done;
@@ -818,7 +820,7 @@ __aicore__ inline void GMM2DW(
         gmm2Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockC, actualShape);
     }
     if (completed) *completed = done;
-    startBlockIdx = (startBlockIdx + coreLoops) % gmm2Params.blockNum;
+    startBlockIdx = plan.NextStart(startBlockIdx, gmm2Params.blockNum);
 }
 
 }  // namespace MegaMoeBF16BackwardCatlassImpl

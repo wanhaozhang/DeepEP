@@ -51,11 +51,12 @@ struct Size { int64_t required, limit, capacity; };
     return {requiredBytes, limitBytes, capacity};
 }
 
-Size measure(int groups, bool backward, int rows=78080, bool large=true, int slots=16, bool fp32Topk=false)
+Size measure(int groups, bool backward, int rows=78080, bool large=true, int slots=16,
+             bool fp32Topk=false, bool flexbal=true)
 {
     const int f = large ? 2560 : 1792;
     auto plan = AllocateW8A8Timer({4096, large ? 7168 : 3584}, groups, rows, f, slots, 8,
-                                  fp32Topk, backward, false, 4096 * f, true);
+                                  fp32Topk, backward, false, 4096 * f, flexbal);
     std::printf("AIC=%d F=%d backward=%d slots=%lld required=%lld limit=%lld\n", groups, f, backward,
                 (long long)plan.capacity, (long long)plan.required, (long long)plan.limit);
     return plan;
@@ -80,22 +81,31 @@ int main()
     assert(measure(32, false).capacity == 2048);
     assert(measure(32, true).capacity == 4096);
     assert(measure(36, false).limit == 1536LL * 1024 * 1024);
+    assert(measure(32, true, 78080, true, 16, false, false).limit == 512LL * 1024 * 1024);
 #else
+    constexpr int64_t budget = 640LL * 1024 * 1024;
     assert(measure(32, false, 78080, false).required == 289124480);
     assert(measure(32, true, 78080, false).required == 123973760);
-    assert(measure(32, true, 78080, false).limit == 640LL * 1024 * 1024);
+    assert(measure(32, true, 78080, false).limit == budget);
+    assert(measure(32, true, 78080, true, 16, false, false).limit == budget);
     for (int groups : {32, 36}) {
         auto f = measure(groups, false), b = measure(groups, true);
         assert(measure(groups, false, 78080, true, 16, true).required == f.required);
         assert(measure(groups, true, 78080, true, 16, true).required == b.required);
-        assert(f.limit == 640LL * 1024 * 1024 && b.limit == f.limit);
+        assert(f.limit == budget && b.limit == f.limit);
         assert(f.capacity == 960 && b.capacity == (groups == 32 ? 576 : 512));
         assert(f.required == (groups == 32 ? 309768320 : 348489344));
         assert(b.required == (groups == 32 ? 185905280 : 185919104));
     }
-    assert(measure(32, false, 156160, false).required <= 640LL * 1024 * 1024);
+    assert(measure(32, false, 125000).capacity == 1472);
+    assert(measure(32, false, 78080, true, 32).capacity == 1024);
+    assert(measure(32, false, 156160, false).required <= budget);
     rejects([] { measure(32, false, 200000); }, "bytes, limit 671088640 bytes");
     rejects([] { measure(32, false, 180000, true, 64); }, "bytes, limit 671088640 bytes");
+    // One more row adds a tile and rounds capacity up from 2048 to 2112.
+    auto last = measure(32, false, 186112);
+    assert(last.capacity == 2048 && last.required <= budget);
+    rejects([] { measure(32, false, 186113); }, "bytes, limit 671088640 bytes");
 #endif
 }
 """, encoding="utf8")

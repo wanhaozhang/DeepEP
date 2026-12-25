@@ -70,6 +70,7 @@ def run_check(args, group, report_group, device):
 
     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
         x, shared_w1, shared_w2, dy, activate, save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
+        framework_forward=args.shared_forward == "framework",
     )
     reference["y"] = (reference["y"].float() + sy.cpu().float()).bfloat16()
     reference["dx"] = (reference["dx"].float() + sdx.cpu().float()).bfloat16()

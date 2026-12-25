@@ -192,6 +192,42 @@ class ReferenceContract(unittest.TestCase):
         self.enterContext(patch.object(npu_baseline, "_grouped_matmul", cpu_grouped_matmul))
         self.enterContext(patch.object(npu_baseline, "_grouped_wgrad", cpu_grouped_wgrad))
 
+    def test_shared_bf16_ffn_tail_uses_single_expert_projection(self):
+        # Isolate the 2048:2560 tail of the 7168 x 2560 EP8 regression on CPU.
+        # Use two tokens and four hidden features to distinguish Gate, Up and dHp.
+        ffn = 2560
+        x = torch.eye(4, dtype=torch.bfloat16)[:2]
+        dy = x.roll(2, dims=1)
+        w1 = torch.zeros((1, 2 * ffn, 4), dtype=x.dtype)
+        w2 = torch.zeros((1, 4, ffn), dtype=x.dtype)
+        w1[0, 2048, 0], w1[0, ffn + 2048, 0], w2[0, 2, 2048] = 1, 2, 3
+        gate, up = w1[0].chunk(2)
+
+        def activate(g, u):
+            return g * u
+
+        for framework, mode in ((False, "bf16"), (True, "bf16"), (True, "none")):
+            with self.subTest(framework=framework, mode=mode), patch.object(
+                self.baseline, "_grouped_matmul", wraps=cpu_grouped_matmul
+            ) as gemm:
+                _, _, dw1, dw2 = self.baseline.run_shared_bf16_reference(
+                    x, w1, w2, dy, activate, save_mode=mode, framework_forward=framework,
+                )
+                expected = [] if framework else [(x, gate.T), (x, up.T)]
+                expected.append((dy, w2[0]))
+                if mode == "none":
+                    # The fused backward rebuilds projections even with an external forward.
+                    expected.extend(((x, gate.T), (x, up.T)))
+                self.assertEqual(gemm.call_count, len(expected))
+                for call, (tokens, weight) in zip(gemm.call_args_list, expected):
+                    lhs, rhs, counts = call.args
+                    self.assertTrue(torch.equal(lhs, tokens))
+                    self.assertTrue(torch.equal(rhs, weight.unsqueeze(0)))
+                    self.assertEqual(counts.tolist(), [len(x)])
+                self.assertEqual(dw1[0, 2048, 0].item(), 6)
+                self.assertEqual(dw1[0, ffn + 2048, 0].item(), 3)
+                self.assertEqual(dw2[0, 2, 2048].item(), 2)
+
     def inputs(self, probability, ffn=1):
         w1 = torch.zeros((1, 2 * ffn, 1), dtype=torch.bfloat16)
         w1[0, 0, 0], w1[0, ffn, 0] = 1, 1.3125

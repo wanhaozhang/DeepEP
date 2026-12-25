@@ -2,7 +2,7 @@
 
 ## 配置
 
-- 2026-12-24，lab12-6 单机 8 张 Ascend 950DT，同机依次测 8K 原版、8K 候选、4K 原版、4K 候选。原版 `6958fdc6`，候选 `95004819`，两版均使用 `flexbal_train` 和 Timer OFF。
+- 2026-12-24，单机 8 张 Ascend 950DT，同机依次测 8K 原版、8K 候选、4K 原版、4K 候选。原版 `6958fdc6`，候选 `95004819`，两版均使用 `flexbal_train` 和 Timer OFF。
 - 200B 单层 MoE，H3584、FFN1792、256 个路由专家、Top8、每卡 32 个本地专家和 1 个共享专家。MXFP8 W8A8、BF16 master、FP32 dW、FP32 TopK 权重、canonical 布局、clipping 10、五段 UDMA。实测前反向 transport flags 为 15607 / 2732815，流水 mask 为 31 / 15。
 - EP32 源路由来自 [flexbal-benchmark 0a726ae](https://github.com/wanhaozhang/flexbal-benchmark/tree/0a726aeec248bc151089602a7f57fdea2d2dbf58) 的 `source_hotspot.py`，seed 20261224，热点专家 E0–E7。取每个源 rank 上索引 0、4、8 等位置的 token，再按源 rank 顺序每四组拼接为一个 EP8 源 rank。转换为 `np.ascontiguousarray(original[:, ::4, :]).reshape(8, original.shape[1], 8)`，保留 Top8 槽位顺序和 `int32` dtype。转换前后的 NPY 哈希、容量与 CPU 规划预期见[路由清单](dy-hotspot-ep8-fixtures.json)。
 - 每个版本预热 5 轮、采样 30 轮。每轮取 8 卡最大值，配对先在同一 rank 上组合前反向，再取 8 卡最大值。MFU 按每卡 864 TFLOP/s 名义峰值计算，包含共享专家有效计算。完整 Event 包含调用开销，统计窗口避开显式间隔。

@@ -558,7 +558,8 @@ def main():
             if shared_weights:
                 if operator_shared and args.shared_precision == "bf16":
                     sy, sdx, sdw1, sdw2 = run_shared_bf16_reference(
-                        x, *shared_weights, dy, lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit),
+                        x, *shared_weights, dy,
+                        lambda g, u: shared_bf16_activation(g, u, args.swiglu_limit, w8a8=True),
                         save_mode=args.shared_gmm1_save_type, limit=args.swiglu_limit,
                     )
                 elif operator_shared:
