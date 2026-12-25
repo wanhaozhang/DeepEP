@@ -661,7 +661,13 @@ private:
     uint32_t rankId_ = 0;
     uint32_t worldSize_ = 0;
     uint32_t expertPerRank_ = 0;
+#ifdef DEEPEP_MEGAMOE_BF16_DEV
+    static constexpr uint32_t savedGateUpMode_ = MegaMoeBF16Impl::kSaveBf16;
+    __aicore__ inline bool TransposedWeights() const { return true; }
+#else
     uint32_t savedGateUpMode_ = MegaMoeBF16Impl::kSaveNone;
+    __aicore__ inline bool TransposedWeights() const { return params_.tilingData->transW; }
+#endif
     uint64_t maxOutputSize_ = 0;
     uint32_t dispatchBlockNumPerEP_ = 0;
     int32_t perRankStridesInTokenPerExpert_ = 0;
@@ -746,7 +752,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Init(GM_ADDR context, G
     dispatchBlockNumPerEP_ = tilingData->blockNumPerEP;
     maxOutputSize_ = tilingData->maxOutputSize;
     rankId_ = tilingData->rankId;
+#ifndef DEEPEP_MEGAMOE_BF16_DEV
     savedGateUpMode_ = tilingData->savedGateUpMode;
+#endif
 
     mc2Context_ = reinterpret_cast<__gm__ Mc2Aclnn::Bf16MoeContext*>(context);
     for (int i = 0; i < worldSize_; i++) {
@@ -1327,7 +1335,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
         gmmAddrInfo.bGlobal = weight1 + weightSlot * n_ * k_ * bf16;
     } else if (phase == BW_PHASE_DW1) {
         GM_ADDR x = params_.workspaceInfo.ptrA;
-        if (params_.tilingData->transW) {
+        if (TransposedWeights()) {
             gmmAddrInfo.aGlobal = bwWs_.ptrGradZ + base * n_ * bf16;
             gmmAddrInfo.bGlobal = x + base * k_ * bf16;
         } else {
@@ -1337,7 +1345,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
         if (!gradients_.map || expertIdx < gradients_.home)
             gmmAddrInfo.cGlobal = gradWeight1GmAddr_ + static_cast<uint64_t>(expertIdx) * n_ * k_ * bf16;
     } else if (phase == BW_PHASE_DW2) {
-        if (params_.tilingData->transW) {
+        if (TransposedWeights()) {
             gmmAddrInfo.aGlobal = bwWs_.ptrDO + base * k_ * bf16;
             gmmAddrInfo.bGlobal = bwWs_.ptrHp + base * (n_ / 2) * bf16;
         } else {
@@ -2790,7 +2798,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // Only save=none recomputes GMM1 into backward GM scratch. The AIC does
     // not hand these results through AIV UB, so it can overlap P0-A/P0-B.
     if (savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone) {
-        if (params_.tilingData->transW) {
+        if (TransposedWeights()) {
             GMM1RecomputePhase<true>();
         } else {
             GMM1RecomputePhase<false>();
@@ -2810,13 +2818,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // For recompute, only P1 needs GM dHp so one AIV can reduce a full row.
     // The later dX/Combine and dW phases keep their existing ownership.
     if (useGmDataGrad || MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2)) {
-        if (params_.tilingData->transW) {
+        if (TransposedWeights()) {
             GMM2GradPhase<true, true>();
         } else {
             GMM2GradPhase<false, true>();
         }
     } else {
-        if (params_.tilingData->transW) {
+        if (TransposedWeights()) {
             GMM2GradPhase<true, false>();
         } else {
             GMM2GradPhase<false, false>();
@@ -2908,13 +2916,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             }
         }
         if (useGmDataGrad) {
-            if (params_.tilingData->transW) {
+            if (TransposedWeights()) {
                 GMM1GradPhase<true, true>();
             } else {
                 GMM1GradPhase<false, true>();
             }
         } else {
-            if (params_.tilingData->transW) {
+            if (TransposedWeights()) {
                 GMM1GradPhase<true, false>();
             } else {
                 GMM1GradPhase<false, false>();
@@ -2951,7 +2959,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             // Replica E8's dW2/dW1 start ~800 us earlier; publishes sharedDxDone for AIV0 P5.
             MegaMoeSharedBF16::RunDeferredSharedDx(params_.tilingData->shared, bwWs_.ptrSharedSync, timer_);
         }
-        if (params_.tilingData->transW) {
+        if (TransposedWeights()) {
             GMM1DWPhase<true>();
         } else {
             GMM1DWPhase<false>();
@@ -2967,7 +2975,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         }
 
         if (!useGmDataGrad) {
-            if (params_.tilingData->transW) {
+            if (TransposedWeights()) {
                 GMM2DWPhase<true>();
             } else {
                 GMM2DWPhase<false>();

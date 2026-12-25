@@ -783,6 +783,9 @@ template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Process()
 {
     using namespace MegaMoeBF16Impl;
+#ifdef DEEPEP_MEGAMOE_BF16_DEV
+    ProcessWithSaveMode<kSaveBf16, true>();
+#else
     const bool transW = params_.tilingData->transW;
     switch (params_.tilingData->savedGateUpMode) {
         case kSaveNone:
@@ -807,6 +810,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Process()
             }
             break;
     }
+#endif
 }
 
 template <typename TopkWeightT>

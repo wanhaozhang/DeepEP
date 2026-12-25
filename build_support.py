@@ -398,7 +398,7 @@ def deepjit_headers():
 
 def megamoe_build_mode(env, enabled):
     mode = env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full")
-    choices = ("full", "train", "w8a8_train", "bf16_train", "flexbal_train", "flexbal_dev")
+    choices = ("full", "train", "w8a8_train", "bf16_train", "bf16_dev", "flexbal_train", "flexbal_dev")
     if mode not in choices:
         raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE must be one of " + ", ".join(choices))
     if not enabled and mode != "full":
@@ -419,7 +419,7 @@ def build_configuration(environment=None):
         raise RuntimeError("MegaMoE build options accept ON or OFF only")
     megamoe_enabled = megamoe == "ON"
     build_mode = megamoe_build_mode(env, megamoe_enabled)
-    if build_mode in ("flexbal_train", "flexbal_dev") and not enabled("DEEPEP_MEGAMOE_UDMA", env):
+    if build_mode in ("bf16_dev", "flexbal_train", "flexbal_dev") and not enabled("DEEPEP_MEGAMOE_UDMA", env):
         raise RuntimeError(f"{build_mode} requires DEEPEP_MEGAMOE_UDMA=ON")
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")

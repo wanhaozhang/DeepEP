@@ -110,10 +110,12 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ke
         mega_moe_bf16_backward<float><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
             training_saved_state, dispatch_output, backward_workspace, nullptr, physical_map, balance_offset, home_experts, tiling);
+#ifndef DEEPEP_MEGAMOE_BF16_DEV
     } else {
         mega_moe_bf16_backward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
             training_saved_state, dispatch_output, backward_workspace, nullptr, physical_map, balance_offset, home_experts, tiling);
+#endif
     }
 }
 
@@ -131,9 +133,11 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_backward_ti
         mega_moe_bf16_backward<float><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
             training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset, home_experts, tiling);
+#ifndef DEEPEP_MEGAMOE_BF16_DEV
     } else {
         mega_moe_bf16_backward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
             training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset, home_experts, tiling);
+#endif
     }
 }

@@ -38,7 +38,7 @@ def _extension():
 
 
 def build_mode() -> str:
-    """Return the installed MegaMoE build mode (full, train, w8a8_train, bf16_train, flexbal_train or flexbal_dev)."""
+    """Return the installed MegaMoE build mode (full, train, w8a8_train, bf16_train, bf16_dev, flexbal_train or flexbal_dev)."""
     # Wheels predating selective builds always shipped all three capabilities.
     return getattr(_extension(), "build_mode", "full")
 
@@ -48,7 +48,7 @@ def _check_build_mode(bf16_training: bool, w8a8_training: bool) -> None:
     if mode == "full":
         return
     if bf16_training:
-        if mode in ("train", "bf16_train"):
+        if mode in ("train", "bf16_train", "bf16_dev"):
             return
         feature = "BF16 training"
     elif w8a8_training:

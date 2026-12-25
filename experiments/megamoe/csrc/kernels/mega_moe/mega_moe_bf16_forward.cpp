@@ -132,10 +132,12 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_ker
         mega_moe_bf16_forward<float><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
             dispatch_output, forward_transient_workspace, nullptr, replica_descriptor, tiling);
+#ifndef DEEPEP_MEGAMOE_BF16_DEV
     } else {
         mega_moe_bf16_forward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
             dispatch_output, forward_transient_workspace, nullptr, replica_descriptor, tiling);
+#endif
     }
 }
 
@@ -151,9 +153,11 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_bf16_forward_tim
         mega_moe_bf16_forward<float><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
             dispatch_output, forward_transient_workspace, timer, replica_descriptor, tiling);
+#ifndef DEEPEP_MEGAMOE_BF16_DEV
     } else {
         mega_moe_bf16_forward<bfloat16_t><<<block_dim, nullptr, stream>>>(
             context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
             dispatch_output, forward_transient_workspace, timer, replica_descriptor, tiling);
+#endif
     }
 }

@@ -349,6 +349,9 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       udma_stages_(udma_stages),
       udma_qps_(udma_qps)
 {
+#ifdef DEEPEP_MEGAMOE_BF16_DEV
+    TORCH_CHECK(weight_before_gmm2 && udma_stages == 31U, "bf16_dev requires training with all UDMA stages");
+#endif
     TORCH_CHECK(udma_stages <= 31U && (!udma_stages || (weight_before_gmm2 && udma_qps > 0U)),
                 "invalid BF16 training transport");
 #ifndef DEEPEP_MEGAMOE_UDMA
@@ -383,6 +386,9 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
                        double limit, const std::string& save_type, bool fp32_p)
 {
     TORCH_CHECK(address_ != 0, "BF16 Plan has been closed");
+#ifdef DEEPEP_MEGAMOE_BF16_DEV
+    TORCH_CHECK(fp32_p && save_type == "bf16", "bf16_dev requires FP32 probabilities and BF16 saved Gate/Up");
+#endif
     MegaMoeBf16TilingData tiling{};
     static_assert(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 || DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 1,
                   "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
@@ -422,6 +428,9 @@ MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, i
                                               int64_t max_recv, double limit, const std::string& mode,
                                               uint32_t weight_type, bool trans_w)
 {
+#ifdef DEEPEP_MEGAMOE_BF16_DEV
+    TORCH_CHECK(trans_w, "bf16_dev requires canonical BF16 weights");
+#endif
     if (!workspace_.defined() || tiling_.m != m || tiling_.k != k || tiling_.n != n || tiling_.topK != topk ||
         tiling_.expertPerRank != experts || tiling_.maxOutputSize != max_recv ||
         tiling_.topkWeightType != weight_type || tiling_.savedGateUpMode != SaveMode(mode) ||
