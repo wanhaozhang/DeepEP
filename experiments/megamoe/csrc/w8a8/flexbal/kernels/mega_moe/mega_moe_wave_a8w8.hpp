@@ -936,10 +936,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         return ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
     };
     MegaMoeBalance::ForwardReplicaWindow window{home};
-    const uint32_t shortNode = MegaMoeBalance::ForwardReplicaShortNode(
+    const auto localOwners = MegaMoeBalance::ForwardReplicaOwners(
         MegaMoeFlexTrain::kOnly || MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexDirectRows),
-        worldSize_, rankId_, tokenDispatchConfig_.ranksPerNode, home, physicalSlots, k_,
-        params_.tilingData->hiddenDim / 2U);
+        worldSize_, rankId_, tokenDispatchConfig_.ranksPerNode, home, physicalSlots);
     const auto submit = [&](uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
         SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
     };
@@ -959,7 +958,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     };
     const auto advanceReplica = [&](bool beforeDispatch, const ExpertTokenPosition& end) __aicore__ {
         window.Advance(beforeDispatch, end.expertIdx, end.tokenIndexInExpert, physicalSlots,
-                       params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire, shortNode);
+                       params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire, localOwners);
     };
     // Use the all-slot schedule when the weight lanes cannot support a window.
     ForwardCombinePendingPeers replicaPeers{};

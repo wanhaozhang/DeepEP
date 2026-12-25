@@ -100,14 +100,20 @@ struct ForwardReplicaPrefixes {
     }
 };
 
-// Limit the policy to fused EP32 200B with eight ranks per node and eight
-// homes per rank. Every weight QP must use the same cuts for ForwardReplicaSlice.
-MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaShortNode(
+// Each logical node owns ranksPerNode * home global experts. Pass
+// the local interval to every weight QP so issue ranges stay identical.
+struct ForwardReplicaLocal {
+    uint32_t first, count;
+};
+
+MEGAMOE_REPLICA_WINDOW_HD constexpr ForwardReplicaLocal ForwardReplicaOwners(
     bool fused, uint32_t world, uint32_t rank, uint32_t ranksPerNode, uint32_t home,
-    uint32_t slots, uint32_t hidden, uint32_t ffn)
+    uint32_t slots)
 {
-    return fused && world == 32U && ranksPerNode == 8U && home == 8U && slots == 16U &&
-           hidden == 3584U && ffn == 1792U ? rank / 8U : UINT32_MAX;
+    if (!fused || !home || slots <= home || !ranksPerNode || world <= ranksPerNode ||
+        world % ranksPerNode || rank >= world)
+        return {0U, 0U};
+    return {(rank / ranksPerNode) * ranksPerNode * home, ranksPerNode * home};
 }
 
 // Private to one AIV1 weight QP. Only one (slot, projection) can be in
@@ -137,7 +143,7 @@ struct ForwardReplicaWindow {
     MEGAMOE_REPLICA_WINDOW_HD inline void Advance(bool beforeDispatch, uint32_t endSlot, uint32_t endRow,
                                                   uint32_t slots, uint32_t ffn, uint32_t hidden,
                                                   Lookup lookup, Submit submit, Retire retire,
-                                                  uint32_t shortNode = UINT32_MAX)
+                                                  ForwardReplicaLocal owners = {0U, 0U})
     {
         while (slot < slots) {
             if (expert < 0) {
@@ -168,12 +174,12 @@ struct ForwardReplicaWindow {
                 continue;
             }
 
-            // At H=2F, a W1 stripe includes Gate and Up, so two W1 stripes
-            // and eight W2 stripes carry equal data and scale bytes.
-            // Halve both lookahead payloads for a same-node owner. The
-            // required tail above still completes in the consuming wave.
-            const bool local = static_cast<uint32_t>(expert) / (8U * 8U) == shortNode;
-            const uint32_t step = (matrix ? 4U : 1U) * (local ? 1U : 2U) * kForwardReplicaStripe;
+            // A W1 stripe covers Gate and Up. Keep the W2 lookahead
+            // proportional to their combined bytes, capped at eight stripes.
+            const bool local = static_cast<uint32_t>(expert) - owners.first < owners.count;
+            const uint32_t ratio = (2U * hidden + ffn - 1U) / ffn;
+            const uint32_t units = matrix ? (ratio < 4U ? ratio : 4U) : 1U;
+            const uint32_t step = units * (local ? 1U : 2U) * kForwardReplicaStripe;
             const uint32_t end = rows - issued < step ? rows : issued + step;
             submit(slot, expert, matrix, issued, end);
             issued = end;
