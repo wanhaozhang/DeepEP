@@ -155,7 +155,104 @@ __aicore__ inline void WaitWeight(GM_ADDR address, uint32_t matrix, uint32_t slo
         while (AscendC::ReadGmByPassDCache(descriptor.Ready(matrix, slot, worker)) < static_cast<int32_t>(stripe + 1)) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
+}
+
+// Shared worker slice & 2-slot UB ping-pong transfer for OwnerPush and CopyService.
+// Both sender and receiver compute the exact same contiguous 32B-aligned worker slice
+// per stripe half so per-worker InboxReady remains race-free without cross-core barriers.
+struct StripeSlice {
+    uint64_t begin;
+    uint64_t count;
+};
+
+__aicore__ inline StripeSlice WorkerStripeSlice(uint64_t halfElements, uint32_t worker, uint32_t workers)
+{
+    const uint64_t blocks = (halfElements + 15ULL) / 16ULL;
+    const uint64_t base = blocks / workers;
+    const uint64_t extra = blocks % workers;
+    const uint64_t firstBlock = uint64_t(worker) * base + (worker < extra ? worker : extra);
+    const uint64_t numBlocks = base + (worker < extra ? 1ULL : 0ULL);
+    const uint64_t begin = firstBlock * 16ULL;
+    if (begin >= halfElements || numBlocks == 0ULL) return {halfElements, 0ULL};
+    const uint64_t end = begin + numBlocks * 16ULL;
+    return {begin, (end < halfElements ? end : halfElements) - begin};
+}
+
+__aicore__ inline uint32_t PingPongSlotElements(uint32_t hidden, uint32_t world, uint32_t physical)
+{
+    const uint32_t ubBase = static_cast<uint32_t>(CopyUbBase(hidden));
+    const uint32_t ubEnd = MegaMoeBF16Impl::Wave::MetadataUbBase(world, physical);
+    if (ubEnd <= ubBase) return 0U;
+    const uint32_t availBytes = ubEnd - ubBase;
+    const uint32_t halfElements = ((availBytes / 2U) / static_cast<uint32_t>(sizeof(bfloat16_t))) & ~15U;
+    constexpr uint32_t kMaxPingElements = 32768U;  // 64 KiB per slot (2 x 64 KiB = 128 KiB)
+    return halfElements > kMaxPingElements ? kMaxPingElements : halfElements;
+}
+
+// Uses EVENT_ID4 / EVENT_ID5 (unused on Forward AIV1) and drains completely before returning.
+__aicore__ inline void CopyStripePingPong(GM_ADDR dstBase, GM_ADDR srcBase, uint64_t planeElements,
+                                          uint64_t stripeOffset, uint64_t halfElements, uint32_t halves,
+                                          uint32_t worker, uint32_t workers, uint32_t hidden, uint32_t world,
+                                          uint32_t physical, bool localSource)
+{
+    const StripeSlice slice = WorkerStripeSlice(halfElements, worker, workers);
+    if (slice.count == 0ULL) return;
+    AscendC::GlobalTensor<bfloat16_t> input, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(srcBase));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dstBase));
+    input.SetL2CacheHint(localSource ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
+    output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    const uint32_t ubBase = static_cast<uint32_t>(CopyUbBase(hidden));
+    const uint32_t pingElements = PingPongSlotElements(hidden, world, physical);
+    if (pingElements >= 1024U) {
+        AscendC::LocalTensor<bfloat16_t> slots[2] = {
+            AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::VECIN, ubBase, pingElements),
+            AscendC::LocalTensor<bfloat16_t>(
+                AscendC::TPosition::VECIN, ubBase + pingElements * static_cast<uint32_t>(sizeof(bfloat16_t)),
+                pingElements),
+        };
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+        uint32_t slot = 0U;
+        for (uint32_t half = 0U; half < halves; ++half) {
+            const uint64_t baseOff = uint64_t(half) * planeElements + stripeOffset + slice.begin;
+            for (uint64_t pos = 0ULL; pos < slice.count; pos += pingElements, slot ^= 1U) {
+                const uint32_t count = static_cast<uint32_t>(
+                    slice.count - pos < pingElements ? (slice.count - pos) : pingElements);
+                const auto ev = slot ? EVENT_ID5 : EVENT_ID4;
+                AscendC::DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(bfloat16_t)), 0U, 0U, 0U};
+                AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
+                AscendC::DataCopyPad(slots[slot], input[baseOff + pos], cp, pad);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(ev);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(ev);
+                AscendC::DataCopyPad(output[baseOff + pos], slots[slot], cp);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
+            }
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+    } else {
+        AscendC::LocalTensor<bfloat16_t> scratch{AscendC::TPosition::VECIN, ubBase, kCopyElements};
+        for (uint32_t half = 0U; half < halves; ++half) {
+            const uint64_t baseOff = uint64_t(half) * planeElements + stripeOffset + slice.begin;
+            for (uint64_t pos = 0ULL; pos < slice.count; pos += kCopyElements) {
+                const uint32_t count = static_cast<uint32_t>(
+                    slice.count - pos < kCopyElements ? (slice.count - pos) : kCopyElements);
+                AscendC::DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(bfloat16_t)), 0U, 0U, 0U};
+                AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
+                AscendC::DataCopyPad(scratch, input[baseOff + pos], cp, pad);
+                AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
+                AscendC::DataCopyPad(output[baseOff + pos], scratch, cp);
+                AscendC::SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+            }
+        }
+    }
+    AscendC::SyncFunc<AscendC::HardEvent::MTE3_S>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // AIV1 writes directly from canonical owner weights to a symmetric inbox at
@@ -166,7 +263,7 @@ public:
     __aicore__ inline OwnerPush(GM_ADDR address, GM_ADDR localWindow, uint32_t rank, uint32_t world, uint32_t worker,
                                 uint32_t hidden, uint32_t ffn, uint64_t w1, uint64_t w2,
                                 MegaMoeTrainTimerDevice* timer)
-        : desc_(address), worker_(worker), hidden_(hidden), ffn_(ffn), timer_(timer)
+        : desc_(address), world_(world), worker_(worker), hidden_(hidden), ffn_(ffn), timer_(timer)
     {
         weights_[0] = w1;
         weights_[1] = w2;
@@ -184,6 +281,7 @@ public:
     }
 
     __aicore__ inline bool Pending() const { return count_ && matrix_ < 2; }
+    __aicore__ inline bool PendingW1() const { return count_ && matrix_ == 0; }
 
     __aicore__ inline bool Step(GM_ADDR const* windows)
     {
@@ -197,23 +295,15 @@ public:
         MegaMoeTrainTimerPassiveScope capture(timer_, matrix_ ? MegaMoeTrainTimer::AIV_OWNER_W2_PUSH :
             MegaMoeTrainTimer::AIV_OWNER_W1_PUSH, desc_.home + slot, 0, 1, column, 1, kStripeColumns,
             cursor.Depth(), cursor.Width(), 0, peer);
-        AscendC::GlobalTensor<bfloat16_t> input, output;
-        input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(weights_[matrix_]) + uint64_t(expert) * elements);
-        output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(windows[peer] + desc_.baseOffset +
-                               desc_.weightOffset[matrix_]) + uint64_t(slot) * elements);
-        input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        AscendC::LocalTensor<bfloat16_t> scratch{
-            AscendC::TPosition::VECIN, static_cast<uint32_t>(CopyUbBase(hidden_)), kCopyElements};
-        while (cursor.Count()) {
-            AscendC::DataCopy(scratch, input[cursor.Offset()], cursor.Count());
-            AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
-            AscendC::DataCopy(output[cursor.Offset()], scratch, cursor.Count());
-            AscendC::SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
-            cursor.AdvanceChunk();
-        }
-        AscendC::SyncFunc<AscendC::HardEvent::MTE3_S>();
+        GM_ADDR srcBase = reinterpret_cast<GM_ADDR>(weights_[matrix_]) +
+                          uint64_t(expert) * elements * sizeof(bfloat16_t);
+        GM_ADDR dstBase = windows[peer] + desc_.baseOffset + desc_.weightOffset[matrix_] +
+                          uint64_t(slot) * elements * sizeof(bfloat16_t);
+        CopyStripePingPong(dstBase, srcBase, cursor.Plane(), uint64_t(stripe_) * kStripeColumns * cursor.Depth(),
+                           cursor.HalfElements(), matrix_ ? 1U : 2U, worker_, desc_.workers, hidden_, world_,
+                           desc_.physical, true);
         AscendC::WriteGmByPassDCache(desc_.InboxReady(windows[peer], matrix_, slot, worker_), int32_t(stripe_ + 1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         // First Gate+Up stripe at every destination before the second stripe;
         // W2 is not on the first replica Gate/Up dependency chain.
         if (++index_ == count_) {
@@ -227,7 +317,7 @@ public:
     }
 private:
     Descriptor desc_;
-    uint32_t worker_, hidden_, ffn_;
+    uint32_t world_, worker_, hidden_, ffn_;
     MegaMoeTrainTimerDevice* timer_;
     uint64_t weights_[2];
     // The owner-push path is selected by the online MoonEP planner.
@@ -238,13 +328,14 @@ private:
 // Every AIV1 worker has its own cursor and 64-byte completion line. No service
 // step waits for another core, an AIC, or an activation/slot credit. This is
 // essential when the first rotated Wave is a replica or the X ring is full.
-// AIV1 services W1, AIV0 services W2. Each producer line is a monotonic
-// stripe watermark. W1 publishes a stripe only after both Gate and Up retire.
+// AIV1 services W1 and W2. Each producer line is a monotonic stripe watermark.
+// W1 publishes a stripe only after both Gate and Up retire.
 class CopyService {
 public:
     __aicore__ inline CopyService(GM_ADDR address, uint32_t rank, uint32_t hidden, uint32_t ffn,
-                                  uint32_t worker, uint32_t firstExpert, uint32_t matrix, MegaMoeTrainTimerDevice* timer)
-        : descriptor_(address), rank_(rank), hidden_(hidden), worker_(worker), timer_(timer),
+                                  uint32_t worker, uint32_t firstExpert, uint32_t matrix,
+                                  MegaMoeTrainTimerDevice* timer, uint32_t world = MegaMoeBalance::kMaxWorld)
+        : descriptor_(address), rank_(rank), world_(world), hidden_(hidden), worker_(worker), timer_(timer),
           cursor_(descriptor_.physical, firstExpert, worker, descriptor_.workers, hidden, ffn, matrix)
     {
     }
@@ -276,64 +367,39 @@ public:
                 peerWindows[rank_], matrix, slot - descriptor_.home, worker_)) < static_cast<int32_t>(cursor_.stripe + 1)) {
             return false;  // The caller can dispatch, push or release credits meanwhile.
         }
+        if (pushed) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         const auto stage = matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
         const uint32_t stripeStart = cursor_.stripe * kStripeColumns;
-        if (timer_ != nullptr && timer_->Enabled() && cursor_.chunk == worker_) {
-            timer_->SetSlice(slot, 0, 1);
-            timer_->SetTaskShape(1, kStripeColumns, 0, cursor_.Depth(), cursor_.Width());
-            timer_->SetTaskContext(-1, 0);
-            stripeTimer_ = timer_->BeginPassiveInterval(stage, stripeStart, kStripeColumns);
-        }
-        if (cursor_.Count() != 0U) {
-            const uint32_t count = cursor_.Count();
-            const uint32_t source = static_cast<uint32_t>(logical) / descriptor_.home;
-            const uint32_t expert = static_cast<uint32_t>(logical) % descriptor_.home;
-            AscendC::GlobalTensor<bfloat16_t> input, output;
+        const uint32_t source = static_cast<uint32_t>(logical) / descriptor_.home;
+        const uint32_t expert = static_cast<uint32_t>(logical) % descriptor_.home;
+        {
+            MegaMoeTrainTimerPassiveScope stripeScope(timer_, stage, slot, 0, 1, stripeStart, 1, kStripeColumns,
+                                                      cursor_.Depth(), cursor_.Width(), 0, source);
             GM_ADDR sourceBase =
                 (!pushed && descriptor_.peerHomeWeights != nullptr)
                     ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
                           descriptor_.peerHomeWeights + static_cast<uint64_t>(matrix) * MegaMoeBalance::kMaxWorld + source))
                     : (peerWindows[pushed ? rank_ : source] + descriptor_.baseOffset + descriptor_.weightOffset[matrix]);
-            input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sourceBase) +
-                                  uint64_t(pushed ? slot - descriptor_.home : expert) * elements + cursor_.Offset());
-            output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(matrix == 0U ? weight1 : weight2) +
-                                   uint64_t(slot - replicaWeightOffset) * elements + cursor_.Offset());
-            input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            AscendC::LocalTensor<bfloat16_t> scratch{
-                AscendC::TPosition::VECIN, static_cast<uint32_t>(CopyUbBase(hidden_)), kCopyElements};
-            const auto copyStage = matrix ? MegaMoeTrainTimer::AIV_W2_FIRST_STRIPE_COPY
-                                          : MegaMoeTrainTimer::AIV_W1_FIRST_STRIPE_COPY;
-            // Record exact DMA intervals for the first stripe; later stripes
-            // retain their first-copy-to-ready envelope and task coordinates.
-            MegaMoeTrainTimerPassiveScope copy(timer_, copyStage, slot, 0, cursor_.stripe == 0 ? count : 0U,
-                                               stripeStart, 1, kStripeColumns, cursor_.Depth(), cursor_.Width(), 0, source);
-            AscendC::DataCopy(scratch, input, count);
-            AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
-            AscendC::DataCopy(output, scratch, count);
-            // Publish only after the actual destination writes have retired.
-            AscendC::SyncFunc<AscendC::HardEvent::MTE3_S>();
-            cursor_.AdvanceChunk();
+            GM_ADDR srcSlot = sourceBase + uint64_t(pushed ? slot - descriptor_.home : expert) * elements * sizeof(bfloat16_t);
+            GM_ADDR dstSlot = (matrix == 0U ? weight1 : weight2) +
+                              uint64_t(slot - replicaWeightOffset) * elements * sizeof(bfloat16_t);
+            CopyStripePingPong(dstSlot, srcSlot, cursor_.Plane(),
+                               uint64_t(cursor_.stripe) * kStripeColumns * cursor_.Depth(), cursor_.HalfElements(),
+                               matrix ? 1U : 2U, worker_, descriptor_.workers, hidden_, world_, descriptor_.physical,
+                               pushed || source == rank_);
+            AscendC::WriteGmByPassDCache(descriptor_.Ready(matrix, slot, worker_),
+                                         static_cast<int32_t>(cursor_.stripe + 1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
-        if (cursor_.Count() == 0U) {
-            // Include workers with no chunks: every consumer waits for exactly
-            // descriptor.workers producer lines, with no collective barrier.
-            AscendC::WriteGmByPassDCache(descriptor_.Ready(matrix, slot, worker_), static_cast<int32_t>(cursor_.stripe + 1));
-            if (timer_ != nullptr && stripeTimer_ >= 0) {
-                timer_->EndPassiveInterval(stage, stripeTimer_);
-                stripeTimer_ = -1;
-            }
-            cursor_.AdvanceStripe();
-        }
+        cursor_.AdvanceStripe();
         return true;
     }
 
 private:
     Descriptor descriptor_;
-    uint32_t rank_, hidden_, worker_;
+    uint32_t rank_, world_, hidden_, worker_;
     MegaMoeTrainTimerDevice* timer_;
     CopyCursor cursor_;
-    int stripeTimer_ = -1;
 };
 
 #ifdef DEEPEP_MEGAMOE_UDMA

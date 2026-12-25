@@ -1457,9 +1457,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaveRange priorInput = first;
             const bool stagedRing = scratch_.slotRows && params_.tilingData->forwardSchedule == 1U;
             MegaMoeReplicaForward::CopyService replicaCopies(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_);
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 0, timer_, worldSize_);
             MegaMoeReplicaForward::CopyService downWeights(
-                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_);
+                params_.replicaDescriptor, rankId_, k_, f, blockIdx_, waveFirst_.expert, 1, timer_, worldSize_);
             MegaMoeReplicaForward::OwnerPush push(params_.replicaDescriptor, bf16WinRankAddr[rankId_], rankId_, worldSize_, blockIdx_,
                 k_, f, params_.tilingData->homeWeights[0], params_.tilingData->homeWeights[1], timer_);
             const auto weightWorkers = ForwardReplicaWeightWorkers();
@@ -1481,12 +1481,19 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 if (weightWorkers != 0U)
                     return asyncWeights.Step(bf16WinRankAddr[rankId_], params_.bGmAddr, params_.b2GmAddr);
 #endif
-                const bool advanced = push.Step(bf16WinRankAddr);
+                bool advanced = push.Step(bf16WinRankAddr);
+                // When a heavy donor has multiple replica W1 targets, push an extra W1 stripe
+                // per wave iteration (polled safely between steps) so W1 arrives before AIC reaches replicas.
+                if (advanced && push.PendingW1()) {
+                    PollDownCompletion();
+                    push.Step(bf16WinRankAddr);
+                }
                 return replicaCopies.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
                                           params_.tilingData->replicaWeightOffset) ||
                        downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
                                         params_.tilingData->replicaWeightOffset) || advanced;
             };
+            if (params_.tilingData->shared.w1 || weightWorkers != 0U) progressWeights();
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);

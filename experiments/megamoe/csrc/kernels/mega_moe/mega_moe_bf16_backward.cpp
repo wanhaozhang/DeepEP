@@ -49,7 +49,13 @@ __mix__(1, 2) __global__ __aicore__
     const bool useGmDataGrad = MegaMoeBF16Impl::UseGmForBackwardDataGrad(tilingData.savedGateUpMode);
     const bool deferredSharedGrads = overlapNoReplayDuringShared && useGmDataGrad;
     const bool decoupledBeforeProcess = overlapNoReplayDuringShared && !useGmDataGrad;
-    const bool w2PreRestored = hasShared && hasInKernelRestore && !deferredSharedGrads;
+    // In saved-mode fused shared+replay (useGmDataGrad && !isSaveNone), defer replica
+    // W2 prefetch to Process()'s dynamic W2PanelStepper instead of blocking all 32 AICs
+    // behind a synchronous 64-AIV RestoreReplicasDuringShared() inside MegaMoeSharedBF16::Backward.
+    const bool deferReplayW2ToStepper =
+        publishDyDuringShared && hasInKernelRestore && useGmDataGrad && !isSaveNone &&
+        tilingData.expertPerRank <= 64U;
+    const bool w2PreRestored = hasShared && hasInKernelRestore && !deferredSharedGrads && !deferReplayW2ToStepper;
     const bool w1PreRestored = hasShared && hasInKernelRestore && isSaveNone;
     if (deferredSharedGrads) {
         MegaMoeSharedBF16::BackwardPipelinedEntry(tilingData.shared, op.SharedSyncAddr(), &timer);
@@ -64,7 +70,7 @@ __mix__(1, 2) __global__ __aicore__
             [&]() __aicore__ {
                 if (publishDyDuringShared) {
                     op.FetchReplayAndPublishDy();
-                    if (hasInKernelRestore) {
+                    if (hasInKernelRestore && !deferReplayW2ToStepper) {
                         op.RestoreReplicasDuringShared(isSaveNone ? MegaMoeBackwardRestore::RestoreStage::kBoth
                                                                   : MegaMoeBackwardRestore::RestoreStage::kW2Only);
                     }

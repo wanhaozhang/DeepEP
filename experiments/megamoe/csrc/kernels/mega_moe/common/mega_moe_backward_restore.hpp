@@ -18,7 +18,10 @@
 namespace MegaMoeBackwardRestore {
 
 constexpr uint32_t kPanelRows = 256U;
-constexpr uint32_t kCopyElements = MegaMoeBalance::kCopyElements;  // 4096 BF16 = 8 KiB
+constexpr uint32_t kCopyElements = MegaMoeBalance::kCopyElements;  // 4096 BF16 = 8 KiB (AIV1 safe fallback)
+constexpr uint32_t kLargeCopyElements = 32768U;                    // 32768 BF16 = 64 KiB ([0, 128 KiB) outside P2)
+constexpr uint32_t kHighLargeCopyElements = 28672U;                // 28672 BF16 = 56 KiB ([128 KiB, 240 KiB), above UseDxRing)
+constexpr uint32_t kHighLargeUbOffset = 128U * 1024U;              // Above l0cOutUbFirst/Second [0, 128 KiB)
 constexpr uint32_t kCopyUbOffset = 224U * 1024U;                   // [224 KiB, 240 KiB)
 constexpr uint32_t kLineInts = MegaMoeBalance::kReadyLineInts;     // 16 int32 = 64 B
 
@@ -43,20 +46,47 @@ MEGAMOE_BWD_RESTORE_HD constexpr uint64_t ReadyBufferBytes(uint32_t replicas, ui
 
 #if defined(__NPU_DEVICE__)
 
-// Two high-UB 8 KiB ping-pong slots at [224 KiB, 240 KiB). Uses EVENT_ID4/5
-// exclusively during P0-B on AIV1 and drains completely before P1 SwiGLUGrad.
+enum class CopyUbRegion : uint32_t {
+    kSmallHigh = 0U,  // [224 KiB, 240 KiB): 2x8 KiB (legacy AIV1 during P0-B)
+    kLowLarge = 1U,   // [0, 128 KiB): 2x64 KiB (P0 W2PanelStepper / shared all-AIV, disjoint from StageUb [192 KiB, 248 KiB))
+    kHighLarge = 2U,  // [128 KiB, 240 KiB): 2x56 KiB (P2 W1 restore on AIV0, disjoint from UseDxRing l0cOutUb [0, 128 KiB))
+};
+
+// Two-slot UB ping-pong using EVENT_ID4/5.
 struct CopyPingPong {
     AscendC::LocalTensor<bfloat16_t> b0;
     AscendC::LocalTensor<bfloat16_t> b1;
+    uint32_t chunkElements = kCopyElements;
     bool pending[2] = {false, false};
     uint32_t next = 0U;
 
-    __aicore__ inline CopyPingPong()
-        : b0(AscendC::TPosition::VECCALC, kCopyUbOffset, kCopyElements),
-          b1(AscendC::TPosition::VECCALC, kCopyUbOffset + kCopyElements * sizeof(bfloat16_t), kCopyElements)
+    __aicore__ inline static constexpr uint32_t RegionOffset(CopyUbRegion region)
+    {
+        return (region == CopyUbRegion::kLowLarge)
+                   ? 0U
+                   : ((region == CopyUbRegion::kHighLarge) ? kHighLargeUbOffset : kCopyUbOffset);
+    }
+
+    __aicore__ inline static constexpr uint32_t RegionChunkElements(CopyUbRegion region)
+    {
+        return (region == CopyUbRegion::kLowLarge)
+                   ? kLargeCopyElements
+                   : ((region == CopyUbRegion::kHighLarge) ? kHighLargeCopyElements : kCopyElements);
+    }
+
+    __aicore__ inline explicit CopyPingPong(CopyUbRegion region = CopyUbRegion::kSmallHigh)
+        : b0(AscendC::TPosition::VECCALC, RegionOffset(region), RegionChunkElements(region)),
+          b1(AscendC::TPosition::VECCALC,
+             RegionOffset(region) + RegionChunkElements(region) * sizeof(bfloat16_t),
+             RegionChunkElements(region)),
+          chunkElements(RegionChunkElements(region))
     {
         static_assert(kCopyUbOffset + 2U * kCopyElements * sizeof(bfloat16_t) <= 248U * 1024U,
                       "backward restore copy UB exceeds 248 KiB budget");
+        static_assert(2U * kLargeCopyElements * sizeof(bfloat16_t) <= 192U * 1024U,
+                      "low large backward restore UB overlaps StageUb [192 KiB, 248 KiB)");
+        static_assert(kHighLargeUbOffset + 2U * kHighLargeCopyElements * sizeof(bfloat16_t) <= 248U * 1024U,
+                      "high large backward restore UB exceeds 248 KiB budget");
     }
 
     __aicore__ inline static AscendC::TEventID Event(uint32_t slot) { return slot ? EVENT_ID5 : EVENT_ID4; }
@@ -155,7 +185,14 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
         auto* peerWeights = reinterpret_cast<__gm__ uint64_t*>(peerHomeWeights);
 
         const uint32_t stageCount = (stageMode == RestoreStage::kBoth) ? 2U : 1U;
-        CopyPingPong copy;
+        // On AIV0 during P2 (kW1Only), AIC may already Fixpipe dX tiles into AIV0's
+        // l0cOutUbFirst/Second [0, 128 KiB) when UseDxRing() is active; keep AIV0 W1 restore
+        // strictly in [128 KiB, 240 KiB) (kHighLarge). All-AIV before P1 owns [0, 128 KiB).
+        const CopyUbRegion ubRegion = allAiv
+                                          ? CopyUbRegion::kLowLarge
+                                          : ((targetSubBlock == 0) ? CopyUbRegion::kHighLarge : CopyUbRegion::kSmallHigh);
+        CopyPingPong copy(ubRegion);
+        const uint64_t chunkSize = copy.chunkElements;
         for (uint32_t stage = 0U; stage < stageCount; ++stage) {
             const uint32_t projection = (stageMode == RestoreStage::kW2Only)
                                             ? 1U
@@ -194,11 +231,11 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                             static_cast<uint32_t>(rowWidth));
                         if (active) {
                             const uint64_t elements = rows * rowWidth;
-                            const uint64_t chunks = (elements + kCopyElements - 1U) / kCopyElements;
+                            const uint64_t chunks = (elements + chunkSize - 1U) / chunkSize;
                             for (uint64_t chunk = worker; chunk < chunks; chunk += workers) {
-                                const uint64_t begin = chunk * kCopyElements;
+                                const uint64_t begin = chunk * chunkSize;
                                 const uint32_t count = static_cast<uint32_t>(
-                                    (elements - begin < kCopyElements) ? (elements - begin) : kCopyElements);
+                                    (elements - begin < chunkSize) ? (elements - begin) : chunkSize);
                                 const uint64_t offset = firstRow * rowWidth + begin;
                                 const uint64_t srcBytes = (static_cast<uint64_t>(expert) * plane + offset) * sizeof(bfloat16_t);
                                 const uint64_t dstBytes = (dstSlot * plane + offset) * sizeof(bfloat16_t);
@@ -209,6 +246,7 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                         AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         if (!allAiv) {
                             AscendC::WriteGmByPassDCache(
                                 PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
@@ -293,7 +331,8 @@ struct W2PanelStepper {
     {
         if constexpr (g_coreType == AscendC::AIV) {
             if (!Pending() || maxPanels == 0U) return;
-            CopyPingPong copy;
+            CopyPingPong copy(CopyUbRegion::kLowLarge);
+            const uint64_t chunkSize = copy.chunkElements;
             uint32_t done = 0U;
             while (slot < replicas && done < maxPanels) {
                 const uint32_t physSlot = home + slot;
@@ -318,11 +357,11 @@ struct W2PanelStepper {
                             static_cast<uint32_t>(firstRow), static_cast<uint32_t>(rows), panel, kPanelRows, ffn);
                         if (active) {
                             const uint64_t elements = rows * ffn;
-                            const uint64_t chunks = (elements + kCopyElements - 1U) / kCopyElements;
+                            const uint64_t chunks = (elements + chunkSize - 1U) / chunkSize;
                             for (uint64_t chunk = worker; chunk < chunks; chunk += workers) {
-                                const uint64_t begin = chunk * kCopyElements;
+                                const uint64_t begin = chunk * chunkSize;
                                 const uint32_t count = static_cast<uint32_t>(
-                                    (elements - begin < kCopyElements) ? (elements - begin) : kCopyElements);
+                                    (elements - begin < chunkSize) ? (elements - begin) : chunkSize);
                                 const uint64_t offset = firstRow * ffn + begin;
                                 const uint64_t srcBytes = (static_cast<uint64_t>(expert) * plane + offset) * sizeof(bfloat16_t);
                                 const uint64_t dstBytes = (dstSlot * plane + offset) * sizeof(bfloat16_t);
@@ -333,6 +372,7 @@ struct W2PanelStepper {
                         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                         AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         AscendC::WriteGmByPassDCache(
                             PanelFlag(readyBase, slot, 1U, panel, w1Panels, w2Panels, worker, workers), 1);
                     }

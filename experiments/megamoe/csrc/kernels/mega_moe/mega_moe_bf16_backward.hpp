@@ -2300,8 +2300,10 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
     GlobalTensor<QuantOutType> x;
     x.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(savedState_.ptrA));
     auto scratch = StageUb(MegaMoeImpl::kCopyBufferBytes).template ReinterpretCast<uint8_t>();
+    const bool allAivReplay =
+        !Hy4Pipe() && !(params_.tilingData->udmaStages & MegaMoeTransport::BackwardRedispatch);
     int32_t ping = 0;
-    if (subBlockIdx_ == 0) {
+    if (subBlockIdx_ == 0 || allAivReplay) {
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
@@ -2316,6 +2318,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
             const auto part = GetBalancedTokenRange((limit < rows ? limit : rows) - begin,
                                                    job % dispatchBlockNumPerEP_, dispatchBlockNumPerEP_);
             if (part.count == 0) continue;
+            if (allAivReplay) {
+                const auto sub = GetBalancedTokenRange(part.count, subBlockIdx_, 2U);
+                if (sub.count == 0) continue;
+                const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start + sub.start;
+                const uint64_t target = cumMRows_ + begin + part.start + sub.start;
+                CopyDispatchedGradRows(x[target * k_], src, sourceRow, sub.count, ping,
+                                       MegaMoeTransport::BackwardRedispatch);
+                continue;
+            }
             const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start;
             const uint64_t target = cumMRows_ + begin + part.start;
             if (subBlockIdx_ == 0) {
@@ -2378,9 +2389,35 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
         }
         cumMRows_ += rows;
     }
-    if (subBlockIdx_ == 0) {
+    if (subBlockIdx_ == 0 || allAivReplay) {
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+    if (allAivReplay) {
+        cumMRows_ = 0;
+        for (uint32_t e = 0; e < expertPerRank_; ++e) {
+            if (!UpdateGroupParams(e)) continue;
+            const uint32_t rows = Get<M_VALUE>(problemShape_);
+            for (uint32_t job = blockIdx_; job < worldSize_ * dispatchBlockNumPerEP_; job += blockNum_) {
+                const uint32_t src = job / dispatchBlockNumPerEP_;
+                const uint32_t begin = src ? prefix.Get((src - 1) * expertPerRank_ + e) : 0U;
+                if (begin >= rows) continue;
+                const uint32_t limit = src + 1 == worldSize_ ? rows : prefix.Get(src * expertPerRank_ + e);
+                const auto part = GetBalancedTokenRange((limit < rows ? limit : rows) - begin,
+                                                       job % dispatchBlockNumPerEP_, dispatchBlockNumPerEP_);
+                if (part.count == 0) continue;
+                const auto sub = GetBalancedTokenRange(part.count, subBlockIdx_, 2U);
+                if (sub.count == 0) continue;
+                const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start + sub.start;
+                const uint64_t target = cumMRows_ + begin + part.start + sub.start;
+                const auto weights =
+                    GetRankWinAddrWithOffset(bf16WinRankAddr, src, peer.ptrRoutedTopkWeights - peer.ptrBase);
+                CopyContiguous(savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
+                               weights + uint64_t(sourceRow) * sizeof(TopkWeightT),
+                               uint64_t(sub.count) * sizeof(TopkWeightT), 0, 1, scratch);
+            }
+            cumMRows_ += rows;
+        }
     }
     cumMRows_ = 0;
 }

@@ -44,15 +44,37 @@ __aicore__ inline void Store(LocalTensor<bfloat16_t> scratch, GM_ADDR destinatio
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
 }
 
+constexpr uint32_t kPingCopyElements = 32768U;  // 64 KiB per ping-pong slot (2 x 64 KiB = 128 KiB UB)
+
 __aicore__ inline void Copy(LocalTensor<bfloat16_t> scratch, GM_ADDR source, GM_ADDR destination,
-                             uint64_t elements, uint32_t lane, uint32_t workers)
+                             uint64_t elements, uint32_t lane, uint32_t workers, bool localSource = true)
 {
-    for (uint64_t begin = uint64_t(lane) * kCopyElements; begin < elements;
-         begin += uint64_t(workers) * kCopyElements) {
-        const uint32_t count = elements - begin < kCopyElements ? elements - begin : kCopyElements;
-        Load(scratch, source + begin * 2, count);
-        Store(scratch, destination + begin * 2, count);
+    GlobalTensor<bfloat16_t> input, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(source));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(destination));
+    input.SetL2CacheHint(localSource ? CacheMode::CACHE_MODE_NORMAL : CacheMode::CACHE_MODE_DISABLE);
+    output.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    uint32_t slot = 0U;
+    for (uint64_t begin = uint64_t(lane) * kPingCopyElements; begin < elements;
+         begin += uint64_t(workers) * kPingCopyElements, slot ^= 1U) {
+        const uint32_t count =
+            elements - begin < kPingCopyElements ? static_cast<uint32_t>(elements - begin) : kPingCopyElements;
+        const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+        auto buf = scratch[slot * kPingCopyElements];
+        DataCopyExtParams cp{1U, count * uint32_t(sizeof(bfloat16_t)), 0U, 0U, 0U};
+        DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
+        WaitFlag<HardEvent::MTE3_MTE2>(ev);
+        DataCopyPad(buf, input[begin], cp, pad);
+        SetFlag<HardEvent::MTE2_MTE3>(ev);
+        WaitFlag<HardEvent::MTE2_MTE3>(ev);
+        DataCopyPad(output[begin], buf, cp);
+        SetFlag<HardEvent::MTE3_MTE2>(ev);
     }
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    PipeBarrier<PIPE_ALL>();
 }
 
 __aicore__ inline void Reduce(LocalTensor<bfloat16_t> scratch, LocalTensor<float> temporary,
@@ -130,7 +152,8 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         barrier();
         TPipe pipe;
         TBuf<TPosition::VECCALC> b, t, a;
-        pipe.InitBuffer(b, kCopyElements * 2);
+        // Reserve 2 x 64 KiB = 128 KiB for ping-pong Copy(); Reduce() still uses first kCopyElements + t/a (160 KiB <= 248 KiB).
+        pipe.InitBuffer(b, 2U * kPingCopyElements * sizeof(bfloat16_t));
         pipe.InitBuffer(t, kCopyElements * 4);
         pipe.InitBuffer(a, kCopyElements * 4);
         auto scratch = b.Get<bfloat16_t>();
@@ -190,9 +213,9 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
                 const uint64_t dstW1 = uint64_t(slot) * layout.weight1Elements * 2;
                 const uint64_t dstW2 = uint64_t(slot) * layout.weight2Elements * 2;
                 Copy(scratch, regions[owner] + layout.weight1Offset + srcW1, output1 + dstW1,
-                     layout.weight1Elements, lane, workers);
+                     layout.weight1Elements, lane, workers, false);
                 Copy(scratch, regions[owner] + layout.weight2Offset + srcW2, output2 + dstW2,
-                     layout.weight2Elements, lane, workers);
+                     layout.weight2Elements, lane, workers, false);
             }
             // No rank can overwrite its SHMEM home mirror until all peers finish pulling.
             barrier();
