@@ -49,3 +49,28 @@ def test_original_abis_keep_their_plan(monkeypatch, mma, training):
 def test_reject_non_boolean_selection():
     with pytest.raises(TypeError, match="flexbal"):
         api.SymmBuffer(mma_type="fp8xfp8", need_grad=True, flexbal=1)
+
+
+def test_flexbal_uses_its_own_plan_and_shared_runtime(monkeypatch):
+    from deep_ep_experimental.megamoe._flexbal import api as flex
+
+    monkeypatch.setattr(flex.SymmBuffer, "__init__", lambda *a, **kw: None)
+    monkeypatch.setattr(flex.SymmBuffer, "__del__", lambda _: None)
+    buf = api.SymmBuffer(object(), 64, 512, 6, 4096, 2048, mma_type="fp8xfp8", need_grad=True, flexbal=True)
+    assert type(buf) is flex.SymmBuffer
+    assert isinstance(buf, api.SymmBuffer)
+    assert buf._training_api is flex
+    assert flex._MegaRuntime is api._MegaRuntime
+    op = Mock()
+    monkeypatch.setattr(flex, "mega_moe", op)
+    api.mega_moe(None, None, None, None, None, buf)
+    assert op.call_args.args[5] is buf
+
+
+def test_prepared_weight_types_shared_between_variants():
+    pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe._flexbal import _w8a8 as flex
+    from deep_ep_experimental.megamoe._native import _w8a8 as plain
+
+    assert flex.PreparedW8A8Weight is plain.PreparedW8A8Weight
+    assert flex.PreparedSharedW8A8Weights is plain.PreparedSharedW8A8Weights

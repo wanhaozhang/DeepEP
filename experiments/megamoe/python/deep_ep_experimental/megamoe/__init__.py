@@ -4,7 +4,7 @@
 """Ascend MegaMoE Beta. No framework import or device initialization on import."""
 
 from .api import SymmBuffer, bf16_mega_moe, build_mode, fp8_fp4_mega_moe, mega_moe, transform_weights_for_mega_moe
-from .api import prepare_w8a8_weights, prepare_shared_w8a8_weights
+from .api import prepare_w8a8_weights, prepare_shared_w8a8_weights, prepare_quantized_w8a8_weights, register_w8a8_weights
 from deep_ep._store import StoreGroup
 
 
@@ -12,7 +12,9 @@ def __getattr__(name):
     # Keep NumPy planning optional for ordinary BF16/quantized imports.
     from importlib import import_module
 
-    if name in (
+    if name == "FlexBalTrain":
+        module = "._flexbal.flexbal"
+    elif name in (
         "BalancedBF16Buffer", "balanced_bf16_mega_moe", "fast_bf16_mega_moe",
         "allocate_vmm_weight", "vmm_granularity",
     ):
@@ -29,6 +31,9 @@ def __getattr__(name):
 __all__ = [
     "prepare_w8a8_weights",
     "prepare_shared_w8a8_weights",
+    "prepare_quantized_w8a8_weights",
+    "register_w8a8_weights",
+    "FlexBalTrain",
     "SymmBuffer",
     "BalancedBF16Buffer",
     "balanced_bf16_mega_moe",

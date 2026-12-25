@@ -255,10 +255,10 @@ def test_megamoe_build_keeps_strict_sdk_validation(tmp_path, fault, monkeypatch)
         )
 
 
-@pytest.mark.parametrize("missing", [None, "_native_C.fake.so", "libmegamoe_w8a8_native.so"])
+@pytest.mark.parametrize("missing", [None, "_native_C.fake.so", "libmegamoe_w8a8_native.so", "_flexbal/api.py", "libmegamoe_w8a8_flexbal.so"])
 def test_training_wheel_requires_complete_variant_pairs(tmp_path, missing):
     validate = load(ROOT / "scripts/validate_package.py")
-    path = wheel(tmp_path, True, True, variants=("native",), omit=missing)
+    path = wheel(tmp_path, True, True, variants=("native", "flexbal"), omit=missing)
     if missing is None:
         assert validate.inspect_wheel(path)["megamoe"]["build_mode"] == "full"
     else:

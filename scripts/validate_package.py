@@ -149,6 +149,8 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             variants = []
             if mode in ("full", "train", "w8a8_train"):
                 variants.append("native")
+            if mode in ("full", "train", "w8a8_train", "flexbal_train", "flexbal_dev"):
+                variants.append("flexbal")
             for variant in variants:
                 prefix = component + f"_{variant}_C."
                 matches = [n for n in libraries if n.startswith(prefix)]

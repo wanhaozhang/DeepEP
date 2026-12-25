@@ -51,6 +51,12 @@ function(megamoe_w8a8_variant variant)
     set(host "${src}/bindings.cpp" "${src}/forward.cpp" "${src}/backward.cpp" "${src}/plan_quantized.cpp")
     set(symbols mega_moe_w8a8_training_forward mega_moe_w8a8_training_forward_do
         mega_moe_w8a8_backward mega_moe_w8a8_backward_do)
+    if(variant STREQUAL "flexbal")
+        list(APPEND entries mega_moe_balance moonep_rank)
+        list(APPEND host "${src}/balance.cpp")
+        list(APPEND symbols mega_moe_moonep_placement moonep_placement_do mega_moe_moonep_rank
+            moonep_rank_budget_do mega_moe_stage_mx_replica stage_mx_replica_do)
+    endif()
     set(definitions)
     foreach(symbol IN LISTS symbols)
         list(APPEND definitions "${symbol}=${variant}_${symbol}")

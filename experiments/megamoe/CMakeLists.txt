@@ -117,10 +117,10 @@ endfunction()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/W8A8.cmake")
 if(NOT DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "bf16_train")
-    if(DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_")
-        message(FATAL_ERROR "FlexBal training is not enabled in this build")
+    if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_")
+        megamoe_w8a8_variant(native)
     endif()
-    megamoe_w8a8_variant(native)
+    megamoe_w8a8_variant(flexbal)
 endif()
 
 set(build_inference 0)

@@ -357,7 +357,7 @@ class SymmBuffer:
             if mma_type == "fp8xfp8" and kwargs.get("need_grad") is True:
                 # Resolve once, before plan construction. The two device ABIs are independent.
                 if flexbal:
-                    raise ValueError("This build does not include FlexBal W8A8")
+                    from ._flexbal import api
                 else:
                     from ._native import api
 
@@ -835,6 +835,18 @@ def prepare_w8a8_weights(*args, **kwargs):
             kwargs.pop("sym_buffer")
         return owner._training_api.prepare_w8a8_weights(*args, **kwargs)
     from ._native.api import prepare_w8a8_weights as prepare
+
+    return prepare(*args, **kwargs)
+
+
+def register_w8a8_weights(*args, **kwargs):
+    from ._flexbal.api import register_w8a8_weights as register
+
+    return register(*args, **kwargs)
+
+
+def prepare_quantized_w8a8_weights(*args, **kwargs):
+    from ._flexbal.api import prepare_quantized_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
