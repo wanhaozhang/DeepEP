@@ -2382,16 +2382,32 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
+    // A fixed worker per source serializes a concentrated route. Partition
+    // the packed expert rows, then intersect each band with the saved peer
+    // prefixes. Each lane retains its physical QP and the same target rows.
+    const auto& tiling = *params_.tilingData;
+    const bool stripeReplay = tiling.shared.w1 && savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16 &&
+                              !allAivReplay && tiling.dispatchRanksPerNode && worldSize_ > tiling.dispatchRanksPerNode &&
+                              worldSize_ <= blockNum_;
     for (uint32_t e = 0; e < expertPerRank_; ++e) {
         if (!UpdateGroupParams(e)) continue;
         const uint32_t rows = Get<M_VALUE>(problemShape_);
-        for (uint32_t job = blockIdx_; job < worldSize_ * dispatchBlockNumPerEP_; job += blockNum_) {
-            const uint32_t src = job / dispatchBlockNumPerEP_;
+        const auto band = GetBalancedTokenRange(rows, (blockIdx_ + e) % blockNum_, blockNum_);
+        const uint32_t jobs = stripeReplay ? worldSize_ : worldSize_ * dispatchBlockNumPerEP_;
+        for (uint32_t job = stripeReplay ? 0U : blockIdx_; job < jobs; job += stripeReplay ? 1U : blockNum_) {
+            const uint32_t src = stripeReplay ? job : job / dispatchBlockNumPerEP_;
             const uint32_t begin = src ? prefix.Get((src - 1) * expertPerRank_ + e) : 0U;
-            if (begin >= rows) continue;
+            if (begin >= rows || (stripeReplay && begin >= band.start + band.count)) break;
             const uint32_t limit = src + 1 == worldSize_ ? rows : prefix.Get(src * expertPerRank_ + e);
-            const auto part = GetBalancedTokenRange((limit < rows ? limit : rows) - begin,
-                                                   job % dispatchBlockNumPerEP_, dispatchBlockNumPerEP_);
+            const uint32_t end = limit < rows ? limit : rows;
+            auto part = GetBalancedTokenRange(end - begin, job % dispatchBlockNumPerEP_, dispatchBlockNumPerEP_);
+            if (stripeReplay) {
+                if (end <= band.start) continue;
+                const uint32_t lo = begin > band.start ? begin : band.start;
+                const uint32_t hi = end < band.start + band.count ? end : band.start + band.count;
+                part.start = lo - begin;
+                part.count = hi - lo;
+            }
             if (part.count == 0) continue;
             if (allAivReplay) {
                 const auto sub = GetBalancedTokenRange(part.count, subBlockIdx_, 2U);
@@ -2405,20 +2421,27 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
             const uint32_t sourceRow = preSumBeforeRankWorkSpace_(src * expertPerRank_ + e) + part.start;
             const uint64_t target = cumMRows_ + begin + part.start;
             if (subBlockIdx_ == 0) {
+#ifdef DEEPEP_MEGAMOE_UDMA
+                const bool remote = src != rankId_ && (tiling.udmaStages & MegaMoeTransport::BackwardRedispatch);
+                const bool paired = remote && !Hy4Pipe() && Bf16DispatchPairFits(part.count, Bf16Route::kIndexBatch);
+                const auto requestWeights = [&]() __aicore__ {
+                    const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
+                                                              tiling.dispatchRanksPerNode, blockNum_);
+                    aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+                        savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
+                        peer.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT), nullptr,
+                        part.count * sizeof(TopkWeightT), src, qp);
+                    if (!paired && !Hy4Pipe()) aclshmemx_udma_qp_quiet(src, qp);
+                };
+                // One short X batch can drain p on the same queue.
+                if (paired) requestWeights();
+#endif
                 if (!Hy4Pipe()) {
                     CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping,
                                            MegaMoeTransport::BackwardRedispatch);
                 }
 #ifdef DEEPEP_MEGAMOE_UDMA
-                if (src != rankId_ && (params_.tilingData->udmaStages & MegaMoeTransport::BackwardRedispatch)) {
-                    const auto qp = TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
-                                                              params_.tilingData->dispatchRanksPerNode, blockNum_);
-                    aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
-                        savedState_.ptrDispatchedTopkWeights + target * sizeof(TopkWeightT),
-                        peer.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT), nullptr,
-                        part.count * sizeof(TopkWeightT), src, qp);
-                    if (!Hy4Pipe()) aclshmemx_udma_qp_quiet(src, qp);
-                }
+                if (remote && !paired) requestWeights();
 #endif
                 if (Hy4Pipe()) {
                     CopyDispatchedGradRows(x[target * k_], src, sourceRow, part.count, ping,
