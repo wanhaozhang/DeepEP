@@ -41,7 +41,6 @@ constexpr int32_t kPrefetchSimtMaxThreads = 1024;
 constexpr int32_t kPrefetchSimtItemsPerThread = 32;
 constexpr int32_t kRouteHistogramTileElems = 4096;
 constexpr int32_t kTpeReduceExpertsPerCore = 64;
-constexpr int32_t kOwnerReduceTotalBytes = 32;
 constexpr int32_t kTpeReduceRegRowBytes =
     kTpeReduceExpertsPerCore * kInt32Bytes;
 constexpr int32_t kSourceDupPackTinyChunkGroups = 16;
@@ -64,7 +63,7 @@ static_assert(kDstSimtContextBytes % 32 == 0);
 static_assert((kRouteHistogramTileElems * kInt32Bytes) % 32 == 0);
 static_assert(
     kRouteHistogramTileElems * kInt32Bytes < kPlanningUbSizeBytes);
-static_assert(kOwnerReduceTotalBytes % 32 == 0);
+static_assert(MegaMoeBalance::kMaxWorld * kTpeReduceRegRowBytes + 32 <= kPlanningUbSizeBytes);
 static_assert(kTpeReduceRegRowBytes == 256);
 static_assert(
     kTpeReduceRegRowBytes + kMaxPlanningRanks * 32 <=
@@ -881,6 +880,13 @@ __aicore__ inline void CleanInvalidDataCache() {
     __asm__ __volatile__("");
 }
 
+// Complete the cache operation before other cores can consume the GM rows
+// through MTE2. Writers fence after VF completion and before the join.
+__aicore__ inline void CleanAndFencePlannerCache() {
+    CleanInvalidDataCache();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+}
+
 __aicore__ inline void StoreContiguousGmThroughUb(
     AscendC::GlobalTensor<int32_t>& gm,
     AscendC::LocalTensor<int32_t>& ub,
@@ -1230,17 +1236,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         const int32_t reduce_row_bytes = ((reduce_tile_elems * kInt32Bytes + 31) / 32) * 32;
         const int32_t reduce_row_elems = reduce_row_bytes / kInt32Bytes;
         const int32_t reduce_matrix_bytes = R * reduce_row_bytes;
-        // Host selects the tile after reserving the tile total and maximum
-        // per-core balance output, keeping all three regions disjoint.
+        // The tile total follows the aligned owner matrix.
         AscendC::LocalTensor<int32_t> tpe_owner_matrix_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(0);
         AscendC::LocalTensor<int32_t> tile_total_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(
                 static_cast<uint32_t>(reduce_matrix_bytes));
-        AscendC::LocalTensor<int32_t> balance_out_ub =
-            resource.ubBuf.template GetBufferByByte<int32_t>(
-                static_cast<uint32_t>(
-                    reduce_matrix_bytes + kOwnerReduceTotalBytes));
 
         const int32_t owners_per_core = R / core_num;
         const int32_t owner_tail_cores = R - owners_per_core * core_num;
@@ -1296,12 +1297,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
-            const int32_t owner_local = owner - owner_begin;
-            balance_out_ub.SetValue(owner_local, total - N);
+            // Adjacent owners share a 32-byte GM block. Avoid concurrent
+            // short MTE3 stores to different words of that block.
+            AscendC::WriteGmByPassDCache<int32_t>(balance_gm.GetPhyAddr(owner), total - N);
         }
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-        StoreContiguousGmThroughUb(balance_gm, balance_out_ub, owner_begin, owner_assigned);
+        if (owner_assigned > 0) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     RANK_STAMP(OWNER_LOAD);
     AscendC::SyncAll<true>();
@@ -1727,6 +1727,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 expert_base,
                 static_cast<int32_t>(cumsum_thread_count));
         }
+        if (core_idx < ownerCores && core_idx < R) {
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            CleanAndFencePlannerCache();
+        }
     }
     RANK_STAMP(EXPERT_ALLOC);
     AscendC::SyncAll<true>();
@@ -1798,6 +1803,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
                 asc_vf_call<BuildAllocCumsumSimt>(dim3(256), (__ubuf__ int32_t*)segment.GetPhyAddr(),
                     reinterpret_cast<__gm__ int32_t*>(alloc_cumsum), R, epn, 8, first, 256);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                CleanAndFencePlannerCache();
             }
         }
         AscendC::SyncAll<true>();
@@ -1880,8 +1888,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         if (status < 0) placementFailure = status;
         WriteGmByPassDCache(base + ws.status + (capture ? MegaMoeBalance::kRankTimerInts : 0) + d, status);
     }
-    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-    CleanInvalidDataCache();
+    CleanAndFencePlannerCache();
     RANK_STAMP(REPLICA_MAP);
     // Destination mapping uses lanes [0,R). Give independent source quotas
     // to the remaining AIVs so they can execute while mapping is still running.
@@ -1947,6 +1954,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         }
     }
+    if (useSourceQuota) CleanAndFencePlannerCache();
     RANK_STAMP(SOURCE_QUOTA);
     const bool token_prepare = !matrix_plan.parallel || core_idx >= matrix_plan.token_begin;
     int source_begin = tpe_begin, source_end = tpe_end;
@@ -2293,11 +2301,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                     static_cast<uint32_t>(
                         dst_layout.gm_simt_topk_offset));
 
-            // alloc_cumsum and expert_offsets are produced by multiple cores.
-            // The preceding SyncAll joins those producers, while this fence
-            // makes their GM stores visible before SIMT starts direct loads.
-            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-            CleanInvalidDataCache();
+            // Drop stale reader lines after the join before direct SIMT loads.
+            CleanAndFencePlannerCache();
 
             for (int32_t base = begin; base < end;
                  base += kFillTileElems) {
