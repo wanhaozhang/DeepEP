@@ -606,12 +606,14 @@ class SymmBuffer:
                         planner_mode={"device_v4": 1, "owner_cost": 2}.get(flexbal_planner, 0),
                         locality_quota=flexbal_locality_quota,
                         has_shared=num_shared_experts > 0,
+                        ranks_per_node=ranks_per_node,
                     )
                     self._v4_last_opts = (
                         {"device_v4": 1, "owner_cost": 2}.get(flexbal_planner, 0),
                         flexbal_locality_quota,
                         True,
                         num_shared_experts > 0,
+                        ranks_per_node,
                     )
                 else:
                     self._balance.enable_rank_planner()

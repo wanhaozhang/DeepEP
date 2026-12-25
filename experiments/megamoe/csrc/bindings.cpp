@@ -113,14 +113,17 @@ PYBIND11_MODULE(_C, module)
              py::arg("replica_slots"))
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
              py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
-             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
+             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true,
+             py::arg("ranks_per_node") = 8)
         .def("set_v4_options", &BalancePlan::set_v4_options,
-             py::arg("planner_mode"), py::arg("locality_quota"), py::arg("fp32_dw"), py::arg("has_shared"))
+             py::arg("planner_mode"), py::arg("locality_quota"), py::arg("fp32_dw"), py::arg("has_shared"),
+             py::arg("ranks_per_node") = 8)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
              py::arg("fixed_owner") = false, py::arg("planner_mode") = -1,
-             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
+             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true,
+             py::arg("ranks_per_node") = -1)
         .def("make_forward_descriptor", &BalancePlan::make_forward_descriptor,
              py::arg("mapping"), py::arg("ready"), py::arg("owner_push"),
              py::arg("staged_udma_pull"),

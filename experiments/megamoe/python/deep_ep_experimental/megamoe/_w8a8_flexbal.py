@@ -902,12 +902,14 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                     _, _, shared_planes, _, weights_ready = cached
             enqueue_weights = prepare_shared and shared_planes is None
             before_plan = caller.record_event() if enqueue_weights else None
+            ranks_per_node = getattr(buffer, "ranks_per_node", 8)
             if use_device_planner:
                 v4_opts = (
                     {"device_v4": 1, "owner_cost": 2}.get(planner_mode, 0),
                     use_locality,
                     weight_grad_dtype == torch.float32,
                     bool(shared),
+                    ranks_per_node,
                 )
                 if defer_plan:
                     if (planner_mode in ("device_v4", "owner_cost") or use_locality or getattr(buffer, "_v4_last_opts", None) is not None):
@@ -919,7 +921,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                         ids, physical, mapping, workspace, buffer.max_recv_tokens,
                         buffer.flexbal_proportional, fixed_owner=buffer.flexbal_fixed_owner,
                         planner_mode=v4_opts[0], locality_quota=v4_opts[1],
-                        fp32_dw=v4_opts[2], has_shared=v4_opts[3],
+                        fp32_dw=v4_opts[2], has_shared=v4_opts[3], ranks_per_node=v4_opts[4],
                     )
                 else:
                     buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
@@ -944,7 +946,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 )
                 cache_key = (
                     source_np.tobytes(), planner_mode, quota_mode, dw_str,
-                    buffer.flexbal_fixed_owner, bool(shared),
+                    buffer.flexbal_fixed_owner, bool(shared), ranks_per_node,
                 )
                 plan = buffer._host_plan_cache.get(cache_key)
                 if plan is None:
@@ -961,6 +963,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                             hidden=buffer.hidden, ffn=buffer.intermediate_hidden,
                             topk=ids.shape[1], dtype="w8a8", dw_dtype=dw_str,
                             has_shared=bool(shared), udma_replica_pull=True,
+                            ranks_per_node=ranks_per_node,
                             quota_mode=quota_mode,
                         )
                     if len(buffer._host_plan_cache) >= 32:

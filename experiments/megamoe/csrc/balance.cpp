@@ -24,7 +24,8 @@ extern "C" void moonep_rank_budget_do(uint32_t blocks, void* stream, uint8_t* id
                                int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner,
                                int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
                                int32_t active_ns, int32_t uncertainty_ns, int32_t homeBudget, int32_t planner_mode, bool locality_quota,
-                               int32_t hidden, int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared);
+                               int32_t hidden, int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared,
+                               int32_t ranks_per_node);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -137,7 +138,7 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
 #endif
 
 void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns, int32_t planner_mode,
-                                      bool locality_quota, bool fp32_dw, bool has_shared)
+                                      bool locality_quota, bool fp32_dw, bool has_shared, int32_t ranks_per_node)
 {
     CheckAlive();
     TORCH_CHECK(cost_ns.empty() || planner_mode == 0,
@@ -163,10 +164,12 @@ void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns, int32
     v4_locality_quota_ = locality_quota;
     v4_fp32_dw_ = fp32_dw;
     v4_has_shared_ = has_shared;
+    v4_ranks_per_node_ = ranks_per_node;
     rank_enabled_ = true;
 }
 
-void BalancePlan::set_v4_options(int32_t planner_mode, bool locality_quota, bool fp32_dw, bool has_shared)
+void BalancePlan::set_v4_options(int32_t planner_mode, bool locality_quota, bool fp32_dw, bool has_shared,
+                                 int32_t ranks_per_node)
 {
     CheckAlive();
     TORCH_CHECK(!placement_cost_ns_[0] || planner_mode == 0,
@@ -175,6 +178,7 @@ void BalancePlan::set_v4_options(int32_t planner_mode, bool locality_quota, bool
     v4_locality_quota_ = locality_quota;
     v4_fp32_dw_ = fp32_dw;
     v4_has_shared_ = has_shared;
+    v4_ranks_per_node_ = ranks_per_node;
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_outputs(torch::Tensor ids, bool capture)
@@ -203,7 +207,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_output
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
                             int64_t capacity, bool proportional, bool fixed_owner, int32_t planner_mode,
-                            bool locality_quota, bool fp32_dw, bool has_shared)
+                            bool locality_quota, bool fp32_dw, bool has_shared, int32_t ranks_per_node)
 {
     CheckAlive();
     CheckTensor(ids, 2, "logical IDs");
@@ -221,6 +225,8 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     const bool eff_locality_quota = use_stored ? v4_locality_quota_ : locality_quota;
     const bool eff_fp32_dw = use_stored ? v4_fp32_dw_ : fp32_dw;
     const bool eff_has_shared = use_stored ? v4_has_shared_ : has_shared;
+    const int32_t eff_ranks_per_node =
+        (use_stored || ranks_per_node < 0) ? v4_ranks_per_node_ : ranks_per_node;
     TORCH_CHECK(!fixed_owner || !placement_cost_ns_[0], "fixed owner and cost placement are mutually exclusive");
     TORCH_CHECK(!placement_cost_ns_[0] || eff_planner_mode == 0,
                 "cost placement and v4 placement are mutually exclusive");
@@ -240,7 +246,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                    placement_cost_ns_[0], placement_cost_ns_[1], placement_cost_ns_[2], placement_cost_ns_[3],
                    placement_cost_ns_[4], homeBudget, eff_planner_mode, eff_locality_quota,
                    static_cast<int32_t>(config_.hidden), static_cast<int32_t>(config_.ffn),
-                   static_cast<int32_t>(ids.size(1)), eff_fp32_dw, eff_has_shared);
+                   static_cast<int32_t>(ids.size(1)), eff_fp32_dw, eff_has_shared, eff_ranks_per_node);
 }
 
 void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
