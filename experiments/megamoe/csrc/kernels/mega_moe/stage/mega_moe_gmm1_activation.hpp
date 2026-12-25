@@ -69,7 +69,9 @@ __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t f
     if constexpr (IsWaveFlagGrained) {
         flagBase += static_cast<uint64_t>(flagSlotIdx) * INT_CACHELINE;
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     AscendC::AtomicAdd(flagBase, 1);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 __aicore__ inline void NotifyGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)

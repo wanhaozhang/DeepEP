@@ -89,11 +89,15 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
             static_assert(MegaMoeImpl::kSharedActivationRows % tileM == 0U);
             constexpr uint32_t groupRows = MegaMoeImpl::kSharedDownRows;
             const uint32_t first = i / groupRows;
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AtomicAdd(rowReady + first * MegaMoeImpl::INT_CACHELINE, int32_t(1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             if constexpr (WideM) {
                 static_assert(tileM == 2U * groupRows);
                 if (shape.m() > groupRows) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     AtomicAdd(rowReady + (first + 1U) * MegaMoeImpl::INT_CACHELINE, int32_t(1));
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
             }
         }
@@ -379,7 +383,9 @@ __aicore__ inline void BackwardPipelinedEntry(const SharedBF16Args& s, GM_ADDR s
             BackwardInputs(s, resource);
         }
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(aicDone, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     } else if (GetSubBlockIdx() == 1) {
         while (ReadGmByPassDCache(aicDone) < target) {
         }
@@ -389,7 +395,9 @@ __aicore__ inline void BackwardPipelinedEntry(const SharedBF16Args& s, GM_ADDR s
             Activation<true>(s, GetBlockIdx() / 2U, GetBlockNum());
         }
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(aiv1Done, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 }
 
@@ -409,7 +417,9 @@ __aicore__ inline void RunDeferredSharedDx(const SharedBF16Args& s, GM_ADDR shar
             BackwardSharedDx(s, resource);
         }
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(sharedDxDone, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 }
 
@@ -494,7 +504,9 @@ __aicore__ inline void BackwardDecoupled(const SharedBF16Args& s, GM_ADDR shared
             BackwardInputs(s, resource);
         }
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(aicDone, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         while (ReadGmByPassDCache(aiv1Done) < target) {
         }
         DataSyncBarrier<MemDsbT::ALL>();
@@ -514,7 +526,9 @@ __aicore__ inline void BackwardDecoupled(const SharedBF16Args& s, GM_ADDR shared
             Activation<true>(s, GetBlockIdx() / 2U, GetBlockNum());
         }
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(aiv1Done, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     Fence();
 }

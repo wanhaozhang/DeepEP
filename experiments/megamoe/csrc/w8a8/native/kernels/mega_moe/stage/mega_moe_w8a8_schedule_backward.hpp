@@ -135,7 +135,9 @@ __aicore__ inline void FusedTrain::PublishReplayRows(uint32_t expert, uint32_t f
         const uint32_t available = 256 - first % 256;
         const uint32_t rows = count < available ? count : available;
         auto* counter = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, first / 256));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::AtomicAdd(counter, static_cast<int32_t>(rows));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         first += rows;
         count -= rows;
     }
@@ -338,9 +340,11 @@ __aicore__ inline void FusedTrain::DispatchTiles()
                 if (timer_) timer_->SetWave(plan.WaveId(row));
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, first, count);
                 DispatchDy(e, first, count, ping, remote);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AscendC::AtomicAdd(
                     reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / plan.tileM)),
                     static_cast<int32_t>(count));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             };
             const auto transferBand = [&](uint32_t row, uint32_t first, uint32_t count, uint32_t member,
                                           uint32_t owners) __aicore__ {
@@ -518,7 +522,9 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
         const uint32_t count = grouped ? pendCnt : 1U;
         for (uint32_t i = 0; i < pendCnt; i += count) {
             auto* counters = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, pendTiles[i]));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::AtomicAdd(counters + 1, static_cast<int32_t>(count));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         pendCnt = 0;
     };
@@ -802,7 +808,11 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
         TokenQuantUb<64>(dUp, columns, a.zt, a.szt, 2 * a.ffn, e, row, col + a.ffn, rows, columns);
     }
     SyncFunc<HardEvent::MTE3_S>();
-    if (DzStripes()) AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
+    if (DzStripes()) {
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+    }
 }
 
 __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
@@ -1277,7 +1287,9 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
                                             rows, job % cols, 256, 256, 0, 0, 0x4120);
         gemm.Run(params, job, row, job % cols);
         SyncFunc<HardEvent::FIX_S>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     PipeBarrier<PIPE_ALL>();
 }
@@ -1316,7 +1328,9 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs(bool senderQuant)
             }
         }
         SyncFunc<HardEvent::MTE3_S>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::AtomicAdd(dz + group * MegaMoeImpl::INT_CACHELINE, 1);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     if (s.mxDy.data) {
         // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
@@ -1613,7 +1627,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     // Release each completed tile after FIX so the first row
                     // need not wait for this core's remaining row tiles.
                     SyncFunc<HardEvent::FIX_S>();
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
             }
             ComputeStreamedSharedGradients(&persistentGemm, senderQuant);

@@ -318,9 +318,12 @@ __aicore__ inline void GMM2GradStagedWave(
                 } else {
                     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
                 }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AscendC::AtomicAdd(pendingSlot0 + 1, int32_t(1));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 if (pendingSlot1 != nullptr) {
                     AscendC::AtomicAdd(pendingSlot1 + 1, int32_t(1));
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
                 pendingSlot0 = nullptr;
                 pendingSlot1 = nullptr;
@@ -577,7 +580,9 @@ __aicore__ inline void GMM2GradSwiGLUGradGM(
     if constexpr (g_coreType == AscendC::AIC) {
         // Retire Fixpipe writes before publishing readiness, including AICs with zero tiles.
         AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(dHpReadyFlag, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     startBlockIdx = (startBlockIdx + loops) % gmm2Params.blockNum;
 }
@@ -815,7 +820,9 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     }
     if constexpr (g_coreType == AscendC::AIC) {
         AscendC::PipeBarrier<PIPE_ALL>();  // Fixpipe GM writes before ready
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(dxReady, int32_t(1));    // also for zero-tile cores
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 
     } else if (mm.subBlockIdx == 0) {
         SyncFunc<AscendC::HardEvent::MTE3_S>();

@@ -1115,7 +1115,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchWaveTokensBackw
         }
         SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(bwFlagDispatch_ + expertIdx * INT_CACHELINE, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -1169,7 +1171,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchStagedBackward(
 #endif
         SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID2);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(ready.Slot(row), int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     });
     if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -1239,7 +1243,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::DispatchTokensBackward(
         // Complete MTE3 payload writes before publishing readiness on PIPE_S.
         SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd((__gm__ int32_t*)(bwFlagDispatch_ + expertIdx * INT_CACHELINE), int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -1457,7 +1463,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
             if (UseRecomputeDhpRows(ordinal)) {
                 SetFlag<HardEvent::FIX_S>(EVENT_ID0);
                 WaitFlag<HardEvent::FIX_S>(EVENT_ID0);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AtomicAdd(RecomputeReady(expertIdx), int32_t(1));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
         }
         ++ordinal;
@@ -1604,11 +1612,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                 // Idle AIVs must also publish completion after dZ/Hp/partial stores retire.
                 PipeBarrier<PIPE_ALL>();
                 if (UseStagedWave(nonemptyOrdinal) && (subBlockIdx_ == 1U || PairedReplicaRows(expertIdx))) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     AtomicAdd(reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + expertIdx * INT_CACHELINE + 1,
                               int32_t(1));
                 }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AtomicAdd(reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + expertIdx * INT_CACHELINE,
                           int32_t(1));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
         } else {
             GMM2GradSwiGLUGradDualAiv(gmm2Params, epilogueOp_, params_, problemShape_, gmmAddrInfo, startBlockIdx,
@@ -2948,8 +2959,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         // arrivals. save=none AICs consume bwFlagAiv1Ready_ at the P1 exit;
         // saved modes instead use per-expert dzReady before dW2/P2.
         PipeBarrier<PIPE_ALL>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd((__gm__ int32_t*)bwFlagAiv1Ready_, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd((__gm__ int32_t*)bwFlagHDone_, int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     // Reuse the published dispatch order for saved BF16. Earlier home
     // experts can run dW2 and dX while a late replica finishes SwiGLU.

@@ -2292,7 +2292,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunShar
         auto retirePending = [&]() __aicore__ {
             if (!hasPending) return;
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
+            DataSyncBarrier<MemDsbT::ALL>();
             hasPending = false;
         };
         for (uint32_t job = first + sharedPrefix_; job < end; job += step) {

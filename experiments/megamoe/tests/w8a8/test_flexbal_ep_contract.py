@@ -1,0 +1,137 @@
+"""Exercise the proportional routing oracle across the product EP range."""
+
+import numpy as np
+import pytest
+
+from deep_ep_experimental.megamoe._flexbal.balancing_plan import (
+    _proportional_source_quota,
+    plan_from_quota,
+    remap_physical_ids,
+)
+
+
+@pytest.mark.parametrize("ep", (2, 4, 8, 16, 32, 64, 128))
+def test_proportional_remap_conserves_tokens_with_hot_and_empty_experts(ep):
+    experts, tokens, topk = 256, 4096, 8
+    home = experts // ep
+    # Use a scalar hotspot shared by every rank. Routes remain unique within
+    # each token, and one logical expert has no routes anywhere.
+    rows = np.arange(tokens * (topk - 1)).reshape(tokens, topk - 1)
+    ids = np.empty((ep, tokens, topk), dtype=np.int32)
+    ids[:, :, 0] = 0
+    ids[:, :, 1:] = 1 + (rows + np.arange(ep)[:, None, None]) % (experts - 2)
+    source = np.stack([np.bincount(routes.ravel(), minlength=experts) for routes in ids])
+    destination = np.zeros((experts, ep), dtype=np.int64)
+    totals = source.sum(axis=0)
+    destination[np.arange(experts), np.arange(experts) // home] = totals
+    destination[0, 0] //= 2
+    destination[0, -1] = totals[0] - destination[0, 0]
+
+    copies = np.full((ep, min(home, 32)), -1, dtype=np.int32)
+    copies[-1, 0] = 0
+    quota = _proportional_source_quota(source, destination)
+    capacity = int(destination.sum(axis=0).max())
+    plan = plan_from_quota(source, copies, quota, home_experts=home, max_recv_tokens=capacity)
+
+    physical_to_logical = np.concatenate((np.arange(experts).reshape(ep, home), copies), axis=1).ravel()
+    received = np.zeros(ep * plan.physical_slots, dtype=np.int64)
+    for rank, routes in enumerate(ids):
+        physical = remap_physical_ids(plan, rank, routes)
+        np.testing.assert_array_equal(physical_to_logical[physical], routes)
+        received += np.bincount(physical.ravel(), minlength=received.size)
+    np.testing.assert_array_equal(received.reshape(ep, plan.physical_slots), plan.execution_counts)
+    np.testing.assert_array_equal(received.reshape(ep, plan.physical_slots).sum(axis=1), destination.sum(axis=0))
+    assert sum(received) == ep * tokens * topk
+    assert plan.contributors[-1] == ()
+
+    with pytest.raises(ValueError, match="capacity"):
+        plan_from_quota(source, copies, quota, home_experts=home, max_recv_tokens=capacity - 1)
+
+
+def test_cross_core_bypass_release_fences():
+    """Guard against removing DataSyncBarrier<MemDsbT::ALL>() around cross-core bypass flag releases."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "csrc" / "w8a8" / "flexbal" / "kernels" / "mega_moe"
+    common = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe"
+    checks = [
+        (
+            root / "mega_moe_wave_a8w8.hpp",
+            "void SetSharedFlag(SharedWaveFlag flag, uint32_t worker, int32_t value, bool fence = true)",
+            ("if (fence) DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_token_dispatch.hpp",
+            "WriteGmByPassDCache(countTableReady, static_cast<int32_t>(1));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "common" / "mega_moe_gradient_tiles.hpp",
+            "WriteGmByPassDCache(handoff->aiv0Done, OwnerReplyFor(share, handoff->fold));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "common" / "mega_moe_gradient_tiles.hpp",
+            "WriteGmByPassDCache(handoff->aiv0Done, int32_t(OwnerComplete));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_vector_backward.hpp",
+            "WriteGmByPassDCache(pair->mine, int32_t(next + OwnerDpTail::bias));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            common / "common" / "gmm2_aiv_completion.hpp",
+            "AscendC::WriteGmByPassDCache(submitted, sequence);",
+            ("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();",),
+            1,
+        ),
+        (
+            root / "mega_moe_w8a8_backward.hpp",
+            "AscendC::AtomicAdd(pending.dx, int32_t(1));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_schedule_backward.hpp",
+            "FlagAddress(DISPATCH_ROW_READY, e, row / plan.tileM)",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_schedule_backward.hpp",
+            "AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_requantize_backward.hpp",
+            "AscendC::AtomicAdd(line, static_cast<int32_t>(pendingCount));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_vector_backward.hpp",
+            "AscendC::AtomicAdd(HpStripeLine(e, col / 256U), static_cast<int32_t>(batch));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_gmm1_activation.hpp",
+            "AscendC::AtomicAdd(flagBase, 1);",
+            ("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();",),
+            2,
+        ),
+    ]
+    for path, anchor, needles, min_count in checks:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        hits = [i for i, line in enumerate(lines) if anchor in line]
+        assert len(hits) == 1, f"{path.name}: expected 1 anchor match for {anchor!r}, got {len(hits)}"
+        window = "\n".join(lines[max(0, hits[0] - 4) : min(len(lines), hits[0] + 6)])
+        total = sum(window.count(n) for n in needles)
+        assert total >= min_count, f"{path.name}: expected >= {min_count} DSB ALL fences around {anchor!r}"

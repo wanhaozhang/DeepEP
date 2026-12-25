@@ -1672,7 +1672,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 auto retirePending = [&]() __aicore__ {
                     if (!hasPending) return;
                     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     hasPending = false;
                 };
                 for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {

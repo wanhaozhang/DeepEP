@@ -85,7 +85,9 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
         mm(aa, bb, cc, shape);
         if constexpr (PublishRows) {
             MegaMoeImpl::SyncFuncStatic<HardEvent::FIX_S, EVENT_ID0>();
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AtomicAdd(rowReady + coord.m() * MegaMoeImpl::INT_CACHELINE, int32_t(1));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     }
     PipeBarrier<PIPE_ALL>();

@@ -119,7 +119,9 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
             MegaMoeTrainTimerPassiveScope published(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e,
                 localRow + base, batch, col, 128, 256, Rows(e), cols, 0x4276);
 #endif
+            DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(HpStripeLine(e, col / 256U), static_cast<int32_t>(batch));
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         QuantizeDzTokens(first, second, e, localRow + base, col, batch, cols, paired128, publishFeature);
         if (paired128) {

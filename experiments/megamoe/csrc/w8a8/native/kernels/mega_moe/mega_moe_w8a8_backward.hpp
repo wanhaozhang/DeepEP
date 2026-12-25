@@ -568,8 +568,9 @@ __aicore__ inline void FusedTrain::PublishDy()
             const uint32_t groups = a.shared.m / 256U;
             const uint32_t first = VCore() * groups / VCores();
             const uint32_t last = ((VCore() + 1U) * groups - 1U) / VCores();
-            DataSyncBarrier<MemDsbT::DDR>();
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             for (uint32_t g = first; g <= last; ++g) AscendC::AtomicAdd(SharedDyReady(g), 1);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX, a.replayRowBytes);
         return;
@@ -592,8 +593,9 @@ __aicore__ inline void FusedTrain::PublishSharedFeatures()
     if (s.recompute && !s.useRoutedQuantizedX)
         MegaMoeSharedBF16::QuantizeFeatures(s.x, s.mxX, s.m, s.h, VCore(), VCores());
     // One contribution per vector core, including workers without rows.
-    DataSyncBarrier<MemDsbT::DDR>();
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     AscendC::AtomicAdd(SharedDyReady(0), 1);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // A canonical interval may straddle peers; every row is addressed by its source token.

@@ -1204,7 +1204,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::DispatchWave(const WaveR
         // All workers retire each slice, including empty intersections.
         // Publish only after both X and p writes have completed.
         SyncFunc<HardEvent::MTE3_S>();
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AtomicAdd(waveDispatchReady_ + ReadySlot(expertBase, slice.expert, slice.row), int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 }
 
@@ -1566,8 +1568,10 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                         if (scratch_.slotRows && waveCount_ - sent > MegaMoeImpl::kWaveScratchSlots) {
                             // Each sender retires its last DMA before Dispatch can overwrite this slot.
                             SyncFunc<HardEvent::MTE3_S>();
+                            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                             AtomicAdd(waveReleased_ + (sent % MegaMoeImpl::kWaveScratchSlots) * INT_CACHELINE,
                                       int32_t(1));
+                            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         }
                     }
                     preferCombine = false;
@@ -1623,7 +1627,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             if (scratch_.slotRows && params_.tilingData->forwardSchedule == 1U) {
                 // All Hp tiles live in GM. GMM2 can now take ownership of the Dispatch slots.
                 SyncFunc<HardEvent::MTE3_S>();
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AtomicAdd(stagedInputDone_, int32_t(1));
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             }
             const auto& shared = params_.tilingData->shared;
             if (shared.w1) {
