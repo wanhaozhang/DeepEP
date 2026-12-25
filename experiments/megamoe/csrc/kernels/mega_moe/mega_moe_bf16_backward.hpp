@@ -844,10 +844,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::TopkGradBuffInit(TPipe*
                       Ops::Base::CeilAlign(BW_TOPK_ROUTE_BATCH_ROWS * static_cast<uint32_t>(sizeof(TopkWeightT)),
                                            static_cast<uint32_t>(ALIGN_32)));
     tPipe->InitBuffer(TopkGradPartialBuf_, BW_TOPK_PARTIAL_UB_BYTES);
-    if (params_.peerRowsGroups != 0U) {
-        const uint32_t prefixBytes = worldSize_ * expertPerRank_ * sizeof(int32_t);
-        tPipe->InitBuffer(TopkGradPeerPrefixBuf_, Ops::Base::CeilAlign(prefixBytes, static_cast<uint32_t>(ALIGN_32)));
-    }
+    const uint32_t prefixBytes = worldSize_ * expertPerRank_ * sizeof(int32_t);
+    tPipe->InitBuffer(TopkGradPeerPrefixBuf_, Ops::Base::CeilAlign(prefixBytes, static_cast<uint32_t>(ALIGN_32)));
 }
 
 template <typename TopkWeightT>
@@ -2164,16 +2162,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
     const int32_t batchCapacity = rowsByPartialUb < static_cast<int32_t>(BW_TOPK_ROUTE_BATCH_ROWS)
                                       ? rowsByPartialUb
                                       : static_cast<int32_t>(BW_TOPK_ROUTE_BATCH_ROWS);
-    // Coalesce four aligned writes per owner. Batch capacity still bounds UB use,
-    // and the row-local reduction visits partials in the original order.
-    constexpr uint32_t routeBlockBytes = 4U * ALIGN_32;
+    // Load the cumulative peer boundaries once. Group ownership in eight
+    // aligned blocks without changing the order of the row-local reduction.
+    constexpr uint32_t routeBlockBytes = 8U * ALIGN_32;
+    auto prefixUb = TopkGradPeerPrefixBuf_.Get<int32_t>();
+    const uint32_t prefixBytes = worldSize_ * expertPerRank_ * sizeof(int32_t);
+    DataCopyPad(prefixUb, cumsumInWorkSpace_, DataCopyExtParams{1U, prefixBytes, 0U, 0U, 0U},
+                DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+    SyncFunc<HardEvent::MTE2_S>();
     if (params_.peerRowsGroups != 0U) {
         using namespace MegaMoeBF16Impl::Wave;
-        auto prefixUb = TopkGradPeerPrefixBuf_.Get<int32_t>();
-        const uint32_t prefixBytes = worldSize_ * expertPerRank_ * sizeof(int32_t);
-        DataCopyPad(prefixUb, cumsumInWorkSpace_, DataCopyExtParams{1U, prefixBytes, 0U, 0U, 0U},
-                    DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
-        SyncFunc<HardEvent::MTE2_S>();
         const UbPeerPrefix prefix{prefixUb};
         constexpr uint32_t rowsPerBlock = routeBlockBytes / sizeof(TopkWeightT);
         for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
@@ -2224,7 +2222,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
         }
         int64_t rankRowBegin = 0;
         for (uint32_t dstRank = 0; dstRank < worldSize_; ++dstRank) {
-            int64_t rankRows = tokenPerExpertWin_(TokenPerExpertLayout(dstRank, rankId_, expert));
+            if (rankRowBegin >= expertRows) break;
+            int64_t rankRows = prefixUb.GetValue(dstRank * expertPerRank_ + expert) - rankRowBegin;
             if (rankRowBegin + rankRows > expertRows) {
                 rankRows = expertRows - rankRowBegin;
             }
