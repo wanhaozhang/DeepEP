@@ -1722,7 +1722,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
     epilogueDw1Expert_ = -1;
     bool hasPendingDx = false;
     uint32_t pendingDxExpert = 0;
-    uint32_t dxDoneCount = 0;
     int64_t pendingDxRows = 0;
     int64_t pendingDxRowBase = 0;
     int64_t epilogueDw1Rows = 0;
@@ -1835,11 +1834,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                         dxParams, params_, dxShape, dxAddr,
                         bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                         pendingDxExpert, pendingDxReady);
-                    ++dxDoneCount;
-                    // Re-align all 32 AIC cores once mid-P2 to prevent L2-cache straggler snowballs.
-                    if (dxDoneCount == 4U) {
-                        AicBarrier(0U);
-                    }
                 }
                 hasPendingDx = true;
                 pendingDxExpert = expertIdx;
@@ -3084,11 +3078,20 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
         const bool hasDropped =
             Bf16Route::HasDroppedRoutes(params_.workspaceInfo.expandedRowIdx, static_cast<uint64_t>(m_) * topK_);
         if (gradients_.map != nullptr) {
-            // Decouple AIV0 (Combine -> Unpermute -> dP -> TopK Unpermute) from AIV1
-            // (gradients_.Reduce): AIV0 completes P5 immediately under P3 AIC_BW_DW1 via
-            // 32-core Aiv0CrossRankSync instead of blocking behind Owner's dW1 reduction.
+            // The saved path consumes every expert's dX release in Combine.
+            // This also fences its dP partials. Both return planes are disjoint,
+            // so publish them together before reading either one.
+            const bool publishTogether = savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16;
             if (subBlockIdx_ == 0) {
+                auto sendDp = [&]() __aicore__ {
+                    TPipe topkGradPipe;
+                    TopkGradBuffInit(&topkGradPipe);
+                    ReduceAndRouteTopkGrad(true);
+                    PipeBarrier<PIPE_ALL>();
+                    topkGradPipe.Destroy();
+                };
                 PipeBarrier<PIPE_ALL>();
+                if (publishTogether) sendDp();
                 Aiv0CrossRankSync(5U);
                 if (deferredSharedGrads) {
                     auto* sharedDxDone =
@@ -3102,15 +3105,11 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 } else {
                     UnpermuteBackward(true);
                 }
-                Aiv0CrossRankSync(6U);
-
-                TPipe topkGradPipe;
-                TopkGradBuffInit(&topkGradPipe);
-                ReduceAndRouteTopkGrad(true);
-                PipeBarrier<PIPE_ALL>();
-                topkGradPipe.Destroy();
-                Aiv0CrossRankSync(7U);
-
+                if (!publishTogether) {
+                    Aiv0CrossRankSync(6U);
+                    sendDp();
+                    Aiv0CrossRankSync(7U);
+                }
                 if (hasDropped) {
                     UnpermuteTopkGrad<true>(true);
                 } else {
@@ -3118,8 +3117,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 }
                 PipeBarrier<PIPE_ALL>();
             } else {
-                // Keep AIV1's cross-rank sync counter aligned with AIV0's 3 barriers (5U, 6U, 7U).
-                AdvanceAiv1SyncCounter(3);
+                // Match AIV0's epoch before the final window reuse barrier.
+                AdvanceAiv1SyncCounter(publishTogether ? 1 : 3);
             }
             ClearEmptyExpertGradWeights();
             PipeBarrier<PIPE_ALL>();
