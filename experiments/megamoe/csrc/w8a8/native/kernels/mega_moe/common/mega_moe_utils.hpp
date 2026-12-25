@@ -635,7 +635,9 @@ __aicore__ inline void WaitForAllCoreFlags(GM_ADDR flags, uint32_t coreCount)
 __aicore__ inline void SyncTopkValidIndexSendCores(GM_ADDR syncPtr, const AivJobContext& job, int32_t phase)
 {
     auto* arrivals = reinterpret_cast<__gm__ int32_t*>(syncPtr);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     WriteGmByPassDCache(arrivals + job.jobIndex * INT_CACHELINE, phase);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     for (uint32_t peer = 0; peer < job.totalJobs; ++peer) {
         while (ReadGmByPassDCache(arrivals + peer * INT_CACHELINE) < phase) {
             const int64_t pollStart = GetSystemCycle();
@@ -671,7 +673,9 @@ __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, 
     const int32_t next = *counter + 1;
     for (uint32_t peer = job.jobIndex; peer < worldSize; peer += job.totalJobs) {
         auto* remote = reinterpret_cast<__gm__ int32_t*>(rankWindows[peer]) + rankId * INT_CACHELINE;
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         WriteGmByPassDCache(remote, next);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
     }
     PipeBarrier<PIPE_ALL>();
@@ -687,7 +691,9 @@ __aicore__ inline int32_t CrossRankHandshakeInWorldSize(GM_ADDR rankSyncInWorldP
     const int32_t count = ReadGmByPassDCache(syncCount) + 1;
     for (uint32_t rankIdx = syncJob.jobIndex; rankIdx < worldSize; rankIdx += syncJob.totalJobs) {
         auto* remoteSyncAddr = reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[rankIdx]) + rankId * INT_CACHELINE;
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         WriteGmByPassDCache(remoteSyncAddr, count);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         GmSignalWaitBarrier(syncRank + rankIdx * INT_CACHELINE, count);
     }
     WriteGmByPassDCache(syncCount, count);

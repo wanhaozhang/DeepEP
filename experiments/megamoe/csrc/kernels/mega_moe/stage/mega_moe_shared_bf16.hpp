@@ -267,7 +267,9 @@ __aicore__ inline void Signal(const SharedBF16Args& s, ForwardFlag stage, uint32
 {
     PipeBarrier<PIPE_ALL>();
     auto* flags = reinterpret_cast<__gm__ int32_t*>(Flag(s, stage, chunk));
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     WriteGmByPassDCache(flags + worker * MegaMoeImpl::INT_CACHELINE, 1);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 __aicore__ inline void Wait(const SharedBF16Args& s, ForwardFlag stage)

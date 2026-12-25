@@ -81,7 +81,9 @@ __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t f
 __aicore__ inline void NotifyGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     AscendC::WriteGmByPassDCache(statusAddr, static_cast<int32_t>(expertIdx + 1));
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
@@ -388,7 +390,9 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         } else {
             if (gmmAddrInfo.gmm1UbTicket) {
                 // Announce the tile before FIX can write AIV0's input buffers.
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 WriteGmByPassDCache(gmmAddrInfo.gmm1UbTicket, ++*gmmAddrInfo.gmm1UbSequence);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 WaitForVector();
             } else if (vecSetSyncCom != 0) {
                 WaitForVector();
@@ -439,7 +443,9 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, WorkSet& workSet, c
             NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
         } else if (gmmAddrInfo.gmmToEpilogueFlag != nullptr) {
             // Shared GMM1 stores raw output; shared activation uses an independent readiness protocol.
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++gmm1TileReadySequence);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     }
 }

@@ -519,7 +519,9 @@ __aicore__ inline void FusedTrain::RankFence(uint32_t phase)
     {
         for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
             auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, (uint64_t(phase) * a.world + a.rank) * 64));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             WriteGmByPassDCache(signal, int32_t(a.generation));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
             auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, (uint64_t(phase) * a.world + rank) * 64));

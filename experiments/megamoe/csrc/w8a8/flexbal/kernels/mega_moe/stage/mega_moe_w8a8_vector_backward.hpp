@@ -650,6 +650,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             ReadGmByPassDCache(pair->other) == int32_t(OwnerDpTail::finished)) {
             DataSyncBarrier<MemDsbT::ALL>();
             WriteGmByPassDCache(pair->mine, int32_t(next + OwnerDpTail::bias));
+            DataSyncBarrier<MemDsbT::ALL>();
             next = pair->tail.Give(next, flexDpPages_);
             stride *= 2U;
         }

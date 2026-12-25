@@ -174,9 +174,11 @@ private:
         return reinterpret_cast<GM_ADDR>(shared_->waveFlags) +
                uint64_t(flag) * GetBlockNum() * INT_CACHELINE * sizeof(int32_t);
     }
-    __aicore__ inline void SetSharedFlag(SharedWaveFlag flag, uint32_t worker, int32_t value)
+    __aicore__ inline void SetSharedFlag(SharedWaveFlag flag, uint32_t worker, int32_t value, bool fence = true)
     {
+        if (fence) DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(SharedFlag(flag)) + worker * INT_CACHELINE, value);
+        if (fence) DataSyncBarrier<MemDsbT::ALL>();
     }
     MegaMoeTrainTimerDevice* trainingTimer_ = nullptr;
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
@@ -1827,7 +1829,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 WriteGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE, 0);
             }
             for (uint32_t i = 0; i < uint32_t(SharedWaveFlag::Count); ++i) {
-                SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
+                SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0, false);
             }
         }
     }

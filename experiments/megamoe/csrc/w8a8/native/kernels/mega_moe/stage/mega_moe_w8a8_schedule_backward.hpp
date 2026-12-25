@@ -161,7 +161,9 @@ __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
     SyncAll<true>();
     for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
         auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.rank) * 64));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         WriteGmByPassDCache(signal, int32_t(a.generation));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
     if (VCore() % 2 == 0 || PeerwiseSourceReady()) return;
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
@@ -696,6 +698,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
         MegaMoeTrainTimerFlagScope publication(timer_, true, DB_SEQUENCE, pendingExpert, GetBlockIdx(), pendingSequence);
 #endif
         auto dst = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DB_SEQUENCE, pendingExpert, GetBlockIdx()));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         WriteGmByPassDCache(dst, int32_t(pendingSequence));
         DataSyncBarrier<MemDsbT::ALL>();
         pendingSequence = 0;
@@ -1226,7 +1229,9 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             constexpr uint64_t kPeakFlopsPerNs = 27000U;  // MXFP8 per AIC
             const uint64_t end = GetSystemCycle() + remainingK * (2ULL * 256U * 256U) / kPeakFlopsPerNs;
             const auto addr = FlagAddress(DW1_ESTIMATED_END, 0, GetBlockIdx());
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(addr), end);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             estimateEnd = false;
         }
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);

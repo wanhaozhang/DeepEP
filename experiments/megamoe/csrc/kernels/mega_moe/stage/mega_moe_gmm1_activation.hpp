@@ -75,7 +75,9 @@ __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t f
 __aicore__ inline void NotifyGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     AscendC::WriteGmByPassDCache(statusAddr, static_cast<int32_t>(expertIdx + 1));
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // 计算一个 Prefetch GMM1 tile 并直接写入 GM。
@@ -276,7 +278,9 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, WorkSet& workSet, c
             NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
         } else if (gmmAddrInfo.gmmToEpilogueFlag != nullptr) {
             // Shared GMM1 stores raw output; shared activation uses an independent readiness protocol.
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++gmm1TileReadySequence);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     }
 }

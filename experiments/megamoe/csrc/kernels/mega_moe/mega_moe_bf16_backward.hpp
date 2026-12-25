@@ -205,7 +205,9 @@ public:
         const int32_t next = *counter + 1;
         for (uint32_t peer = blockIdx_; peer < worldSize_; peer += blockNum_) {
             auto* remote = reinterpret_cast<__gm__ int32_t*>(bf16WinRankAddr[peer]) + rankId_ * INT_CACHELINE;
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             WriteGmByPassDCache(remote, next);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
         }
         Aiv0Barrier(barrierSlot, 2U);
@@ -1551,7 +1553,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
             }
             if constexpr (g_coreType == AscendC::AIC) {
                 if (dynamicReplicaSchedule_ && blockIdx_ == 0) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     WriteGmByPassDCache(AicDoneSlot(), static_cast<int32_t>(visit + 1));
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
             }
             if constexpr (g_coreType == AscendC::AIV) {
@@ -2730,7 +2734,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                                 }
                             }
                         }
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         WriteGmByPassDCache(DynamicOrderSlot(visit), chosen + 1);
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     }
                     if (!dynamicReplicaSchedule_ && staggeredReplicaSchedule_ && visit == shimEnd_) {
                         runP0Restore();
@@ -2763,7 +2769,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                                 } else {
                                     panels = 5U;
                                 }
+                                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                                 WriteGmByPassDCache(W2StepSlot(visit), static_cast<int32_t>(panels) + 1);
+                                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                             }
                             int32_t encodedStep = 0;
                             do {

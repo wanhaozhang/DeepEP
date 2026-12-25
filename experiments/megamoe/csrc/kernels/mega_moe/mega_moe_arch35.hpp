@@ -531,9 +531,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
     if constexpr (ENABLE_A8W4 && CombineQuantMode == COMBINE_NO_QUANT && g_coreType == AIC) {
         // All shared outputs owned by this AIC are visible, including the zero-tile case.
         SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+        DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(
             reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedGmm1DonePtr) + blockIdx_ * INT_CACHELINE,
             1);
+        DataSyncBarrier<MemDsbT::ALL>();
     }
 }
 
@@ -634,9 +636,11 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
     if (cursor.expert >= sharedExpertNum_) {
         PipeBarrier<PIPE_ALL>();
         SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+        DataSyncBarrier<MemDsbT::ALL>();
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedActivationDonePtr) +
                                 blockIdx_ * INT_CACHELINE,
                             1);
+        DataSyncBarrier<MemDsbT::ALL>();
         cursor.done = true;
     }
     // One tile at most; recheck higher-priority tasks before consuming the next tile.
@@ -652,8 +656,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
             // Includes the deferred final routed GMM2 wave and cores without any owned tiles.
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
             if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
+                DataSyncBarrier<MemDsbT::ALL>();
                 WriteGmByPassDCache(
                     reinterpret_cast<__gm__ int32_t*>(workspace.flagRoutedFfnDonePtr) + blockIdx_ * INT_CACHELINE, 1);
+                DataSyncBarrier<MemDsbT::ALL>();
             }
         } else {
             if (GetSubBlockIdx() != 0U) {
@@ -666,9 +672,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
                 // Both activation data and MX scales must be in GM before any shared GMM2 reader starts.
                 PipeBarrier<PIPE_ALL>();
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+                DataSyncBarrier<MemDsbT::ALL>();
                 WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(workspace.flagSharedActivationDonePtr) +
                                         blockIdx_ * INT_CACHELINE,
                                     1);
+                DataSyncBarrier<MemDsbT::ALL>();
             }
         }
         if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {

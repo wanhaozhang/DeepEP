@@ -253,6 +253,7 @@ __aicore__ inline void RestoreReplicas(GM_ADDR const* peerWindows, uint64_t bala
                         if (!allAiv) {
                             AscendC::WriteGmByPassDCache(
                                 PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, worker, workers), 1);
+                            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         }
                     }
                 }
@@ -380,6 +381,7 @@ struct W2PanelStepper {
                         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         AscendC::WriteGmByPassDCache(
                             PanelFlag(readyBase, slot, 1U, panel, w1Panels, w2Panels, worker, workers), 1);
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     }
                     ++panel;
                     if (active) ++done;

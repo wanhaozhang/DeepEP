@@ -765,7 +765,9 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
         if constexpr (NotifyCombineTileReady && !IsShared) {
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         } else if constexpr (TokenCombine) {
             if (gmmAddrInfo.routedA8W4Pipeline == nullptr) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
@@ -1207,8 +1209,10 @@ __aicore__ inline void NotifyWaveGmm2Ready(const AivJobContext& job, const Param
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         __gm__ int32_t* readyBase = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.gmm2ReadyPtr);
         uint64_t slotOffset = static_cast<uint64_t>(slotIdx) * GetWaveGmm2ReadySlotStride(job);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::WriteGmByPassDCache(readyBase + slotOffset + static_cast<uint64_t>(job.jobIndex) * INT_CACHELINE,
                                      int32_t(1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 }
 

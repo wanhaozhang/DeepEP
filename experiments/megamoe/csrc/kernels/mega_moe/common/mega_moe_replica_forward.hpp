@@ -356,6 +356,7 @@ public:
         CopyStripePingPong(dstBase, srcBase, cursor.Plane(), uint64_t(stripe_) * kStripeColumns * cursor.Depth(),
                            cursor.HalfElements(), matrix_ ? 1U : 2U, worker_, desc_.workers, hidden_, world_,
                            desc_.physical, true);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::WriteGmByPassDCache(desc_.InboxReady(windows[peer], matrix_, slot, worker_), int32_t(stripe_ + 1));
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         // First Gate+Up stripe at every destination before the second stripe;
@@ -443,6 +444,7 @@ public:
                                uint64_t(cursor_.stripe) * kStripeColumns * cursor_.Depth(), cursor_.HalfElements(),
                                matrix ? 1U : 2U, worker_, descriptor_.workers, hidden_, world_, descriptor_.physical,
                                pushed || source == rank_);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::WriteGmByPassDCache(descriptor_.Ready(matrix, slot, worker_),
                                          static_cast<int32_t>(cursor_.stripe + 1));
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -547,6 +549,7 @@ private:
         for (uint32_t line = block_; line < desc_.workers; line += workers_)
             AscendC::WriteGmByPassDCache(desc_.Ready(cursor.matrix, cursor.Slot(), line),
                                           static_cast<int32_t>(cursor.stripe + 1));
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 
     __aicore__ inline void retireReplica(CopyCursor& cursor)
