@@ -140,8 +140,15 @@ public:
     }
     __aicore__ inline void SetGradientMap(GM_ADDR map, uint64_t offset, uint32_t home)
     {
+        // Shared synchronization lines 13 and 14 are unused. Keep the serial
+        // scan for small maps or a different worker count.
+        constexpr uint32_t workers = MegaMoeBalance::GradientTiles::kMaskWorkers;
+        static_assert(workers * sizeof(uint32_t) <= 2U * 64U);
+        const bool parallel = blockNum_ == workers && home <= 32U && expertPerRank_ > home &&
+                              worldSize_ * (expertPerRank_ - home) >= workers;
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2,
-                        params_.tilingData->peerHomeWeights != 0ULL);
+                        params_.tilingData->peerHomeWeights != 0ULL,
+                        parallel ? bwWs_.ptrSharedSync + 13U * 64U : nullptr, blockIdx_);
         prioritizeReplicas_ = (params_.tilingData->replaySourceX || params_.tilingData->shared.w1) &&
                               gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }

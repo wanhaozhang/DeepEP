@@ -30,11 +30,13 @@ struct GradientTiles {
     uint32_t rank = 0, world = 0, home = 0, slots = 0, hidden = 0, ffn = 0;
     uint64_t epochOffset = 0, activeOffset = 0, flagOffset = 0, partialOffset[2]{};
     uint64_t tileCount[2]{};
+    static constexpr uint32_t kMaskWorkers = 32U;
     uint32_t sharedHomes = 0;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
-                                uint32_t physical, uint32_t h, uint32_t f, bool zeroCopyWeights = false)
+                                uint32_t physical, uint32_t h, uint32_t f, bool zeroCopyWeights = false,
+                                GM_ADDR maskScratch = nullptr, uint32_t lane = 0U)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -60,6 +62,25 @@ struct GradientTiles {
         tileCount[0] = GradientTilesPerPlane(2 * f, h);
         tileCount[1] = GradientTilesPerPlane(h, f);
         const int32_t first = rank * home;
+        if (maskScratch) {
+            // Each Cube reads a disjoint set of peers. All workers need the
+            // same union before scheduling. The contributor list stays in map order.
+            auto* partial = reinterpret_cast<__gm__ uint32_t*>(maskScratch);
+            if constexpr (g_coreType == AscendC::AIC) {
+                uint32_t bits = 0;
+                for (uint32_t peer = lane; peer < world; peer += kMaskWorkers) {
+                    for (uint32_t slot = home; slot < slots; ++slot) {
+                        const uint32_t e = uint32_t(ReadGmByPassDCache(map + peer * slots + slot)) - first;
+                        if (e < home) bits |= 1U << e;
+                    }
+                }
+                WriteGmByPassDCache(partial + lane, bits);
+            }
+            DataSyncBarrier<MemDsbT::ALL>();
+            SyncAll<false>();
+            for (uint32_t i = 0; i < kMaskWorkers; ++i) sharedHomes |= ReadGmByPassDCache(partial + i);
+            return;
+        }
         for (uint32_t p = 0; p < world; ++p) {
             for (uint32_t s = home; s < slots; ++s) {
                 const int32_t local = ReadGmByPassDCache(map + p * slots + s) - first;
