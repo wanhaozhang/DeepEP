@@ -18,7 +18,7 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t InterleavedUdmaQueue(uint32_t owner, uint
     return (owner & ~3U) | ((owner + 3U - rank % 4U) % 4U);
 }
 
-MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8UdmaQueueForOwner(
+MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
     uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers)
 {
     // At EP16, two workers serve each peer. Stagger the narrow QP across
@@ -29,14 +29,6 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t W8A8UdmaQueueForOwner(
     return InterleavedUdmaQueue(owner, rank);
 }
 
-MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
-    uint32_t owner, uint32_t rank, uint32_t world, uint32_t ranksPerNode, uint32_t workers)
-{
-    if (workers != 32U || ranksPerNode != 8U || world < 16U || world % ranksPerNode != 0U) {
-        return owner;
-    }
-    return InterleavedUdmaQueue(owner, rank);
-}
 // Private BF16 specialization. No new tiling fields, scratch or QPs.
 template <class T>
 MEGA_MOE_UDMA_QP_HD inline bool K3Bf16Transport(const T& t)
