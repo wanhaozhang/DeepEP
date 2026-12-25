@@ -28,9 +28,11 @@ static void CheckCopyProgress(uint32_t workers, uint32_t first, uint32_t hidden,
         std::vector<uint32_t> arrivals(slots * stripes);
         while (std::any_of(cursors.begin(), cursors.end(), [](const auto& c) { return c.Pending(); })) {
             auto& c = cursors[rng() % workers];
+            c.SkipHome(home);
             if (!c.Pending()) continue;
             const auto slot = c.Slot();
-            if (slot < home || map[slot] < 0) { c.AdvanceMatrix(); continue; }
+            assert(slot >= home);
+            if (map[slot] < 0) { c.AdvanceMatrix(); continue; }
             const auto key = slot * stripes + c.stripe;
             if (c.Count()) {
                 assert(c.Count() <= kCopyElements);
@@ -63,6 +65,9 @@ static void CheckCopyProgress(uint32_t workers, uint32_t first, uint32_t hidden,
 
 int main()
 {
+    CopyCursor local(3, 1, 0, 1, 256, 256, 0);
+    local.SkipHome(3);
+    assert(!local.Pending());
     static_assert(CopyUbBase(7168) == 60 * 1024);
     static_assert(ScratchFits(7168, 8, 64));
     static_assert(ScratchFits(7168, 32, 4) && ScratchFits(7168, 64, 2));

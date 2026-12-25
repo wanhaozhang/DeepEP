@@ -78,6 +78,9 @@ struct CopyCursor {
     }
     MEGA_MOE_REPLICA_HOST_DEVICE constexpr void AdvanceChunk() { chunk += workers; }
     MEGA_MOE_REPLICA_HOST_DEVICE constexpr void AdvanceMatrix() { ++ordinal; stripe = 0; chunk = worker; }
+    MEGA_MOE_REPLICA_HOST_DEVICE constexpr void SkipHome(uint32_t home) {
+        while (Pending() && Slot() < home) AdvanceMatrix();
+    }
     MEGA_MOE_REPLICA_HOST_DEVICE constexpr void AdvanceStripe() {
         ++stripe;
         chunk = worker;
@@ -487,11 +490,11 @@ public:
             retireReplica(cursor);
             return true;
         }
+        // Home weights are already resident. Do not consume one dispatch
+        // opportunity per local slot before posting the first replica stripe.
+        cursor.SkipHome(desc_.home);
+        if (!cursor.Pending()) return true;
         const auto slot = cursor.Slot();
-        if (slot < desc_.home) {
-            cursor.AdvanceMatrix();
-            return true;
-        }
         const auto expert = AscendC::ReadGmByPassDCache(desc_.map + uint64_t(rank_) * desc_.physical + slot);
         if (expert < 0) {
             cursor.AdvanceMatrix();
