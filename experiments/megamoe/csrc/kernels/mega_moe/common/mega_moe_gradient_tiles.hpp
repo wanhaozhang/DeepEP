@@ -435,8 +435,10 @@ struct GradientTiles {
         constexpr uint32_t bytes = sizeof(Element);
         GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(plane) + start);
-        gm.SetL2CacheHint(CacheLocal ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        // Match AIC TrainingGmWrite (CACHE_MODE_DISABLE) so reused weight_grad_out
+        // never mixes bypass writes with NORMAL L2 reads across steps.
+        (void)CacheLocal;
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{Rows, kGradTileN * bytes, (stride - kGradTileN) * bytes, 0, 0};
         DataCopyPadExtParams<Element> pad{false, 0, 0, 0};
         DataCopyPad(ub, gm, cp, pad);
@@ -454,8 +456,10 @@ struct GradientTiles {
         constexpr uint32_t bytes = sizeof(Element);
         GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(plane) + start);
-        gm.SetL2CacheHint(CacheLocal ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        // Match AIC TrainingGmWrite (CACHE_MODE_DISABLE) so reused weight_grad_out
+        // never mixes bypass writes with NORMAL L2 reads across steps.
+        (void)CacheLocal;
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyExtParams cp{Rows, kGradTileN * bytes, 0, (stride - kGradTileN) * bytes, 0};
         Fence<HardEvent::V_MTE3>();
         DataCopyPad(gm, ub, cp);

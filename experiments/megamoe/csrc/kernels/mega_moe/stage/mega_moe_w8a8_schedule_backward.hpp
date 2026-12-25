@@ -187,8 +187,10 @@ __aicore__ inline void FusedTrain::PublishReplayRows(uint32_t expert, uint32_t f
     while (count) {
         const uint32_t available = 256 - first % 256;
         const uint32_t rows = count < available ? count : available;
+        DataSyncBarrier<MemDsbT::ALL>();
         auto* counter = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, first / 256));
         AscendC::AtomicAdd(counter, static_cast<int32_t>(rows));
+        DataSyncBarrier<MemDsbT::ALL>();
         first += rows;
         count -= rows;
     }
@@ -397,9 +399,11 @@ __aicore__ inline uint32_t FusedTrain::DispatchTiles(uint32_t firstVisit, uint32
                 if (timer_) timer_->SetWave(plan.WaveId(row));
                 MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIV_BW_DISPATCH, e, first, count);
                 DispatchDy(e, first, count, ping, remote);
+                DataSyncBarrier<MemDsbT::ALL>();
                 AscendC::AtomicAdd(
                     reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / plan.tileM)),
                     static_cast<int32_t>(count));
+                DataSyncBarrier<MemDsbT::ALL>();
             };
             const auto transferBand = [&](uint32_t row, uint32_t first, uint32_t count, uint32_t member,
                                           uint32_t owners) __aicore__ {
@@ -697,6 +701,7 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows, boo
             }
             SetFlag<HardEvent::FIX_S>(7);
             WaitFlag<HardEvent::FIX_S>(7);
+            DataSyncBarrier<MemDsbT::ALL>();
             for (uint32_t job = start; job < end; job += workers) {
                 if (borrowed(job)) continue;
                 auto* counters = reinterpret_cast<__gm__ int32_t*>(
@@ -708,6 +713,7 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows, boo
 #endif
                 AscendC::AtomicAdd(counters + DxDoneWord(job % DxColumns()), int32_t(1));
             }
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         // At most one ready priority tile per batch. Resume the same cursor
         // in the next input wait or final drain if this Cube ends first.
@@ -766,7 +772,9 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
                                                     coord.m() * 256, sched.GetActualBlockShape(coord).m(),
                                                     coord.n() * 256, 256, 256, 0, 256, 0x4234);
 #endif
+                DataSyncBarrier<MemDsbT::ALL>();
                 AscendC::AtomicAdd(counters + counter, int32_t(1));
+                DataSyncBarrier<MemDsbT::ALL>();
             }, earlyDx ? earlyDx_.retired : 0U);
         return;
     }
@@ -779,6 +787,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
         if (!pendCnt) return;
         SetFlag<HardEvent::FIX_S>(7);
         WaitFlag<HardEvent::FIX_S>(7);
+        DataSyncBarrier<MemDsbT::ALL>();
         for (uint32_t i = 0; i < pendCnt; ++i) {
             auto coord = scheduler.GetBlockCoord(pendingJobs[i]);
             if (rowFirst) {
@@ -793,6 +802,7 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
 #endif
             AscendC::AtomicAdd(counters + counter, int32_t(1));
         }
+        DataSyncBarrier<MemDsbT::ALL>();
         pendCnt = 0;
     };
     for (uint32_t job = firstDxJob; job < totalJobs; job += GetBlockNum()) {
@@ -1252,7 +1262,9 @@ __aicore__ inline void FusedTrain::PublishDzFeature(uint32_t e, uint32_t row, ui
     MegaMoeTrainTimerPassiveScope publish(FlexPipeline(MegaMoeTransport::kFlexGrad) ? timer_ : nullptr,
         MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128, 256, DzStripes(), 256, 0x4264);
 #endif
+    DataSyncBarrier<MemDsbT::ALL>();
     AscendC::AtomicAdd(ready + kEarlyDxDzWord, static_cast<int32_t>(rows));
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row, uint32_t rows, uint32_t col,
@@ -1269,7 +1281,9 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
         MegaMoeTrainTimerPassiveScope publish(readyGrad_ ? timer_ : nullptr,
             MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128, 256, Rows(e), columns, 0x4277);
 #endif
+        DataSyncBarrier<MemDsbT::ALL>();
         AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
+        DataSyncBarrier<MemDsbT::ALL>();
     }
     if (publishEarlyDx && !readyGrad_) PublishDzFeature(e, row, rows, col);
 }
@@ -2455,7 +2469,9 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
                                             rows, job % cols, 256, 256, 0, 0, 0x4120);
         gemm.Run(params, job, row, job % cols);
         SyncFunc<HardEvent::FIX_S>();
+        DataSyncBarrier<MemDsbT::ALL>();
         AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
+        DataSyncBarrier<MemDsbT::ALL>();
     }
     PipeBarrier<PIPE_ALL>();
 }
@@ -2502,7 +2518,9 @@ __aicore__ inline void FusedTrain::PrepareSharedGradientInputs()
             }
         }
         SyncFunc<HardEvent::MTE3_S>();
+        DataSyncBarrier<MemDsbT::ALL>();
         AscendC::AtomicAdd(dz + group * MegaMoeImpl::INT_CACHELINE, 1);
+        DataSyncBarrier<MemDsbT::ALL>();
     }
     if (sharedMx) {
         // Token-axis scales can span producers. Feature-axis dX can already consume ready rows.
@@ -3313,7 +3331,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                     // Release each completed tile after FIX so the first row
                     // need not wait for this core's remaining row tiles.
                     SyncFunc<HardEvent::FIX_S>();
+                    DataSyncBarrier<MemDsbT::ALL>();
                     AscendC::AtomicAdd(ready + row * MegaMoeImpl::INT_CACHELINE, 1);
+                    DataSyncBarrier<MemDsbT::ALL>();
                 }
             }
             ComputeStreamedSharedGradients(&persistentGemm);

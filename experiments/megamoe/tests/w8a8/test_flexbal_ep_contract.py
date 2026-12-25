@@ -90,6 +90,42 @@ def test_cross_core_bypass_release_fences():
             ("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();",),
             1,
         ),
+        (
+            root / "mega_moe_w8a8_backward.hpp",
+            "AscendC::AtomicAdd(pending.dx, int32_t(1));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_schedule_backward.hpp",
+            "FlagAddress(DISPATCH_ROW_READY, e, row / plan.tileM)",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_schedule_backward.hpp",
+            "AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_requantize_backward.hpp",
+            "AscendC::AtomicAdd(line, static_cast<int32_t>(pendingCount));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_w8a8_vector_backward.hpp",
+            "AscendC::AtomicAdd(HpStripeLine(e, col / 256U), static_cast<int32_t>(batch));",
+            ("DataSyncBarrier<MemDsbT::ALL>();",),
+            2,
+        ),
+        (
+            root / "stage" / "mega_moe_gmm1_activation.hpp",
+            "AscendC::AtomicAdd(flagBase, 1);",
+            ("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();",),
+            2,
+        ),
     ]
     for path, anchor, needles, min_count in checks:
         lines = path.read_text(encoding="utf-8").splitlines()

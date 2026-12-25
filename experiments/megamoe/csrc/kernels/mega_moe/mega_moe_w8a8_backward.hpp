@@ -184,7 +184,9 @@ private:
         if (!pending.dx && !pending.flags) return;
         WaitFlag<HardEvent::FIX_S>(EVENT_ID5);
         if (pending.dx) {
+            DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(pending.dx, int32_t(1));
+            DataSyncBarrier<MemDsbT::ALL>();
             pending.dx = nullptr;
         } else {
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -1024,8 +1026,9 @@ __aicore__ inline void FusedTrain::PublishDy()
     // layout cannot be shared. Empty producers also participate in the count.
     const auto publishLocal = [&](uint64_t source, MegaMoeImpl::SharedMXPair dst, __gm__ int32_t* ready) __aicore__ {
         MegaMoeSharedBF16::QuantizeFeatures(source, dst, s.m, s.h, VCore(), VCores());
-        DataSyncBarrier<MemDsbT::DDR>();
+        DataSyncBarrier<MemDsbT::ALL>();
         AscendC::AtomicAdd(ready, 1);
+        DataSyncBarrier<MemDsbT::ALL>();
     };
     if (s.quantizeBackwardTokens && !s.useRoutedQuantizedInput)
         publishLocal(s.dy, s.mxDy, SharedDyReady(0));
@@ -1050,17 +1053,20 @@ __aicore__ inline void FusedTrain::PublishDy()
             const uint32_t groups = a.shared.m / groupRows;
             const uint32_t first = VCore() * groups / VCores();
             const uint32_t last = ((VCore() + 1U) * groups - 1U) / VCores();
-            DataSyncBarrier<MemDsbT::DDR>();
+            DataSyncBarrier<MemDsbT::ALL>();
             for (uint32_t g = first; g <= last; ++g) AscendC::AtomicAdd(SharedDyReady(g), 1);
+            DataSyncBarrier<MemDsbT::ALL>();
         } else if (s.quantizeBackwardTokens && s.useRoutedQuantizedInput) {
             // A partial final group invalidates the uniform group partition.
-            DataSyncBarrier<MemDsbT::DDR>();
+            DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(SharedDyReady(0), 1);
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         if (a.replaySourceX) publish(a.replaySourceX, peer.replayX, a.replayRowBytes);
         if (rebuild && !s.mxX.data) {
-            DataSyncBarrier<MemDsbT::DDR>();
+            DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(SharedXReady(), 1);
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         return;
     }

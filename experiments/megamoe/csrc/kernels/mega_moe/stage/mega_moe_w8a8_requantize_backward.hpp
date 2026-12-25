@@ -67,7 +67,9 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
                 pendingStripe * 256U, 128, 256, plan.depth, 256, 0x4282);
 #endif
             auto* line = xStripes ? XStripeLine(e, pendingStripe) : DyStripeLine(e, pendingStripe);
+            DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(line, static_cast<int32_t>(pendingCount));
+            DataSyncBarrier<MemDsbT::ALL>();
             pendingCount = 0;
         };
         if constexpr (DyPipe) {
@@ -134,7 +136,9 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
             // reads have retired, and decode only needs the captured UB data.
             if (mark < marks && next >= boundary) {
                 SyncFunc<HardEvent::MTE2_S>();
+                DataSyncBarrier<MemDsbT::ALL>();
                 AscendC::AtomicAdd(DyStripeLine(e, mark), int32_t(1));
+                DataSyncBarrier<MemDsbT::ALL>();
                 ++mark;
                 boundary += span;
             }
@@ -176,7 +180,9 @@ __aicore__ inline void FusedTrain::RequantizeTokenTiles(uint64_t input, uint64_t
                         pendingStripe = feature / 256U;
                     } else {
                         SyncFunc<HardEvent::MTE3_S>();
+                        DataSyncBarrier<MemDsbT::ALL>();
                         AscendC::AtomicAdd(DyStripeLine(e, feature / 256U), static_cast<int32_t>(count));
+                        DataSyncBarrier<MemDsbT::ALL>();
                     }
                 }
             }
