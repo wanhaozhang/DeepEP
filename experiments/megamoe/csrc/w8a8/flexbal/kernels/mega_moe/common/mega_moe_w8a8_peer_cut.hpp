@@ -11,23 +11,23 @@
 
 namespace MegaMoeImpl {
 
-// The direct EP32 forward has at most 32 peers per slot. Preserve the
+// Scan the complete peer prefix for this slot. Preserve the
 // canonical cut, including the partial last round in interleaved peer order.
-template <class Counts>
-MEGAMOE_PEER_CUT_HD inline PeerRowCut ForwardPeerCut32(const Counts& counts, const PeerRowLimits& limits,
+template <uint32_t Peers, class Counts>
+MEGAMOE_PEER_CUT_HD inline PeerRowCut ForwardPeerCut(const Counts& counts, const PeerRowLimits& limits,
                                                        uint32_t rows)
 {
     if (rows == 0U) return {0U, 0U};
     if (rows >= limits.total) return {limits.maximum, 0U};
-    uint32_t round = rows / 32U;
-    if (uint64_t(rows) <= uint64_t(limits.minimum) * 32U) return {round, rows % 32U};
+    uint32_t round = rows / Peers;
+    if (uint64_t(rows) <= uint64_t(limits.minimum) * Peers) return {round, rows % Peers};
     const uint32_t base = counts.expertRankBegin;
     const uint32_t before = base ? uint32_t(counts.prefix.GetValue(base - 1U)) : 0U;
     for (;;) {
         // A contiguous scan of the existing prefix needs one UB read
         // per peer. Do not reload the preceding boundary for each count.
         uint32_t used = 0U, active = 0U, previous = before;
-        for (uint32_t peer = 0U; peer < 32U; ++peer) {
+        for (uint32_t peer = 0U; peer < Peers; ++peer) {
             const uint32_t next = uint32_t(counts.prefix.GetValue(base + peer));
             const uint32_t count = next - previous;
             previous = next;
@@ -54,12 +54,16 @@ struct ForwardPeerCutCache {
     template <class Counts>
     MEGAMOE_PEER_CUT_HD inline const PeerTransferState* Prepare(
         const Counts& counts, const PeerRowLimits& limits, uint32_t slot, uint32_t first, uint32_t last,
-        uint32_t ownedBegin)
+        uint32_t ownedBegin, uint32_t peers)
     {
         if (expert != slot || begin != first || end != last) {
+            const auto cut = [&](uint32_t rows) {
+                return peers == 32U ? ForwardPeerCut<32U>(counts, limits, rows)
+                                    : ForwardPeerCut<64U>(counts, limits, rows);
+            };
             const PeerRowCut left = expert == slot && end == first ? initial.end
-                                                                  : ForwardPeerCut32(counts, limits, first);
-            initial = {left, ForwardPeerCut32(counts, limits, last), 0U, first};
+                                                                  : cut(first);
+            initial = {left, cut(last), 0U, first};
             resume = initial;
             expert = slot;
             begin = first;
@@ -74,7 +78,7 @@ MEGAMOE_PEER_CUT_HD inline bool UseForwardPeerCut(uint32_t mode, uint32_t peers,
                                                   const PeerRowLimits& limits, uint32_t first, uint32_t last)
 {
     constexpr uint32_t required = MegaMoeTransport::kFlexDirectRows | MegaMoeTransport::kFlexPeerCut;
-    return (mode & required) == required && peers == 32U && ranksPerNode == 8U &&
+    return (mode & required) == required && (peers == 32U || peers == 64U) && ranksPerNode == 8U &&
            !CanUseRegularPeerSlice(limits, peers, first, last);
 }
 

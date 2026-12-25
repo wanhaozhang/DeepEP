@@ -658,7 +658,7 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
             UseForwardPeerCut(params.tilingData->udmaStages, common.worldSize, context.ranksPerNode,
                               limits, sliceBegin, sliceEnd)) {
             state = scratch.peerCuts.Prepare(counts, limits, expertIdx, sliceBegin, sliceEnd,
-                                             coreRange.localExpertRowBegin);
+                                             coreRange.localExpertRowBegin, common.worldSize);
         }
     }
 #endif
