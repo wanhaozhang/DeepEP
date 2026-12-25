@@ -811,13 +811,22 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     if constexpr (g_coreType == AscendC::AIV) {
         if (subBlockIdx_ == 1 && params_.replicaDescriptor != nullptr) {
             const MegaMoeReplicaForward::Descriptor desc(params_.replicaDescriptor);
+            bool cleared = false;
             if (desc.inboxReadyOffset) {
                 for (uint32_t slot = 0; slot < desc.physical - desc.home; ++slot) {
                     for (uint32_t matrix = 0; matrix < 2; ++matrix)
                         WriteGmByPassDCache(desc.InboxReady(bf16WinRankAddr[rankId_], matrix, slot, blockIdx_), int32_t(0));
                 }
-                PipeBarrier<PIPE_ALL>();
+                cleared = true;
             }
+            if (desc.ready != nullptr && blockIdx_ < desc.workers) {
+                for (uint32_t slot = desc.home; slot < desc.physical; ++slot) {
+                    for (uint32_t matrix = 0; matrix < 2; ++matrix)
+                        WriteGmByPassDCache(desc.Ready(matrix, slot, blockIdx_), int32_t(0));
+                }
+                cleared = true;
+            }
+            if (cleared) PipeBarrier<PIPE_ALL>();
         }
     }
     // The Host enqueues the local token-table memset on this same stream and
@@ -997,9 +1006,9 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         // A GET from a proxy does not complete the original owner's weight packet.
         if (paired && inputPeer != source) aclshmemx_udma_qp_quiet(source, qp);
         if (params_.workspaceInfo.ptrA) {
-            MegaMoeImpl::CopyContiguous(params_.workspaceInfo.ptrA + savedRow * k_ * sizeof(bfloat16_t),
-                                        dst, uint64_t(rows) * k_ * sizeof(bfloat16_t), 0, 1,
-                                        x0.template ReinterpretCast<uint8_t>());
+            MegaMoeReplicaForward::CopyContiguousPingPong(
+                params_.workspaceInfo.ptrA + savedRow * k_ * sizeof(bfloat16_t), dst,
+                uint64_t(rows) * k_, k_, worldSize_, expertPerRank_, true);
         }
         if (waveWeights_ && !paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);

@@ -28,7 +28,11 @@ def prepare_execution(owner, has_replicas, physical_map, w1, w2, *, direct_home=
             execution_w1[:home].copy_(w1)
             execution_w2[:home].copy_(w2)
     if has_replicas:
-        ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=w1.device)
+        get_ready = getattr(owner, "_get_replica_ready_buffer", None)
+        if callable(get_ready):
+            ready = get_ready(w1.device)
+        else:
+            ready = torch.zeros((2, slots, owner._balance.aic_workers, 16), dtype=torch.int32, device=w1.device)
         if peer_home_weights is not None:
             descriptor = owner._balance.make_forward_descriptor(
                 physical_map, ready, stream_weights=False, peer_home_weights=peer_home_weights
@@ -75,10 +79,13 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             options["compact_replica_weights"] = True
     if call.online_plan is not None:
         options["planner_status"] = call.online_plan.status_words
+    async_fast = bool(getattr(owner, "async_dispatch", False)) and call.rank_launch is not None
     if call.rank_launch is not None:
         logical, mapping, work, signature, proportional, prefix = call.rank_launch
         options.update(rank_planner=owner._native_rank_plan, planner_inputs=(logical, mapping, work),
                        planner_signature=signature, rank_proportional=proportional, rank_prefix=prefix)
+        if async_fast:
+            options["async_planner"] = True
     result = native.forward(
         out, x, physical_ids, p, execution_w1, execution_w2,
         call.max_recv, call.limit, call.save_type, False,
@@ -86,13 +93,16 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
         shared, **options,
     )
     if call.online_plan is not None:
-        # Report admission failure before publishing counts or attaching an autograd
-        # node to out. The routed launch already has its unanimous device guard.
-        minimum = result.planner_min_status if call.rank_launch is not None else None
-        if minimum is None:
-            call.online_plan.check_status()
+        if async_fast:
+            call.online_plan.is_identity = False
         else:
-            call.online_plan.accept_status(minimum, result.planner_has_replicas)
+            # Report admission failure before publishing counts or attaching an autograd
+            # node to out. The routed launch already has its unanimous device guard.
+            minimum = result.planner_min_status if call.rank_launch is not None else None
+            if minimum is None:
+                call.online_plan.check_status()
+            else:
+                call.online_plan.accept_status(minimum, result.planner_has_replicas)
     owner.last_counts = result.counts.detach()
     result.saved_state.gmm1_save_type = call.save_type
     # Native forward sees a descriptor containing raw pointers. Retain its
@@ -153,7 +163,11 @@ class BalancedBF16Function(torch.autograd.Function):
                 ctx.sequence, call.save_type, call.limit, bool(shared), call.hy4_replay
             )
             if owner.planner in RANK_PLANNERS:
-                rank_control(owner, "balanced backward", error, signature)
+                if getattr(owner, "async_dispatch", False):
+                    if error is not None:
+                        raise ValueError(error)
+                else:
+                    rank_control(owner, "balanced backward", error, signature)
             else:
                 collective_check(owner.group, "balanced backward", error, signature)
             if contiguous_dy is not dy:
@@ -183,11 +197,16 @@ class BalancedBF16Function(torch.autograd.Function):
                     execution_w1[:owner.home_experts].copy_(_w1)
                     execution_w2[:owner.home_experts].copy_(_w2)
             tile_args = (physical_map, owner._balance.base_offset, owner.home_experts) if tile_return else ()
+            destinations = getattr(call, "weight_grad_out", None) or ()
+            routed_destinations = destinations[:2]
+            shared_destinations = destinations[2:]
             shared_grads = ()
             options = {"source_replay": True} if call.hy4_replay else {}
             if shared:
                 source_x, sw1, sw2, _ = shared
-                shared_grads = (torch.empty_like(sw1), torch.empty_like(sw2))
+                shared_grads = shared_destinations if shared_destinations else (
+                    torch.empty_like(sw1), torch.empty_like(sw2)
+                )
                 use_replay = bool(getattr(owner, "redispatch_x", True))
                 if use_replay:
                     dispatch = source_x
@@ -199,18 +218,26 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["restore_replicas_in_kernel"] = True
             if call.peer_home_weights is not None:
                 options["peer_home_weights"] = call.peer_home_weights
+            if routed_destinations:
+                options["weight_grad_out"] = list(routed_destinations)
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False, *tile_args, **options,
             )
+            if destinations:
+                torch.autograd.graph.increment_version(destinations)
             # This is an EP SUM, not an average over replicas. The owner-only
             # shapes match the original Parameters and PyTorch accumulates GA.
-            if tile_return:
+            if routed_destinations:
+                dw1 = dw2 = None
+            elif tile_return:
                 dw1, dw2 = result.dw1, result.dw2
             elif has_replicas:
                 dw1, dw2 = owner._balance.reduce_gradients(result.dw1, result.dw2, physical_map)
             else:
                 dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]
-            for tensor in (physical_map, execution_w1, execution_w2):
+            if shared_destinations:
+                shared_grads = (None, None)
+            for tensor in (physical_map, execution_w1, execution_w2, *destinations):
                 tensor.record_stream(caller)
         return None, None, None, None, None, result.dx, result.dtopk_weights, dw1, dw2, None, *shared_grads

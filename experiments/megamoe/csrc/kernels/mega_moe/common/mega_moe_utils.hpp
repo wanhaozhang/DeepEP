@@ -624,7 +624,9 @@ __aicore__ inline void WaitForAllCoreFlags(GM_ADDR flags, uint32_t coreCount)
 __aicore__ inline void SyncTopkValidIndexSendCores(GM_ADDR syncPtr, const AivJobContext& job, int32_t phase)
 {
     auto* arrivals = reinterpret_cast<__gm__ int32_t*>(syncPtr);
+    DataSyncBarrier<MemDsbT::ALL>();
     WriteGmByPassDCache(arrivals + job.jobIndex * INT_CACHELINE, phase);
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t peer = 0; peer < job.totalJobs; ++peer) {
         while (ReadGmByPassDCache(arrivals + peer * INT_CACHELINE) < phase) {
             const int64_t pollStart = GetSystemCycle();
@@ -645,6 +647,7 @@ __aicore__ inline void AdvanceInputEpochLocally(GM_ADDR rankSyncInWorldPtr, cons
         reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(job.jobIndex) * RANK_SYNC_COUNTER_SLOT_BYTES);
     WriteGmByPassDCache(counter, ReadGmByPassDCache(counter) + 1);
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // BF16 publishes the next local epoch after every AIV has completed the peer handshake.
@@ -658,14 +661,18 @@ __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, 
     auto* arrivals = reinterpret_cast<__gm__ int32_t*>(localWindow);
     auto* counter = reinterpret_cast<__gm__ int32_t*>(localWindow + counterOffset) + job.jobIndex * INT_CACHELINE;
     const int32_t next = *counter + 1;
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t peer = job.jobIndex; peer < worldSize; peer += job.totalJobs) {
         auto* remote = reinterpret_cast<__gm__ int32_t*>(rankWindows[peer]) + rankId * INT_CACHELINE;
         WriteGmByPassDCache(remote, next);
+        DataSyncBarrier<MemDsbT::ALL>();
         GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
     *counter = next;
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // 两种同步模式共用跨卡握手；逻辑分工和物理计数槽由调用方明确指定。
@@ -674,12 +681,15 @@ __aicore__ inline int32_t CrossRankHandshakeInWorldSize(GM_ADDR rankSyncInWorldP
 {
     auto* syncRank = reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr);
     const int32_t count = ReadGmByPassDCache(syncCount) + 1;
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t rankIdx = syncJob.jobIndex; rankIdx < worldSize; rankIdx += syncJob.totalJobs) {
         auto* remoteSyncAddr = reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[rankIdx]) + rankId * INT_CACHELINE;
         WriteGmByPassDCache(remoteSyncAddr, count);
+        DataSyncBarrier<MemDsbT::ALL>();
         GmSignalWaitBarrier(syncRank + rankIdx * INT_CACHELINE, count);
     }
     WriteGmByPassDCache(syncCount, count);
+    DataSyncBarrier<MemDsbT::ALL>();
     return count;
 }
 
@@ -717,6 +727,7 @@ __aicore__ inline void CrossRankSyncInWorldSize(GM_ADDR rankSyncInWorldPtr, uint
     const int32_t count = CrossRankHandshakeInWorldSize(rankSyncInWorldPtr, rankId, worldSize, syncJob, syncCount);
     // Handshake updated AIV0; update AIV1 for the later full-AIV output synchronization.
     WriteGmByPassDCache(syncCount + RANK_SYNC_COUNTER_SLOT_BYTES / sizeof(int32_t), count);
+    DataSyncBarrier<MemDsbT::ALL>();
     PipeBarrier<PIPE_ALL>();
     SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);
 }

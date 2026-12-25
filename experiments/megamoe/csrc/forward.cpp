@@ -197,7 +197,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                 const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights,
                                 c10::optional<torch::Tensor> plannerStatus, bool compactReplicaWeights,
                                 BalancePlan* rankPlanner, const std::vector<torch::Tensor>& plannerInputs,
-                                uint64_t plannerSignature, bool rankProportional, bool rankPrefix)
+                                uint64_t plannerSignature, bool rankProportional, bool rankPrefix, bool asyncPlanner)
 {
     TORCH_CHECK(rankPlanner ? plannerStatus && plannerInputs.size() == 3 : plannerInputs.empty(),
                 "a fused BF16 rank launch requires status, logical IDs, mapping and workspace");
@@ -294,7 +294,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     tiling.shared = local.args;
     bool statusRecorded = false;
     if (rankPlanner) {
-        if (!planner_readback_) {
+        if (!asyncPlanner && !planner_readback_) {
             auto readback = std::make_unique<PlannerStatusReadback>(x.device());
             if (readback->initialize(plannerStatus->numel())) planner_readback_ = std::move(readback);
         }
@@ -303,7 +303,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                                rankPrefix, true, false);
         // Still launch MegaMoE if the event fails. Peers must enter the same
         // forward, and Python can read the status on the caller stream.
-        if (planner_readback_) statusRecorded = planner_readback_->record(stream.stream());
+        if (!asyncPlanner && planner_readback_) statusRecorded = planner_readback_->record(stream.stream());
     }
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),

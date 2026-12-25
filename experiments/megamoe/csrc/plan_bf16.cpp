@@ -466,8 +466,10 @@ void BF16Plan::close()
     address_ = 0;
     context_ = torch::Tensor();
     workspace_ = torch::Tensor();
+    backward_workspace_ = torch::Tensor();
     context_stream_.reset();
     workspace_stream_.reset();
+    backward_workspace_stream_.reset();
 }
 
 torch::Tensor BF16Plan::Context(const torch::Tensor& like)

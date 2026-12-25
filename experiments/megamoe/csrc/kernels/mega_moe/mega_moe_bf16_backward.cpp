@@ -39,6 +39,10 @@ __mix__(1, 2) __global__ __aicore__
     MegaMoeImpl::MegaMoeBF16Backward<TopkWeightT> op;
     op.Init(context, gradY, topkWeights, weight1, weight2, gradX, gradTopkWeights, gradWeight1, gradWeight2,
             trainingSavedState, dispatchOutput, backwardWorkspace, &tilingData);
+    if (tilingData.bf16Switches & kMegaMoeBf16ClearBwdControl) {
+        op.ClearControlInKernel(backwardWorkspace);
+        MegaMoeSharedBF16::Fence();
+    }
     if (physicalMap) op.SetGradientMap(physicalMap, balanceOffset, homeExperts);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
     const bool hasShared = tilingData.shared.w1 != 0ULL;

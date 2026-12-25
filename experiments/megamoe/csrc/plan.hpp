@@ -107,7 +107,7 @@ public:
                           c10::optional<torch::Tensor> planner_status = c10::nullopt,
                           bool compact_replica_weights = false, BalancePlan* rank_planner = nullptr,
                           const std::vector<torch::Tensor>& planner_inputs = {}, uint64_t planner_signature = 0,
-                          bool rank_proportional = false, bool rank_prefix = false);
+                          bool rank_proportional = false, bool rank_prefix = false, bool async_planner = false);
 
     BackwardResult backward(torch::Tensor grad_y, torch::Tensor topk_weights, torch::Tensor weight1,
                             torch::Tensor weight2, torch::Tensor counts, torch::Tensor saved_state,
@@ -118,7 +118,8 @@ public:
                             const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false,
                             bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
                             bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
-                            c10::optional<torch::Tensor> peer_home_weights = c10::nullopt);
+                            c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
+                            c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt);
 
 private:
     struct WeightLayout {
@@ -163,8 +164,10 @@ private:
     uint64_t ffts_addr_;
     torch::Tensor context_;
     torch::Tensor workspace_;
+    torch::Tensor backward_workspace_;
     c10::optional<c10::Stream> context_stream_;
     c10::optional<c10::Stream> workspace_stream_;
+    c10::optional<c10::Stream> backward_workspace_stream_;
     bool weight_before_gmm2_;
     bool kimi_situ_{false};
     int ranks_per_node_;

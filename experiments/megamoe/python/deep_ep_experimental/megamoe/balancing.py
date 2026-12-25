@@ -42,6 +42,7 @@ class _BalancedCall:
     peer_home_weights: object = None
     rank_launch: tuple | None = None
     hy4_replay: bool = False
+    weight_grad_out: tuple | None = None
 
 
 def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
@@ -157,6 +158,7 @@ class BalancedBF16Buffer:
         min_gain_rows: int = 0,
         planner_mode: str = "default",
         locality_quota: bool = False,
+        async_dispatch: bool = False,
     ):
         import torch.distributed as dist
 
@@ -219,6 +221,8 @@ class BalancedBF16Buffer:
                 raise ValueError(f"unknown planner_mode {planner_mode!r}; supported: {', '.join(_PLANNER_MODES)}")
             if type(locality_quota) is not bool:
                 raise TypeError("locality_quota must be bool")
+            if type(async_dispatch) is not bool:
+                raise TypeError("async_dispatch must be bool")
             relay = os.environ.get("HY4_P0_RELAY", "off")
             if relay not in ("off", "x"):
                 raise ValueError("HY4_P0_RELAY must be off or x")
@@ -291,11 +295,13 @@ class BalancedBF16Buffer:
         self.symmetric_weight_layers = symmetric_weight_layers
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.redispatch_x = redispatch_x
+        self.async_dispatch = async_dispatch
         self.dispatch_rebuilder = None
         self.last_counts = None
         self.last_plan = None
         self._sequence = 0
         self._shared_exec_weights = None
+        self._replica_ready_buf = None
         self._peer_home_weights_cache = {}
         address = require_native("balanced BF16").megamoe_workspace_address(b._runtime.native)
         error = None
@@ -489,6 +495,74 @@ class BalancedBF16Buffer:
             cached = table
         return cached
 
+    @classmethod
+    def fast(
+        cls,
+        group,
+        num_experts: int,
+        num_max_tokens_per_rank: int,
+        num_topk: int,
+        hidden: int,
+        intermediate_hidden: int,
+        *,
+        max_recv_tokens: int,
+        replica_slots: int | None = None,
+        symmetric_weight_layers: int = 1,
+        ranks_per_node: int = 8,
+        fuse_shared_and_redispatch: bool = True,
+        timeout: int = 120,
+        **overrides,
+    ):
+        """Performance-first BF16 training buffer aligned with W8A8 FlexBal full stack.
+
+        Enables SymmetricWeightArena zero-copy weights, UDMA transport (udma_stages=31,
+        replica_weight_udma=True), saved dispatched X (redispatch_x=False), tile gradient
+        return, in-kernel backward restore, and zero-sync async_dispatch=True.
+        """
+        import torch.distributed as dist
+
+        world = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        home = num_experts // world
+        slots = home if replica_slots is None else replica_slots
+        default_planner = (
+            "moonep_rank_proportional"
+            if world in _PROPORTIONAL_EP_SIZES and slots == home
+            else "tile"
+        )
+        kwargs = dict(
+            replica_slots=slots,
+            max_recv_tokens=max_recv_tokens,
+            need_grad=True,
+            gmm1_save_type="bf16",
+            ranks_per_node=ranks_per_node,
+            timeout=timeout,
+            planner=default_planner,
+            save_dispatched_x=True,
+            fuse_shared_and_redispatch=fuse_shared_and_redispatch,
+            redispatch_x=False,
+            gradient_return="tile",
+            in_kernel_backward_restore=True,
+            symmetric_weight_layers=max(1, int(symmetric_weight_layers)),
+            udma_stages=31,
+            replica_weight_udma=True,
+            async_dispatch=True,
+        )
+        kwargs.update(overrides)
+        return cls(
+            group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, **kwargs
+        )
+
+    def _get_replica_ready_buffer(self, device):
+        """Return persistent forward replica-ready buffer (cleared inside forward kernel)."""
+        import torch
+
+        shape = (2, self.physical_slots, self._balance.aic_workers, 16)
+        buf = getattr(self, "_replica_ready_buf", None)
+        if buf is None or tuple(buf.shape) != shape or buf.device != device:
+            buf = torch.zeros(shape, dtype=torch.int32, device=device)
+            self._replica_ready_buf = buf
+        return buf
+
     def _get_shared_execution_weights(self, w1, w2, *, compact: bool = False):
         """Return the single reusable replica/execution weight buffer shared across layers."""
         import torch
@@ -520,12 +594,14 @@ class BalancedBF16Buffer:
         self.x = self.topk_idx = self.topk_weights = None
         self.last_plan = self.last_counts = self.dispatch_rebuilder = None
         self._shared_exec_weights = None
+        self._replica_ready_buf = None
         self._peer_home_weights_cache = {}
 
 
 def balanced_bf16_mega_moe(
     y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None,
     shared_l1_weights=None, shared_l2_weights=None, peer_home_weights=None,
+    weight_grad_out=None,
 ):
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
 
@@ -601,6 +677,31 @@ def balanced_bf16_mega_moe(
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
             if peer_home_weights is None:
                 peer_home_weights = owner._resolve_peer_home_weights(l1_weights, l2_weights)
+            if weight_grad_out is not None:
+                valid_len = (2, 4) if fused else (2,)
+                if not isinstance(weight_grad_out, (tuple, list)) or len(weight_grad_out) not in valid_len:
+                    raise ValueError(
+                        "weight_grad_out must be (dw1, dw2)" + (" or (dw1, dw2, sdw1, sdw2)" if fused else "")
+                    )
+                checks = [
+                    ("weight_grad_out[0]", weight_grad_out[0], (home, 2 * f, h)),
+                    ("weight_grad_out[1]", weight_grad_out[1], (home, h, f)),
+                ]
+                if len(weight_grad_out) == 4:
+                    checks.extend([
+                        ("weight_grad_out[2]", weight_grad_out[2], (1, 2 * shared_width, h)),
+                        ("weight_grad_out[3]", weight_grad_out[3], (1, h, shared_width)),
+                    ])
+                for name, grad_buf, shape in checks:
+                    if (
+                        not isinstance(grad_buf, torch.Tensor)
+                        or tuple(grad_buf.shape) != shape
+                        or grad_buf.dtype != torch.bfloat16
+                        or grad_buf.device != b._device
+                        or not grad_buf.is_contiguous()
+                    ):
+                        raise ValueError(f"{name} must be contiguous BF16 {shape} on the buffer device")
+                weight_grad_out = tuple(weight_grad_out)
         except Exception as failure:
             error = str(failure)
         signature = None if error else (
@@ -633,7 +734,8 @@ def balanced_bf16_mega_moe(
             except Exception as failure:
                 error = str(failure)
         if online_rank and error is None:
-            signature_id = call_signature("rank call", call_key)
+            async_fast = bool(getattr(owner, "async_dispatch", False)) and defer_status
+            signature_id = 0 if async_fast else call_signature("rank call", call_key)
             rank_launch = None
             if defer_status:
                 if not getattr(b, "_replica_weight_udma", False) or peer_home_weights is not None:
@@ -654,7 +756,8 @@ def balanced_bf16_mega_moe(
                 execution = (*execution[:2], None, None)
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
                                  owner.gradient_return, direct_home, placement if defer_status else None,
-                                 peer_home_weights, rank_launch, hy4_replay=hy4_replay)
+                                 peer_home_weights, rank_launch, hy4_replay=hy4_replay,
+                                 weight_grad_out=weight_grad_out)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)
@@ -667,7 +770,8 @@ def balanced_bf16_mega_moe(
                 b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
                 native = prepare_plan(b, bs, limit, save_type)
                 call = _BalancedCall(owner.max_recv_tokens, limit, save_type, not placement.is_identity,
-                                     gradient_return=owner.gradient_return, peer_home_weights=peer_home_weights)
+                                     gradient_return=owner.gradient_return, peer_home_weights=peer_home_weights,
+                                     weight_grad_out=weight_grad_out)
             except Exception as failure:
                 error = str(failure)
             collective_check(owner.group, "balanced preparation", error)
@@ -680,3 +784,47 @@ def balanced_bf16_mega_moe(
             forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights)
         owner.last_plan = placement
         owner._sequence += 1
+
+
+def fast_bf16_mega_moe(
+    x,
+    topk_idx,
+    topk_weights,
+    l1_weights,
+    l2_weights,
+    sym_buffer: BalancedBF16Buffer,
+    *,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    activation_clamp=None,
+    out=None,
+    weight_grad_out=None,
+    plan=None,
+    peer_home_weights=None,
+):
+    """Performance-first functional BF16 MegaMoE entry aligned with W8A8 mega_moe().
+
+    Accepts explicit (x, topk_idx, topk_weights) and optional pre-allocated (out, weight_grad_out),
+    returning the output tensor y directly so frameworks do not need stateful buffer assignments.
+    """
+    import torch
+
+    if not isinstance(sym_buffer, BalancedBF16Buffer):
+        raise TypeError("fast_bf16_mega_moe requires a BalancedBF16Buffer (e.g. BalancedBF16Buffer.fast(...))")
+    y = torch.empty_like(x, requires_grad=False) if out is None else out
+    sym_buffer.x = x
+    sym_buffer.topk_idx = topk_idx
+    sym_buffer.topk_weights = topk_weights
+    balanced_bf16_mega_moe(
+        y,
+        l1_weights,
+        l2_weights,
+        sym_buffer,
+        plan=plan,
+        activation_clamp=activation_clamp,
+        shared_l1_weights=shared_l1_weights,
+        shared_l2_weights=shared_l2_weights,
+        peer_home_weights=peer_home_weights,
+        weight_grad_out=weight_grad_out,
+    )
+    return y

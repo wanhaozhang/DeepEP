@@ -255,6 +255,60 @@ __aicore__ inline void CopyStripePingPong(GM_ADDR dstBase, GM_ADDR srcBase, uint
     AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
+// High-throughput 2-slot UB ping-pong contiguous BF16 copy on Forward AIV1
+// (uses CopyUbBase + EVENT_ID4/5, drained completely before returning).
+__aicore__ inline void CopyContiguousPingPong(GM_ADDR dstBase, GM_ADDR srcBase, uint64_t elements, uint32_t hidden,
+                                              uint32_t world, uint32_t physical, bool localSource)
+{
+    if (elements == 0ULL) return;
+    AscendC::GlobalTensor<bfloat16_t> input, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(srcBase));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dstBase));
+    input.SetL2CacheHint(localSource ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                     : AscendC::CacheMode::CACHE_MODE_DISABLE);
+    output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    const uint32_t ubBase = static_cast<uint32_t>(CopyUbBase(hidden));
+    const uint32_t pingElements = PingPongSlotElements(hidden, world, physical);
+    if (pingElements >= 1024U) {
+        AscendC::LocalTensor<bfloat16_t> slots[2] = {
+            AscendC::LocalTensor<bfloat16_t>(AscendC::TPosition::VECIN, ubBase, pingElements),
+            AscendC::LocalTensor<bfloat16_t>(
+                AscendC::TPosition::VECIN, ubBase + pingElements * static_cast<uint32_t>(sizeof(bfloat16_t)),
+                pingElements),
+        };
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+        uint32_t slot = 0U;
+        for (uint64_t pos = 0ULL; pos < elements; pos += pingElements, slot ^= 1U) {
+            const uint32_t count = static_cast<uint32_t>(
+                elements - pos < pingElements ? (elements - pos) : pingElements);
+            const auto ev = slot ? EVENT_ID5 : EVENT_ID4;
+            AscendC::DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(bfloat16_t)), 0U, 0U, 0U};
+            AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
+            AscendC::DataCopyPad(slots[slot], input[pos], cp, pad);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(ev);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(ev);
+            AscendC::DataCopyPad(output[pos], slots[slot], cp);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ev);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID5);
+    } else {
+        AscendC::LocalTensor<bfloat16_t> scratch{AscendC::TPosition::VECIN, ubBase, kCopyElements};
+        for (uint64_t pos = 0ULL; pos < elements; pos += kCopyElements) {
+            const uint32_t count = static_cast<uint32_t>(
+                elements - pos < kCopyElements ? (elements - pos) : kCopyElements);
+            AscendC::DataCopyExtParams cp{1U, count * static_cast<uint32_t>(sizeof(bfloat16_t)), 0U, 0U, 0U};
+            AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
+            AscendC::DataCopyPad(scratch, input[pos], cp, pad);
+            AscendC::SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
+            AscendC::DataCopyPad(output[pos], scratch, cp);
+            AscendC::SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
+        }
+    }
+}
+
 // AIV1 writes directly from canonical owner weights to a symmetric inbox at
 // each participating destination. Its local copy service retains per-call
 // weights for reverse-order backward. The grad planes are idle until backward.

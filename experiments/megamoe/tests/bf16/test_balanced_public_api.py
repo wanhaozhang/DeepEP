@@ -56,7 +56,7 @@ def owner(monkeypatch):
             snapshots[index] = (w1.clone(), w2.clone(), mapping.clone())
             events.append(("forward", index, mode, p.dtype))
             if shared:
-                assert shared[0] is x and not save_x
+                assert shared[0] is x
                 shared[3].fill_(x[0, 0])
             out.copy_(x)
             return SimpleNamespace(
@@ -66,27 +66,32 @@ def owner(monkeypatch):
             )
 
         def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer,
-                     *tile_args, shared=(), source_replay=False):
+                     *tile_args, shared=(), source_replay=False, weight_grad_out=None):
             if shared:
-                assert source_replay and dispatch is shared[0]
-                assert torch.all(shared[3] == dispatch[0, 0])
+                if source_replay:
+                    assert dispatch is shared[0]
+                    assert torch.all(shared[3] == dispatch[0, 0])
+                    events.append(("replay", float(dispatch[0, 0])))
                 shared[4].fill_(31)
                 shared[5].fill_(32)
-                events.append(("replay", float(dispatch[0, 0])))
             index = int(saved[0])
             expected1, expected2, mapping = snapshots[index]
             assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
             events.append(("backward", index))
+            if weight_grad_out is not None:
+                events.append(("weight_grad_out", len(weight_grad_out)))
+                weight_grad_out[0].fill_(41)
+                weight_grad_out[1].fill_(42)
             if tile_args:
                 actual, offset, home = tile_args
                 assert torch.equal(actual, mapping) and offset == 8192 and home == 2
                 events.append(("tile", index))
-                return SimpleNamespace(dx=dy.clone(), dtopk_weights=torch.full_like(p, 2),
-                                       dw1=torch.full_like(w1[:home], 13), dw2=torch.full_like(w2[:home], 24))
-            return SimpleNamespace(
-                dx=dy.clone(), dtopk_weights=torch.full_like(p, 2),
-                dw1=torch.full_like(w1, 3), dw2=torch.full_like(w2, 4),
-            )
+                dw1 = weight_grad_out[0] if weight_grad_out is not None else torch.full_like(w1[:home], 13)
+                dw2 = weight_grad_out[1] if weight_grad_out is not None else torch.full_like(w2[:home], 24)
+                return SimpleNamespace(dx=dy.clone(), dtopk_weights=torch.full_like(p, 2), dw1=dw1, dw2=dw2)
+            dw1 = weight_grad_out[0] if weight_grad_out is not None else torch.full_like(w1, 3)
+            dw2 = weight_grad_out[1] if weight_grad_out is not None else torch.full_like(w2, 4)
+            return SimpleNamespace(dx=dy.clone(), dtopk_weights=torch.full_like(p, 2), dw1=dw1, dw2=dw2)
 
     class BalanceNative:
         aic_workers = 2
@@ -529,3 +534,108 @@ def test_fused_replay_owns_shared_inputs_per_microbatch(owner):
     assert [entry[1] for entry in events if isinstance(entry, tuple) and entry[0] == "replay"] == [3, 2, 1]
     assert torch.equal(sw1.grad, torch.full_like(sw1, 93))
     assert torch.equal(sw2.grad, torch.full_like(sw2, 96))
+
+
+@pytest.mark.parametrize(("world", "expected_planner"), [(8, "moonep_rank_proportional"), (2, "tile")])
+def test_fast_classmethod_sets_performance_first_defaults(monkeypatch, world, expected_planner):
+    captured = {}
+
+    def fake_init(self, group, num_experts, seq, topk, hidden, ffn, **kwargs):
+        captured["args"] = (group, num_experts, seq, topk, hidden, ffn)
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(balance.BalancedBF16Buffer, "__init__", fake_init)
+    group = StoreGroup(None, 0, world, prefix="test")
+    balance.BalancedBF16Buffer.fast(
+        group, world * 4, 1024, 4, 256, 256, max_recv_tokens=8192, symmetric_weight_layers=3,
+    )
+    kw = captured["kwargs"]
+    assert kw["planner"] == expected_planner
+    assert kw["replica_slots"] == 4
+    assert kw["gmm1_save_type"] == "bf16"
+    assert kw["save_dispatched_x"] is True
+    assert kw["redispatch_x"] is False
+    assert kw["gradient_return"] == "tile"
+    assert kw["in_kernel_backward_restore"] is True
+    assert kw["symmetric_weight_layers"] == 3
+    assert kw["udma_stages"] == 31
+    assert kw["replica_weight_udma"] is True
+    assert kw["async_dispatch"] is True
+
+
+@pytest.mark.parametrize("tuple_len", [2, 4])
+def test_fast_bf16_mega_moe_and_weight_grad_out_semantics(owner, tuple_len):
+    b, events, _, _ = owner
+    b.fuse_shared_and_redispatch = True
+    b.redispatch_x = False
+    b.gradient_return = "tile"
+    x, p, w1, w2 = inputs(b)
+    sw1 = torch.ones((1, 128, 8), dtype=torch.bfloat16, requires_grad=True)
+    sw2 = torch.ones((1, 8, 64), dtype=torch.bfloat16, requires_grad=True)
+    dw1_buf = torch.zeros_like(w1)
+    dw2_buf = torch.zeros_like(w2)
+    sdw1_buf = torch.zeros_like(sw1)
+    sdw2_buf = torch.zeros_like(sw2)
+    grad_out = (dw1_buf, dw2_buf) if tuple_len == 2 else (dw1_buf, dw2_buf, sdw1_buf, sdw2_buf)
+    v0 = dw1_buf._version
+    y = balance.fast_bf16_mega_moe(
+        x, b.topk_idx, p, w1, w2, b,
+        shared_l1_weights=sw1, shared_l2_weights=sw2, weight_grad_out=grad_out,
+    )
+    y.backward(torch.ones_like(y))
+    assert ("weight_grad_out", 2) in events
+    assert dw1_buf._version > v0
+    assert torch.equal(dw1_buf, torch.full_like(w1, 41))
+    assert torch.equal(dw2_buf, torch.full_like(w2, 42))
+    assert w1.grad is None and w2.grad is None
+    assert torch.equal(x.grad, torch.ones_like(x))
+    assert torch.equal(p.grad, torch.full_like(p, 2))
+    if tuple_len == 4:
+        assert sw1.grad is None and sw2.grad is None
+        assert torch.equal(sdw1_buf, torch.full_like(sw1, 31))
+        assert torch.equal(sdw2_buf, torch.full_like(sw2, 32))
+    else:
+        assert torch.equal(sw1.grad, torch.full_like(sw1, 31))
+        assert torch.equal(sw2.grad, torch.full_like(sw2, 32))
+
+
+def test_weight_grad_out_validation_rejects_bad_length_and_shape(owner):
+    b, _, _, _ = owner
+    x, p, w1, w2 = inputs(b)
+    with pytest.raises(ValueError, match="weight_grad_out must be"):
+        balance.fast_bf16_mega_moe(x, b.topk_idx, p, w1, w2, b, weight_grad_out=(torch.empty_like(w1),))
+    with pytest.raises(ValueError, match="must be contiguous BF16"):
+        balance.fast_bf16_mega_moe(
+            x, b.topk_idx, p, w1, w2, b,
+            weight_grad_out=(torch.empty_like(w1, dtype=torch.float32), torch.empty_like(w2)),
+        )
+
+
+def test_async_dispatch_skips_planner_readback(owner):
+    b, events, _, _ = owner
+    b.async_dispatch = True
+    b._native_rank_plan = object()
+    x, p, w1, w2 = inputs(b)
+    sw1, sw2 = w1[:1], w2[:1]
+    status = torch.tensor([1, 0], dtype=torch.int32)
+    rank_launch = (b.topk_idx, status, status, 0, True, False)
+    online_plan = SimpleNamespace(
+        status_words=status,
+        is_identity=True,
+        check_status=lambda: (_ for _ in ()).throw(AssertionError("should not sync check_status")),
+        accept_status=lambda *a: (_ for _ in ()).throw(AssertionError("should not sync accept_status")),
+    )
+
+    def launch(*args, async_planner=False, **kw):
+        events.append(("launch", async_planner))
+        return SimpleNamespace(counts=torch.zeros(3, dtype=torch.int32), saved_state=torch.empty(0))
+
+    c = balance._BalancedCall(
+        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
+        direct_home=True, rank_launch=rank_launch, online_plan=online_plan,
+    )
+    autograd.forward_call(
+        b, SimpleNamespace(forward=launch), c, b.topk_idx, None, x, p, w1, w2, torch.empty_like(x), (sw1, sw2)
+    )
+    assert events == [("launch", True)]
+    assert online_plan.is_identity is False

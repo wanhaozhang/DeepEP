@@ -14,6 +14,7 @@ __aicore__ inline void CrossRankBarrier(GM_ADDR const* regions, uint64_t counter
                                        uint32_t world, uint32_t lane, uint32_t workers, Trace trace = {})
 {
     PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
     SyncAll<true>();
     trace(0);
     auto* arrivals = reinterpret_cast<__gm__ uint32_t*>(regions[rank]);
@@ -25,6 +26,7 @@ __aicore__ inline void CrossRankBarrier(GM_ADDR const* regions, uint64_t counter
         WriteGmByPassDCache(remote, next);
         trace(1);
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     // Every lane publishes to all its peers before waiting. A wait on an
     // earlier peer cannot withhold a signal for a later one on the same lane.
     for (uint32_t peer = lane; peer < world; peer += workers) {
@@ -32,9 +34,11 @@ __aicore__ inline void CrossRankBarrier(GM_ADDR const* regions, uint64_t counter
         }
     }
     trace(2);
+    DataSyncBarrier<MemDsbT::ALL>();
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
     WriteGmByPassDCache(counter, next);
+    DataSyncBarrier<MemDsbT::ALL>();
     trace(3);
 }
 

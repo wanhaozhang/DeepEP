@@ -436,6 +436,162 @@ struct W2PanelStepper {
     }
 };
 
+#ifdef DEEPEP_MEGAMOE_UDMA
+// W8A8-aligned asynchronous spare-QP UDMA GET for backward replica W2 and W1
+// weights. Uses spare QPs [blockNum, blockNum + weightWorkers) with PIPE_S
+// scalar WQEs (zero UB, zero MTE traffic, zero AIV0 stalls during P0/P1).
+struct UdmaGetState {
+    uint64_t peersLo = 0ULL;
+    uint64_t peersHi = 0ULL;
+    uint64_t activeSlotsMask = 0ULL;
+    bool submitted = false;
+    bool retired = false;
+};
+
+__aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t balanceOffset, GM_ADDR physicalMap,
+                                            uint32_t rankId, uint32_t worldSize, uint32_t home, uint32_t replicas,
+                                            uint32_t hidden, uint32_t ffn, GM_ADDR dstBase,
+                                            uint32_t replicaWeightOffset, uint32_t projection, uint32_t weightWorkers,
+                                            GM_ADDR peerHomeWeights, UdmaGetState& state,
+                                            MegaMoeTrainTimerDevice* timer = nullptr)
+{
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (state.submitted || physicalMap == nullptr || replicas == 0U || weightWorkers == 0U) return;
+        if (AscendC::GetSubBlockIdx() != 0U) return;
+        state.submitted = true;
+        const uint32_t blockNum = AscendC::GetBlockNum();
+        const uint32_t worker = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
+        if (worker >= weightWorkers) return;
+        const uint32_t slots = home + replicas;
+        auto* map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
+        uint32_t activeCount = 0U;
+        for (uint32_t slot = 0U; slot < replicas; ++slot) {
+            if (AscendC::ReadGmByPassDCache(map + static_cast<uint64_t>(rankId) * slots + home + slot) >= 0) {
+                ++activeCount;
+                if (slot < 64U) state.activeSlotsMask |= (1ULL << slot);
+            }
+        }
+        if (activeCount == 0U) return;
+        const uint32_t qp = blockNum + worker;
+        const uint32_t panels = PanelCount(projection ? hidden : (2U * ffn));
+        const uint64_t width = projection ? hidden : (2ULL * ffn);
+        const uint64_t rowWidth = projection ? ffn : hidden;
+        const uint64_t plane = width * rowWidth;
+        const MegaMoeBalance::WindowLayout layout(worldSize, hidden, ffn, home, replicas, peerHomeWeights != nullptr);
+        const uint64_t srcWeightOffset = projection ? layout.weight2Offset : layout.weight1Offset;
+        auto* peerWeights = reinterpret_cast<__gm__ uint64_t*>(peerHomeWeights);
+        GM_ADDR symBase = (peerWeights != nullptr)
+                              ? reinterpret_cast<GM_ADDR>(AscendC::ReadGmByPassDCache(
+                                    peerWeights + static_cast<uint64_t>(projection) * MegaMoeBalance::kMaxWorld))
+                              : (peerWindows[rankId] + balanceOffset + srcWeightOffset);
+        // Bound total outstanding WQEs per QP to <= 64 using ACTUAL active replicas.
+        const uint64_t totalPanels = static_cast<uint64_t>(activeCount) * panels;
+        const uint32_t panelsPerWqe = (totalPanels > 64ULL) ? static_cast<uint32_t>((totalPanels + 63ULL) / 64ULL) : 1U;
+        const uint64_t rowsPerWqe = static_cast<uint64_t>(panelsPerWqe) * kPanelRows;
+
+        for (uint32_t slot = 0U; slot < replicas; ++slot) {
+            const uint32_t physSlot = home + slot;
+            const int32_t logical = AscendC::ReadGmByPassDCache(map + static_cast<uint64_t>(rankId) * slots + physSlot);
+            if (logical < 0) continue;
+            const uint32_t owner = static_cast<uint32_t>(logical) / home;
+            const uint32_t expert = static_cast<uint32_t>(logical) % home;
+            const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
+            GM_ADDR srcExpert = symBase + static_cast<uint64_t>(expert) * plane * sizeof(bfloat16_t);
+            GM_ADDR dstExpert = dstBase + dstSlot * plane * sizeof(bfloat16_t);
+            if (owner == rankId) {
+                GM_ADDR localSrc = (peerWeights != nullptr)
+                                       ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(srcExpert, static_cast<int>(rankId)))
+                                       : srcExpert;
+                CopyPingPong copy(CopyUbRegion::kLowLarge);
+                const uint64_t blocks = (plane * sizeof(bfloat16_t)) / 32ULL;
+                const uint64_t base = blocks / weightWorkers, extra = blocks % weightWorkers;
+                const uint64_t offBytes = (uint64_t(worker) * base + (worker < extra ? worker : extra)) * 32ULL;
+                const uint64_t cntBytes = (base + uint64_t(worker < extra)) * 32ULL;
+                const uint64_t cntElems = cntBytes / sizeof(bfloat16_t);
+                const uint64_t chunkElems = copy.chunkElements;
+                for (uint64_t pos = 0ULL; pos < cntElems; pos += chunkElems) {
+                    const uint32_t n = static_cast<uint32_t>(
+                        (cntElems - pos < chunkElems) ? (cntElems - pos) : chunkElems);
+                    copy.Push(localSrc + offBytes + pos * sizeof(bfloat16_t),
+                              dstExpert + offBytes + pos * sizeof(bfloat16_t), n);
+                }
+                copy.Drain();
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+                continue;
+            }
+            for (uint64_t firstRow = 0ULL; firstRow < width; firstRow += rowsPerWqe) {
+                const uint64_t rows = (width - firstRow < rowsPerWqe) ? (width - firstRow) : rowsPerWqe;
+                const uint64_t chunkBytes = rows * rowWidth * sizeof(bfloat16_t);
+                const uint64_t blocks = chunkBytes / 32ULL;
+                const uint64_t base = blocks / weightWorkers, extra = blocks % weightWorkers;
+                const uint64_t off = (uint64_t(worker) * base + (worker < extra ? worker : extra)) * 32ULL;
+                const uint32_t cnt = static_cast<uint32_t>((base + uint64_t(worker < extra)) * 32ULL);
+                if (cnt == 0U) continue;
+                const uint64_t rowOffBytes = firstRow * rowWidth * sizeof(bfloat16_t);
+                MegaMoeTrainTimerPassiveScope timerScope(
+                    timer,
+                    projection ? MegaMoeTrainTimer::AIV_BW_REPLICA_W2_PREFETCH
+                               : MegaMoeTrainTimer::AIV_BW_REPLICA_W1_PREFETCH,
+                    physSlot, static_cast<uint32_t>(firstRow), static_cast<uint32_t>(rows), qp,
+                    static_cast<uint32_t>(rowsPerWqe), static_cast<uint32_t>(rowWidth));
+                aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
+                    dstExpert + rowOffBytes + off, srcExpert + rowOffBytes + off, nullptr, cnt,
+                    static_cast<int>(owner), qp);
+            }
+            if (owner < 64U) state.peersLo |= (1ULL << owner);
+            else state.peersHi |= (1ULL << (owner - 64U));
+        }
+    }
+}
+
+__aicore__ inline void RetireUdmaReplicaGet(GM_ADDR readyBase, uint32_t replicas, uint32_t hidden, uint32_t ffn,
+                                            uint32_t projection, uint32_t weightWorkers, UdmaGetState& state,
+                                            MegaMoeTrainTimerDevice* timer = nullptr)
+{
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (state.retired || !state.submitted || readyBase == nullptr || replicas == 0U || weightWorkers == 0U) return;
+        if (AscendC::GetSubBlockIdx() != 0U) return;
+        state.retired = true;
+        const uint32_t blockNum = AscendC::GetBlockNum();
+        const uint32_t worker = AscendC::GetBlockIdx() / AscendC::GetTaskRation();
+        if (worker >= weightWorkers) return;
+        if (replicas <= 64U && state.activeSlotsMask == 0ULL) return;
+        const uint32_t qp = blockNum + worker;
+        if (state.peersLo != 0ULL || state.peersHi != 0ULL) {
+            MegaMoeTrainTimerPassiveScope timerScope(
+                timer,
+                projection ? MegaMoeTrainTimer::AIV_BW_REPLICA_W2_PREFETCH
+                           : MegaMoeTrainTimer::AIV_BW_REPLICA_W1_PREFETCH,
+                0U, 0U, 1U, qp, 0U, 0U);
+            auto drainWord = [&](uint64_t& mask, uint32_t basePeer) __aicore__ {
+                while (mask != 0ULL) {
+                    const uint32_t peer = basePeer + static_cast<uint32_t>(__builtin_ctzll(mask));
+                    aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
+                    mask &= mask - 1ULL;
+                }
+            };
+            drainWord(state.peersLo, 0U);
+            drainWord(state.peersHi, 64U);
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        const uint32_t w1Panels = PanelCount(2U * ffn);
+        const uint32_t w2Panels = PanelCount(hidden);
+        const uint32_t panels = projection ? w2Panels : w1Panels;
+        for (uint32_t slot = 0U; slot < replicas; ++slot) {
+            if (slot < 64U && (state.activeSlotsMask & (1ULL << slot)) == 0ULL) continue;
+            for (uint32_t panel = 0U; panel < panels; ++panel) {
+                for (uint32_t line = worker; line < blockNum; line += weightWorkers) {
+                    AscendC::WriteGmByPassDCache(
+                        PanelFlag(readyBase, slot, projection, panel, w1Panels, w2Panels, line, blockNum), 1);
+                }
+            }
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+    }
+}
+#endif
+
 // Per-AIC 64-bit panel acquire cache so repeated K/M tiles do not re-poll GM flags.
 struct PanelAcquireCache {
     GM_ADDR ready = nullptr;

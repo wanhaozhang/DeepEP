@@ -95,6 +95,49 @@ public:
                                 GM_ADDR gradX, GM_ADDR gradTopkWeights, GM_ADDR gradWeight1, GM_ADDR gradWeight2,
                                 GM_ADDR trainingSavedState, GM_ADDR dispatchOutput, GM_ADDR backwardWorkspace,
                                 MegaMoeBf16TilingData* tilingData);
+    __aicore__ inline void ClearControlInKernel(GM_ADDR backwardWorkspace)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            constexpr uint32_t kZeroChunkWords = 4096U;  // 16 KiB
+            LocalTensor<int32_t> zeroUb{AscendC::TPosition::VECIN, 0, kZeroChunkWords};
+            Duplicate(zeroUb, int32_t(0), kZeroChunkWords);
+            SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            auto zeroRange = [&](GM_ADDR base, uint64_t bytes) __aicore__ {
+                const uint64_t blocks = bytes / 32ULL;
+                const uint64_t baseBlocks = blocks / blockAivNum_;
+                const uint64_t extra = blocks % blockAivNum_;
+                const uint64_t startBlock =
+                    static_cast<uint64_t>(aivCoreIdx_) * baseBlocks + (aivCoreIdx_ < extra ? aivCoreIdx_ : extra);
+                const uint64_t countBlocks = baseBlocks + (aivCoreIdx_ < extra ? 1ULL : 0ULL);
+                if (countBlocks == 0ULL) return;
+                const uint64_t startWords = startBlock * 8ULL;
+                const uint64_t totalWords = countBlocks * 8ULL;
+                GlobalTensor<int32_t> dst;
+                dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base) + startWords, totalWords);
+                for (uint64_t off = 0ULL; off < totalWords; off += kZeroChunkWords) {
+                    const uint32_t n = static_cast<uint32_t>(
+                        (totalWords - off < kZeroChunkWords) ? (totalWords - off) : kZeroChunkWords);
+                    DataCopy(dst[off], zeroUb, n);
+                }
+            };
+            const MegaMoeBF16Impl::BackwardWorkspaceLayout bwLayout(*params_.tilingData, splitExperts_, blockAivNum_);
+            if (bwLayout.totalBytes > bwLayout.controlOffset) {
+                zeroRange(backwardWorkspace + bwLayout.controlOffset, bwLayout.totalBytes - bwLayout.controlOffset);
+            }
+            const MegaMoeBF16Impl::CompactTokenCountExchangeLayout countLayout(
+                worldSize_, expertPerRank_, params_.tilingData->compactTokenCountExchange != 0U);
+            const uint64_t winControlEnd =
+                MegaMoeBF16Impl::AlignUp(countLayout.payloadOffset, MegaMoeBF16Impl::kAlignment512);
+            if (winControlEnd > MegaMoeBF16Impl::kPeerDataOffset) {
+                zeroRange(bf16WinRankAddr[rankId_] + MegaMoeBF16Impl::kPeerDataOffset,
+                          winControlEnd - MegaMoeBF16Impl::kPeerDataOffset);
+            }
+            SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        }
+    }
     __aicore__ inline void SetGradientMap(GM_ADDR map, uint64_t offset, uint32_t home)
     {
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2,
@@ -409,6 +452,14 @@ private:
         return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrDynamicSchedule) + 128U * INT_CACHELINE;
     }
 
+    __aicore__ inline uint32_t BackwardReplicaWeightWorkers() const
+    {
+        // On BF16 saved modes, P2 MTE RestoreReplicas(kW1Only) (2x56 KiB ping-pong on AIV0)
+        // hides cleanly behind compute-bound GMM2DW + early dW1 without contending with P1
+        // HBM-bound SwiGLU. Keep the UDMA helper available for future multi-node tuning.
+        return 0U;
+    }
+
     // Build dynamic ready-expert schedule (for saved modes: runtime-decided by AIV0 core 0
     // based on actual W2 readiness and live AIC watermark, zero hardcoded BW constants)
     // or fallback static 3-bucket schedule (for save=none).
@@ -416,6 +467,7 @@ private:
     {
         staggeredReplicaSchedule_ = false;
         dynamicReplicaSchedule_ = false;
+        usePerExpertBorrow_ = false;
         scheduledCount_ = 0;
         shimEnd_ = 0;
         if (w2PreRestored_ || params_.tilingData->restoreReplicasInKernel == 0U ||
@@ -665,6 +717,7 @@ private:
     bool staggeredReplicaSchedule_ = false;
     bool dynamicReplicaSchedule_ = false;
     bool usePerExpertBorrow_ = false;
+    uint32_t bwdUdmaWorkers_ = 0U;
     uint32_t scheduledCount_ = 0;
     uint32_t shimEnd_ = 0;
     mutable uint8_t scheduleOrder_[64] = {};
@@ -2463,12 +2516,17 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // needs no TPipe and no ownership handover into P1.  P5/P6 allocate
     // their reduction buffers in local pipes.
     InitStageLayout();
+    bwdUdmaWorkers_ = BackwardReplicaWeightWorkers();
     InitStaggeredReplicaSchedule();
     // The Host-side token-table clear is ordered before this kernel on the
     // same stream. The entry device synchronization makes that local
     // ordering visible to every peer without a Host stream synchronize or
     // aclshmem_barrier_all.
     if (!dyPublishedDuringShared && !deferredSharedGrads) CrossRankSyncInWorldSize();
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+    MegaMoeBackwardRestore::UdmaGetState w1UdmaState{};
+#endif
 
     // ---- P0-A: publish source-token dY and this microbatch's route table (all AIV) ----
     if constexpr (g_coreType == AscendC::AIV) {
@@ -2707,6 +2765,18 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                 } else {
                     runP0Restore();
                 }
+#ifdef DEEPEP_MEGAMOE_UDMA
+                // Submit replica W1 UDMA GET AFTER all dO Dispatch and W2PanelStepper finish,
+                // so W1 (51 MiB) rides the completely idle HCCS window throughout P1
+                // (SwiGLU + GMM2Grad) with zero contention against dO Dispatch!
+                if (bwdUdmaWorkers_ > 0U && !w1PreRestored_ && !w1UdmaState.submitted) {
+                    MegaMoeBackwardRestore::SubmitUdmaReplicaGet(
+                        gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                        gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                        params_.tilingData->replicaWeightOffset, 0U, bwdUdmaWorkers_,
+                        reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), w1UdmaState, timer_);
+                }
+#endif
             }
         }
     }
@@ -2814,14 +2884,23 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             if (subBlockIdx_ == 0 && !w1PreRestored_ && params_.tilingData->restoreReplicasInKernel != 0U &&
                 bwWs_.ptrRestoreReady != nullptr && gradients_.map != nullptr &&
                 savedGateUpMode_ != MegaMoeBF16Impl::kSaveNone) {
-                // Pull replica W1 on AIV0 during P2's idle Combine-wait window
-                // while AIC computes dW2 and early dW1 (neither reads W1).
-                MegaMoeBackwardRestore::RestoreReplicas(
-                    gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
-                    gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
-                    params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady, false,
-                    reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_,
-                    MegaMoeBackwardRestore::RestoreStage::kW1Only, 0);
+#ifdef DEEPEP_MEGAMOE_UDMA
+                if (bwdUdmaWorkers_ > 0U && w1UdmaState.submitted) {
+                    MegaMoeBackwardRestore::RetireUdmaReplicaGet(
+                        bwWs_.ptrRestoreReady, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, 0U,
+                        bwdUdmaWorkers_, w1UdmaState, timer_);
+                } else
+#endif
+                {
+                    // Pull replica W1 on AIV0 during P2's idle Combine-wait window
+                    // while AIC computes dW2 and early dW1 (neither reads W1).
+                    MegaMoeBackwardRestore::RestoreReplicas(
+                        gradients_.regions, 0ULL, reinterpret_cast<GM_ADDR>(gradients_.map), rankId_, worldSize_,
+                        gradients_.home, params_.tilingData->restoreReplicasInKernel, k_, n_ / 2U, params_.bGmAddr,
+                        params_.b2GmAddr, params_.tilingData->replicaWeightOffset, bwWs_.ptrRestoreReady, false,
+                        reinterpret_cast<GM_ADDR>(params_.tilingData->peerHomeWeights), timer_,
+                        MegaMoeBackwardRestore::RestoreStage::kW1Only, 0);
+                }
             }
         }
         if (useGmDataGrad) {

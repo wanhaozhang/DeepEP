@@ -26,6 +26,7 @@ static constexpr float kMegaMoeSwigluLimitDisabled = 3.402823466e+38F;
 // so all variants share a single compiled wheel.
 enum MegaMoeBf16Switch : uint32_t {
     kMegaMoeBf16SkewPeerCut = 1U << 0,
+    kMegaMoeBf16ClearBwdControl = 1U << 1,
 };
 
 struct MegaMoeBf16TilingData {

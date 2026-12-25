@@ -129,6 +129,7 @@ __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resou
 __aicore__ inline void Fence()
 {
     PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
     SyncAll<false>();
 }
 

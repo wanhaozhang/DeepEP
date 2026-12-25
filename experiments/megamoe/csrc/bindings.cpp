@@ -147,7 +147,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("home_weights") = std::vector<torch::Tensor>{}, py::arg("planner_status") = c10::nullopt,
              py::arg("compact_replica_weights") = false, py::arg("rank_planner") = nullptr,
              py::arg("planner_inputs") = std::vector<torch::Tensor>{}, py::arg("planner_signature") = 0,
-             py::arg("rank_proportional") = false, py::arg("rank_prefix") = false)
+             py::arg("rank_proportional") = false, py::arg("rank_prefix") = false, py::arg("async_planner") = false)
         .def("backward", &BF16Plan::backward, py::arg("grad_y"), py::arg("topk_weights"), py::arg("weight1"),
              py::arg("weight2"), py::arg("counts"), py::arg("saved_state"), py::arg("dispatch_output"),
              py::arg("max_recv_tokens"), py::arg("swiglu_limit"), py::arg("save_gmm1_output"), py::arg("capture_timer"),
@@ -155,7 +155,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{},
              py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false,
-             py::arg("peer_home_weights") = c10::nullopt)
+             py::arg("peer_home_weights") = c10::nullopt, py::arg("weight_grad_out") = c10::nullopt)
         .def("close", &BF16Plan::close);
 #endif
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });
