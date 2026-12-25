@@ -183,9 +183,59 @@ with torch.no_grad():
 
 路由权重支持标准布局 `[E_local, 2F, H]` / `[E_local, H, F]`，也支持 Megatron 布局 `[E_local, H, 2F]` / `[E_local, F, H]`。W1 的输出通道按 Gate、Up 排列，`E_local = E_global / EP`。
 
-## 框架自量化共享专家
+## 框架已持有原始 MXFP8 数据和 scale 时
 
-融合共享前反向使用 `shared_precision="mxfp8"`。共享 W1/W2 与路由权重支持相同的两种顺序，其中 `E_local=1`，`F=F_shared`。每个方向提供 E4M3 数据、E8M0 scale、生产流和就绪事件。`prepare_shared_w8a8_weights` 在准备时拆分共享 W1 的 Gate 和 Up，将两者的 dgrad 矩阵沿行拼接成 kernel 的 `[2H, F_shared]` 布局，并同步重排 scale。每个参数版本准备一次。
+用公开入口 `prepare_quantized_w8a8_weights` 按阶段成组传 W1、W2。框架不需导入私有类型、手设 `forward_row_major` 或记录 DeepEP 的就绪事件。保留原有 BF16 量化入口和已包装操作数接口。
+
+每份参数为连续的 `(data, scale)`，同设备，分别为 `torch.float8_e4m3fn` 和 `torch.float8_e8m0fnu`。逻辑矩阵 `[E,R,C]` 的行向 scale 为 `[E,R,C/64,2]`，列向为 `[E,R/64,C,2]`。H、F 须为 64 的正整数倍，实际执行还需满足算子 shape 约束。F 在各组中分别取该组的中间宽度。
+
+| expert_kind | W1 data | W2 data | forward | backward 或 backward_recompute |
+|---|---|---|---|---|
+| routed | [E_local,H,2F] | [E_local,F,H] | col_data、col_scale | row_data、row_scale |
+| shared | [1,2F,H] | [1,H,F] | row_data、row_scale | col_data、col_scale |
+
+方向表示量化轴，数据维度顺序保持表中所示。即使 H=2F，也不能据方阵形状猜测是否转置。重算时相应组还要传同一参数版本的前向 W1，不用前向 W2。两组可独立选择是否重算。
+
+```python
+from deep_ep_experimental.megamoe import fp8_fp4_mega_moe, prepare_quantized_w8a8_weights
+
+def pack(kind, phase, w1, w2):
+    def planes(w, column):
+        return (w.col_data, w.col_scale) if column else (w.row_data, w.row_scale)
+
+    fwd_column = kind == "routed"
+    column = fwd_column if phase == "forward" else not fwd_column
+    return prepare_quantized_w8a8_weights(
+        planes(w1, column), planes(w2, column), expert_kind=kind, phase=phase,
+        forward_w1=planes(w1, fwd_column) if phase == "backward_recompute" else None,
+    )
+
+def supply_backward():
+    # acquire_backward 由框架实现，返回本层、同版本的反向权重。
+    r1, r2, s1, s2 = acquire_backward()
+    def phase(save):
+        return "backward_recompute" if save == "none" else "backward"
+    return (pack("routed", phase(buf.gmm1_save_type), r1, r2),
+            pack("shared", phase(buf.shared_gmm1_save_type), s1, s2))
+
+fp8_fp4_mega_moe(
+    y, w1, w2, buf, sw1, sw2, x=x,
+    prepared_weights=pack("routed", "forward", routed1, routed2),
+    prepared_shared_weights=pack("shared", "forward", shared1, shared2),
+    backward_weights_provider=supply_backward, weight_grad_dtype=torch.float32,
+    weight_grad_out=(dw1, dw2, dsw1, dsw2),
+)
+```
+
+在实际生产流上调用 `pack`，先让该流看到 AllGather 完成。DeepEP 记录组就绪事件并在消费流等待。框架负责保证参数版本和底层存储在消费期间不被原地覆盖。每个前向图的回调应绑定自己的层和版本。FlexBal 可把未注册的路由平面分阶段放入单槽，物理路径重算会保留该次前向的物理 W1。构造接口的零拷贝不包括后续对称内存暂存和副本搬运。
+
+路由两阶段和共享前向借用输入。共享反向直接从原始列布局把 W1 按 Gate、Up 分组后各转置到最终连续平面，data 为 `[2H,F]`，scale 为 `[2H,F/32]`。W2 按内核要求转置一次。调用方不要提前转置或拼接。旧接口可以直接接收框架已经转置好的布局，两种接口继续并存。
+
+设备回归入口为 [run_quantized_weights.py](../tests/w8a8/run_quantized_weights.py)。安装待测 wheel、配置 HCCL 和 SHMEM 后，用 torchrun 启动 8 或 16 个进程并传入 `--routes <冻结路由.npy> --output <报告.json>`，路由形状为 `[EP,4096,8]`。同流和跨流分别对比原接口，保留逐 rank 的八项结果、ATen 拷贝形状和完整调用 Event。
+
+## 框架自量化共享专家（已有包装对象）
+
+融合共享前反向使用 `shared_precision="mxfp8"`。共享 W1/W2 与路由权重支持相同的两种顺序，其中 `E_local=1`，`F=F_shared`。每个方向提供 E4M3 数据、E8M0 scale、生产流和就绪事件。`prepare_shared_w8a8_weights` 直接沿用已转置的共享 W1 dgrad 及对应 scale，每个参数版本准备一次。
 
 沿用路由示例中的 `weight_placeholder` 和 `PreparedW8A8Weight`。下面的 `shared_w1_mx` 和 `shared_w2_mx` 是框架包好的两份共享操作数，`dsw1/dsw2` 是分别与 `sw1/sw2` 同形的连续 FP32 输出缓冲。
 
