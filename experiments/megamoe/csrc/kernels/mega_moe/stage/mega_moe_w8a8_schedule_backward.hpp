@@ -167,6 +167,7 @@ __aicore__ inline void FusedTrain::WaitReplaySource(uint32_t rank)
     auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(rank) * 64));
     while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     cached |= bit;
 }
 
@@ -3036,10 +3037,20 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (ownerLane) {
             if (!drain.started) {
-                if (flexOwner) {
-                    // AIV0 may have skipped the phase-0 receive. All peers
-                    // must publish their current Active table before Collect.
-                    for (uint32_t r = 0; r < a.world; ++r) WaitReplaySource(r);
+                if (replayByExpert) {
+                    // SourceFenceForSharedReplay skips the phase-0 receive on AIV0
+                    // for both UDMA and MTE, even when flexOwner is false (e.g. odd bs).
+                    // Acquire every peer's phase-0 signal before Collect reads Active().
+                    if (PeerwiseSourceReady()) {
+                        for (uint32_t r = 0; r < a.world; ++r) WaitReplaySource(r);
+                    } else {
+                        for (uint32_t r = 0; r < a.world; ++r) {
+                            if (r == a.rank) continue;
+                            auto* signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, uint64_t(r) * 64));
+                            while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
+                            }
+                        }
+                    }
                     DataSyncBarrier<MemDsbT::ALL>();
                 }
                 gradientTiles_.StartDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2), true,

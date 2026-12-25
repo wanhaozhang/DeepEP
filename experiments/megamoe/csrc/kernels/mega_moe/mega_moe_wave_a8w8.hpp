@@ -1614,6 +1614,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
 
+    if (gmm2Position.expertIdx > waveEndPosition.expertIdx ||
+        (gmm2Position.expertIdx == waveEndPosition.expertIdx &&
+         gmm2Position.tokenIndexInExpert >= waveEndPosition.tokenIndexInExpert)) {
+        return;
+    }
+
     while (!IsSameExpertTokenPosition(gmm2Position, waveEndPosition) && gmm2Position.expertIdx < moeExpertPerRank_) {
         if (gmm2Position.tokenIndexInExpert == 0U) {
             uint32_t expertTokenCount =
@@ -2065,7 +2071,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 carry.Retire();
                 gmm1AddrInfo.fixCarry = gmm2AddrInfo.fixCarry = nullptr;
             }
-            if (wave && (produce || (fillShared && !sharedPrefix_))) {
+            if (wave && ((produce && lagGmm2 && !stageActivation) || (fillShared && !sharedPrefix_))) {
                 const uint32_t e = waveBeginPosition.expertIdx;
                 const uint32_t r = waveBeginPosition.tokenIndexInExpert;
                 const uint32_t end = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
@@ -2074,7 +2080,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                     e * syncWorkspaceLayout_.dispatchFlagSlotCountPerExpert + (r / GMM1_TILE_M) * INT_CACHELINE;
                 const bool gap = end > r && (ReadGmByPassDCache(dispatch) < int32_t(Min(end - r, GMM1_TILE_M)) ||
                     (!guestPrefixes.Get(0U, e) && !replica_.AllStripesReady(0, e, 1U)));
-                if (gap && produce && wave >= gmm2Queue.depth && activationReady(gmm2Queue.pending)) {
+                if (gap && produce && lagGmm2 && !stageActivation && wave >= gmm2Queue.depth &&
+                    activationReady(gmm2Queue.pending)) {
                     finishWave(wave - gmm2Queue.depth, gmm2Queue.pending);
                     retiredEarly = true;
                 } else if (gap && fillShared && !sharedPrefix_ && persistentMmadPtr) {
