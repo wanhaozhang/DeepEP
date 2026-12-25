@@ -2160,6 +2160,9 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
     const int32_t batchCapacity = rowsByPartialUb < static_cast<int32_t>(BW_TOPK_ROUTE_BATCH_ROWS)
                                       ? rowsByPartialUb
                                       : static_cast<int32_t>(BW_TOPK_ROUTE_BATCH_ROWS);
+    // Coalesce four aligned writes per owner. Batch capacity still bounds UB use,
+    // and the row-local reduction visits partials in the original order.
+    constexpr uint32_t routeBlockBytes = 4U * ALIGN_32;
     if (params_.peerRowsGroups != 0U) {
         using namespace MegaMoeBF16Impl::Wave;
         auto prefixUb = TopkGradPeerPrefixBuf_.Get<int32_t>();
@@ -2168,13 +2171,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
                     DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
         SyncFunc<HardEvent::MTE2_S>();
         const UbPeerPrefix prefix{prefixUb};
-        constexpr uint32_t rowsPerBlock = ALIGN_32 / sizeof(TopkWeightT);
+        constexpr uint32_t rowsPerBlock = routeBlockBytes / sizeof(TopkWeightT);
         for (uint32_t expert = 0; expert < expertPerRank_; ++expert) {
             const auto info =
                 DescribePeerExpert(prefix, worldSize_, expertPerRank_, expert, maxOutputSize_, params_.peerRowsGroups);
             if (info.rows == 0U) continue;
             const PeerCounts<UbPeerPrefix> counts{prefix, expertPerRank_, expert, info.rows};
-            // Visit each physical fragment once. Ownership stays in 32-byte blocks of source order.
+            // Visit each physical fragment once. Keep ownership in aligned source order.
             PeerRowCursor cursor(counts, worldSize_, rankId_, params_.peerRowsGroups, info.rows, info.firstSliceRows,
                                  0U, info.rows);
             PeerTransfer transfer{};
@@ -2182,10 +2185,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
                 const uint32_t source = transfer.sourceRank;
                 const uint32_t rows = counts.Get(source);
                 const uint32_t blocks = (rows + rowsPerBlock - 1U) / rowsPerBlock;
+                // Rotate short fragments so low-numbered workers do not issue every send.
+                const uint32_t worker = (workerIdx + source + expert) % workerNum;
                 const uint32_t quotient = blocks / workerNum, extra = blocks % workerNum;
                 const uint32_t ownBegin =
-                    (workerIdx * quotient + (workerIdx < extra ? workerIdx : extra)) * rowsPerBlock;
-                const uint32_t limit = ownBegin + (quotient + (workerIdx < extra ? 1U : 0U)) * rowsPerBlock;
+                    (worker * quotient + (worker < extra ? worker : extra)) * rowsPerBlock;
+                const uint32_t limit = ownBegin + (quotient + (worker < extra ? 1U : 0U)) * rowsPerBlock;
                 const uint32_t ownEnd = limit < rows ? limit : rows;
                 const uint32_t ordinalEnd = transfer.sourceOrdinalBegin + transfer.rowCount;
                 const uint32_t begin = ownBegin > transfer.sourceOrdinalBegin ? ownBegin : transfer.sourceOrdinalBegin;
@@ -2223,7 +2228,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ReduceAndRouteTopkGrad(
                 continue;
             }
             // Assign whole 32-byte blocks to AIVs so adjacent MTE3 writes cannot overlap.
-            constexpr int32_t rowsPerBlock = ALIGN_32 / static_cast<int32_t>(sizeof(TopkWeightT));
+            constexpr int32_t rowsPerBlock = routeBlockBytes / sizeof(TopkWeightT);
             const int32_t ownershipBlocks = static_cast<int32_t>(
                 Ops::Base::CeilDiv(static_cast<uint32_t>(rankRows), static_cast<uint32_t>(rowsPerBlock)));
             const int32_t blocksPerCore = ownershipBlocks / static_cast<int32_t>(workerNum);
