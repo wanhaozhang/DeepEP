@@ -143,8 +143,20 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             extensions = [n for n in libraries if n.startswith(component + "_C.")]
             if len(extensions) != 1 or any(component + n not in names for n in required):
                 raise RuntimeError("Incomplete MegaMoE wheel")
-            if len(libraries) != 2:
-                raise RuntimeError("MegaMoE wheel must contain exactly one Host extension and one device library")
+            expected = {extensions[0], component + "libmegamoe_kernel.so"}
+            # Older wheels did not advertise separate training extensions.
+            mode = info["megamoe"].get("build_mode")
+            variants = []
+            if mode in ("full", "train", "w8a8_train"):
+                variants.append("native")
+            for variant in variants:
+                prefix = component + f"_{variant}_C."
+                matches = [n for n in libraries if n.startswith(prefix)]
+                if len(matches) != 1 or component + f"_{variant}/api.py" not in names:
+                    raise RuntimeError(f"Incomplete MegaMoE {variant} training extension")
+                expected.update((matches[0], component + f"libmegamoe_w8a8_{variant}.so"))
+            if len(libraries) != len(expected) or set(libraries) != expected:
+                raise RuntimeError("Incomplete MegaMoE wheel: expected one device library per Host extension")
         elif members:
             raise RuntimeError("MegaMoE payload in an OFF wheel; use a fresh build directory")
         component = "deep_ep_experimental/ep_gmm_fused/"

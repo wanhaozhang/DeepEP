@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, wraps
 import importlib
 import os
 import threading
@@ -140,6 +140,8 @@ class SymmBuffer:
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
+    _training_api = None
+
     def __init__(
         self,
         group: ProcessGroup | StoreGroup,
@@ -155,6 +157,7 @@ class SymmBuffer:
         ranks_per_node: int = 0,
         timeout: int = 120,
         need_grad: bool = False,
+        flexbal: bool = False,
         gmm1_save_type: str = "bf16",
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
@@ -343,6 +346,25 @@ class SymmBuffer:
             self._symmetric_weight_range = (arena.local_address(0, 1), arena.symmetric_address(0, 1), arena.size)
         if bf16:
             self._runtime.barrier()
+
+    @wraps(__init__)
+    def __new__(cls, *args, **kwargs):
+        if cls is SymmBuffer:
+            mma_type = args[7] if len(args) > 7 else kwargs.get("mma_type", "fp8xfp4")
+            flexbal = kwargs.get("flexbal", False)
+            if type(flexbal) is not bool:
+                raise TypeError("flexbal must be bool")
+            if mma_type == "fp8xfp8" and kwargs.get("need_grad") is True:
+                # Resolve once, before plan construction. The two device ABIs are independent.
+                if flexbal:
+                    raise ValueError("This build does not include FlexBal W8A8")
+                else:
+                    from ._native import api
+
+                return object.__new__(api.SymmBuffer)
+            if flexbal:
+                raise ValueError("Use BalancedBF16Buffer for balanced BF16 training")
+        return object.__new__(cls)
 
     def _symmetric_weight_addresses(self, planes):
         sym_range = getattr(self, "_symmetric_weight_range", None)
@@ -660,14 +682,27 @@ def mega_moe(
     shared_l2_weights=None,
     out=None,
     timer=None,
+    activation_clamp=None,
+    weight_grad_dtype=None,
+    weight_grad_out=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
     x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
     FP8 is copied into the original communication record, never dequantized/requantized.
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
-    No backward or graph guarantee yet.
+    W8A8 training uses the plan selected when creating the buffer.
     """
+    training = getattr(sym_buffer, "_training_api", None)
+    if training is not None:
+        return training.mega_moe(
+            x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer,
+            shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
+            out=out, timer=timer, activation_clamp=activation_clamp,
+            weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
+        )
+    if activation_clamp is not None or weight_grad_dtype is not None or weight_grad_out is not None:
+        raise ValueError("Training arguments require W8A8 training")
     return _run(
         x,
         topk_idx,
@@ -786,6 +821,24 @@ def _run(
         return result
 
 
+def prepare_shared_w8a8_weights(*args, **kwargs):
+    from ._native.api import prepare_shared_w8a8_weights as prepare
+
+    return prepare(*args, **kwargs)
+
+
+def prepare_w8a8_weights(*args, **kwargs):
+    """Prepare local weights or register them with the selected training buffer."""
+    owner = kwargs.get("sym_buffer")
+    if owner is not None:
+        if not getattr(owner, "flexbal", False):
+            kwargs.pop("sym_buffer")
+        return owner._training_api.prepare_w8a8_weights(*args, **kwargs)
+    from ._native.api import prepare_w8a8_weights as prepare
+
+    return prepare(*args, **kwargs)
+
+
 def fp8_fp4_mega_moe(
     y: Tensor,
     l1_weights: WeightPair,
@@ -801,6 +854,11 @@ def fp8_fp4_mega_moe(
     *,
     x: Tensor | None = None,
     timer: Tensor | None = None,
+    prepared_weights=None,
+    prepared_shared_weights=None,
+    backward_weights_provider=None,
+    weight_grad_dtype=None,
+    weight_grad_out=None,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -809,6 +867,19 @@ def fp8_fp4_mega_moe(
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
     Routed weights are applied after GMM2; see README numerical compatibility.
     """
+    training = getattr(sym_buffer, "_training_api", None)
+    if training is not None:
+        return training.fp8_fp4_mega_moe(
+            y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
+            cumulative_local_expert_recv_stats, recipe, activation, activation_clamp, fast_math,
+            x=x, timer=timer, prepared_weights=prepared_weights, prepared_shared_weights=prepared_shared_weights,
+            backward_weights_provider=backward_weights_provider, weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
+        )
+    if any(value is not None for value in (
+        prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
+    )):
+        raise ValueError("Training arguments require W8A8 training")
     if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
         raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU, no clamp, default math only")
     if not isinstance(sym_buffer, SymmBuffer):

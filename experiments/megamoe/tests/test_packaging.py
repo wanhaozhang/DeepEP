@@ -46,7 +46,7 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     assert len({row[1] for row in outputs}) == 5
 
 
-def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None):
+def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None, variants=()):
     entries = {
         "deep_ep/_C.fake.so": b"not-an-executable",
         "deep_ep/_build_info.json": json.dumps(
@@ -94,6 +94,11 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
         runtime[name] = hashlib.sha256(data).hexdigest()
     info = json.loads(entries["deep_ep/_build_info.json"])
     info["shmem_runtime"] = runtime
+    if variants:
+        info["megamoe"]["build_mode"] = "full"
+        for variant in variants:
+            for path in (f"_{variant}/api.py", f"_{variant}_C.fake.so", f"libmegamoe_w8a8_{variant}.so"):
+                entries["deep_ep_experimental/megamoe/" + path] = b"fixture"
     entries["deep_ep/_build_info.json"] = json.dumps(info).encode()
     entries["test.dist-info/licenses/cann.LICENSE"] = b"fixture"
     if omit is not None:
@@ -248,3 +253,14 @@ def test_megamoe_build_keeps_strict_sdk_validation(tmp_path, fault, monkeypatch)
                 "SHMEM_ROOT": str(sdk),
             }
         )
+
+
+@pytest.mark.parametrize("missing", [None, "_native_C.fake.so", "libmegamoe_w8a8_native.so"])
+def test_training_wheel_requires_complete_variant_pairs(tmp_path, missing):
+    validate = load(ROOT / "scripts/validate_package.py")
+    path = wheel(tmp_path, True, True, variants=("native",), omit=missing)
+    if missing is None:
+        assert validate.inspect_wheel(path)["megamoe"]["build_mode"] == "full"
+    else:
+        with pytest.raises(RuntimeError, match="Incomplete MegaMoE"):
+            validate.inspect_wheel(path)
