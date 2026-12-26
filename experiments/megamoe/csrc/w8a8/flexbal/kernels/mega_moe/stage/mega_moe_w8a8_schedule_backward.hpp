@@ -889,6 +889,8 @@ __aicore__ inline bool FusedTrain::SendNextDxTile(uint32_t& visit, uint32_t& seq
         } else if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(FlagAddress(DX_SEQUENCE, expert, worker))) <=
                    static_cast<int32_t>(sequence)) {
             return false;
+        } else {
+            DataSyncBarrier<MemDsbT::ALL>();
         }
         const auto coord = scheduler.GetBlockCoord(job);
         const auto shape = scheduler.GetActualBlockShape(coord);
@@ -1021,12 +1023,13 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
                     if (!dp || expert != dp->lastExpert || sequence != 0U || dp->nextRow >= dp->rows) continue;
                     // DZ_DONE for the final expert proves all dP products are available.
                     if (dp->readyProducers != VCores() &&
-                           ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
-                               FlagAddress(DZ_DONE, a.experts - 1U, 0))) >= static_cast<int32_t>(VCores())) {
+                        ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+                            FlagAddress(DZ_DONE, a.experts - 1U, 0))) < static_cast<int32_t>(VCores())) continue;
+                    if (ReadGmByPassDCache(counters + 1) >= columns) break;
+                    if (dp->readyProducers != VCores()) {
+                        DataSyncBarrier<MemDsbT::ALL>();
                         dp->readyProducers = VCores();
                     }
-                    if (dp->readyProducers != VCores()) continue;
-                    if (ReadGmByPassDCache(counters + 1) >= columns) break;
     #ifdef DEEPEP_MEGAMOE_UDMA
                     RetireDxPut();
     #endif
@@ -1042,6 +1045,7 @@ __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& visit, uint32_t&
                     PipeBarrier<PIPE_ALL>();
                 }
             }
+            DataSyncBarrier<MemDsbT::ALL>();
             SendDxRows(expert, row + band.start, band.count, col, width, wait);
             if (split) {
                 dxSentHalf_ = nextHalf;
@@ -1106,6 +1110,7 @@ __aicore__ inline void FusedTrain::RunSharedGradient(bool borrowed)
     // Shared and routed tiles use the same L1 and event credits. Retire the
     // preceding routed tile before the full shared projection resets MMAD.
     PipeBarrier<PIPE_ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
     const uint32_t job = sharedGradientJob_;
     // After each dW1, skip its paired dX projection if the row stream did it.
     if (a.shared.transposeWeightGrad && job == 1U) {
@@ -1166,6 +1171,7 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, ui
         const auto coord = WeightBlockCoord(params.problemShape, dw2Job_), shape = scheduler.GetActualBlockShape(coord);
         MegaMoeTrainTimerPassiveScope tile(timer_, MegaMoeTrainTimer::AIC_BW_DW2, donor, coord.m() * 256, shape.m(),
                                            coord.n() * 256, 256, 256, k, shape.n(), flex ? 0x4269 : 0U);
+        DataSyncBarrier<MemDsbT::ALL>();
         RunGradientJob(params, dw2Job_, donor, 1);
         if (a.balanceMap) {
             SetFlag<HardEvent::FIX_S>(7);
@@ -1569,7 +1575,8 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     }
                     if (dyReady) {
                         PipeBarrier<PIPE_ALL>();
-                        // Every dY row count was observed above and stays monotonic until kernel exit.
+                        // rowsReady skips the per-group waits, so acquire the observed dY rows here.
+                        DataSyncBarrier<MemDsbT::ALL>();
                         PrepareDExpert(e, true);
                         preparedD = true;
                     }
@@ -2071,6 +2078,7 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
         poll.Stop();
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, e, coord.m() * 256, 256,
                                             coord.n() * 256, 256, 256, k, 256, 0x4237);
+        DataSyncBarrier<MemDsbT::ALL>();
         RunGradientJob(MakeDw1Params(e, k), local.job, e, 0);
         local.RetireTile(2U * Dw2Jobs());
         return true;
@@ -2100,7 +2108,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed,
                                         columns, borrowed ? 0x4268 : 0U);
 
     const auto dw1Params = MakeDw1Params(e, k);
-    if (readyGrad_) DataSyncBarrier<MemDsbT::ALL>();
+    DataSyncBarrier<MemDsbT::ALL>();
     RunGradientJob(dw1Params, job, e, 0, pending);
     if (readyGrad_) {
 #ifdef DEEPEP_MEGAMOE_TIMER
@@ -2117,6 +2125,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed,
             const uint32_t nextStripe = WeightBlockCoord(
                 Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, nextDw1Job).m() % DzStripes();
             nextReady = ReadGmByPassDCache(DzStripeReady(e, nextStripe)) >= static_cast<int32_t>(Rows(e));
+            if (nextReady) DataSyncBarrier<MemDsbT::ALL>();
         }
         if (nextReady) {
             if (a.transposeWeightGrad) {
@@ -2224,6 +2233,7 @@ __aicore__ inline bool FusedTrain::WaitDw2InputsWithDw1(uint32_t e)
             poll.Stop();
             RetireBorrowedFix(credit);
         }
+        if (lines.count) DataSyncBarrier<MemDsbT::ALL>();
         return lines.count == 1U && lines.required == static_cast<int32_t>(VCores());
     };
     if (e == hotExpert_) {

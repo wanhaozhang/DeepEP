@@ -920,10 +920,15 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
 #else
             constexpr bool ready = false;
 #endif
-            if (!ready) WaitFlagValue(DB_SEQUENCE, e, worker, sequence);
             const bool paired = helpFirst && sequence <= 4U;
             const uint32_t first = paired ? sub * 2U : sub;
             const uint32_t end = paired ? 2U : sub + 1U;
+            if (!ready) {
+                WaitFlagValue(DB_SEQUENCE, e, worker, sequence);
+            } else if (first < end && first * 128U < extent) {
+                // The replay probe bypassed WaitFlagValue. Only a live half consumes dB.
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
             for (uint32_t halfIdx = first; halfIdx < end; ++halfIdx) {
                 const uint32_t offset = halfIdx * 128U;
                 const uint32_t remaining = extent > offset ? extent - offset : 0U;

@@ -490,6 +490,7 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
                     if (context.sharedOutput) {
                         if (!groupReady &&
                             ReadGmByPassDCache(context.sharedDownReady + g * INT_CACHELINE) >= int32_t(sharedTarget)) {
+                            DataSyncBarrier<MemDsbT::ALL>();
                             groupReady = true;
                         }
                         if (groupReady) {

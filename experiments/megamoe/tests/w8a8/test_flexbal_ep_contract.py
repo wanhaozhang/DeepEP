@@ -1,5 +1,8 @@
 """Exercise the proportional routing oracle across the product EP range."""
 
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -50,8 +53,6 @@ def test_proportional_remap_conserves_tokens_with_hot_and_empty_experts(ep):
 
 def test_cross_core_bypass_release_fences():
     """Guard against removing DataSyncBarrier<MemDsbT::ALL>() around cross-core bypass flag releases."""
-    from pathlib import Path
-
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     root = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
     common = csrc / "kernels" / "mega_moe"
@@ -151,8 +152,6 @@ def test_cross_core_bypass_release_fences():
 
 
 def test_no_ddr_barriers_or_normal_grad_l2_and_aligned_planner_slices() -> None:
-    from pathlib import Path
-
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     root = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
     common = csrc / "kernels" / "mega_moe"
@@ -180,8 +179,6 @@ def _check_flag_acquires(root):
 
 
 def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
-    from pathlib import Path
-
     root = Path(__file__).resolve().parents[2] / "csrc" / "w8a8" / "flexbal" / "kernels" / "mega_moe"
     wave = (root / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
     assert "if (gap && produce && lagGmm2 && !stageActivation && wave >= gmm2Queue.depth &&" in wave
@@ -222,8 +219,6 @@ def test_flexbal_plan_round_trips_through_public_remapper():
 
 def test_acquire_fast_paths_have_dsb_all() -> None:
     """Every bypass-flag acquire fast path must issue DSB ALL before consuming payload."""
-    from pathlib import Path
-
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     flex = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
     wave = (flex / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
@@ -259,8 +254,9 @@ def test_acquire_fast_paths_have_dsb_all() -> None:
         start = bwd.index(fn_name)
         end = bwd.index("\n}", start)
         assert "DataSyncBarrier<MemDsbT::ALL>();" in bwd[start:end], f"{fn_name} missing acquire DSB ALL"
-    assert "if (dyReady) {\n                        DataSyncBarrier<MemDsbT::ALL>();" in bwd
-    assert "if (nextReady) DataSyncBarrier<MemDsbT::ALL>();" in bwd
+    db = _body(bwd, "FusedTrain::ComputeDBTiles(")
+    assert _body(db, "if (dyReady)") == _ACQUIRE
+    assert f"if (nextReady) {_ACQUIRE}" in db
 
     native = csrc / "w8a8" / "native" / "kernels" / "mega_moe"
     ngmm1 = (native / "stage" / "mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
@@ -294,10 +290,112 @@ def test_acquire_fast_paths_have_dsb_all() -> None:
     assert "if (ReadGmByPassDCache(sig_addr) != cmp_val) {\n                DataSyncBarrier<MemDsbT::ALL>();\n                return;\n            }" in bf16_wave
 
 
+_W8A8 = Path(__file__).resolve().parents[2] / "csrc" / "w8a8"
+_STAGE = _W8A8 / "flexbal" / "kernels" / "mega_moe" / "stage"
+_ACQUIRE = "DataSyncBarrier<MemDsbT::ALL>();"
+
+
+def _body(source, marker):
+    """Isolate a single function, lambda or branch, ignoring whitespace and comments."""
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
+    assert code.count(marker) == 1, marker
+    start = code.index("{", code.index(marker) + len(marker))
+    depth = 1
+    for i in range(start + 1, len(code)):
+        depth += (code[i] == "{") - (code[i] == "}")
+        if not depth:
+            return " ".join(code[start + 1 : i].split())
+    raise AssertionError(f"Unclosed block after {marker}")
+
+
+def test_early_dy_and_deferred_x_acquire_before_load():
+    code = (_STAGE / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    consume = _body(code, "FusedTrain::ConsumeGradientTiles(")
+    dy = _body(consume, "if (dyReady)")
+    assert dy.startswith(f"PipeBarrier<PIPE_ALL>(); {_ACQUIRE} PrepareDExpert(e, true);")
+    assert _ACQUIRE not in _body(consume.split("bool dyReady = true;")[1], "for (uint32_t r = 0; r < m; r += 256U)")
+
+    # Only row-ready X is deferred. Both quantizers acquire each group before its first DMA.
+    assert "UsesReplayRowReady(e) && !xReady(e)) deferredX = e;" in consume
+    assert "PrepareXExpert(deferredX, false);" in _body(consume, "if (!sub && deferredX != UINT32_MAX && xReady(deferredX))")
+    assert "!forward && UsesReplayRowReady(e)" in _body(code, "FusedTrain::PrepareXExpert(")
+    assert _body(code, "FusedTrain::WaitReplayRows(").endswith(f"}} {_ACQUIRE}")
+    quant = (_STAGE / "mega_moe_w8a8_requantize_backward.hpp").read_text(encoding="utf-8")
+    for name in ("RequantizeTokenTiles", "RequantizeToken"):
+        body = _body(quant, f"FusedTrain::{name}(")
+        assert body.index("if (waitReplay &&") < body.index("WaitReplayRows(") < body.index("DataCopyPad(")
+
+
+def test_backward_gradient_acquires_are_on_success_only():
+    code = (_STAGE / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    for name in ("CanBorrowDw2", "CanBorrowSharedGradient"):
+        assert _ACQUIRE not in _body(code, f"FusedTrain::{name}(")
+    dhp = _body(code, "FusedTrain::WaitDhpInput(")
+    assert f"); {_ACQUIRE} RunGradientJob(params, dw2Job_, donor, 1);" in dhp
+    shared = _body(code, "FusedTrain::RunSharedGradient(")
+    assert shared.startswith(f"PipeBarrier<PIPE_ALL>(); {_ACQUIRE}")
+
+    dw2 = _body(code, "FusedTrain::WaitDw2InputsWithDw1(")
+    wait = _body(dw2, "const auto waitProducers =")
+    assert wait.count(_ACQUIRE) == 1
+    assert f"RetireBorrowedFix(credit); }} if (lines.count) {_ACQUIRE} return lines.count ==" in wait
+    assert _ACQUIRE not in _body(wait, "while (!lines.Reached(ReadGmByPassDCache(ptr)))")
+
+    local = _body(code, "FusedTrain::TryRunLocalDw1(")
+    assert _ACQUIRE not in _body(local, "while (local.xReady < GetBlockNum())")
+    assert f"); {_ACQUIRE} RunGradientJob(MakeDw1Params(e, k), local.job, e, 0);" in local
+    dw1 = _body(code, "FusedTrain::RunReadyDw1Tile(")
+    assert f"MakeDw1Params(e, k); {_ACQUIRE} RunGradientJob(dw1Params, job, e, 0, pending);" in dw1
+    stripe = _body(dw1, "if (DzStripes())")
+    assert stripe.endswith(f"if (nextReady) {_ACQUIRE}")
+    assert dw1.index("DzStripeReady(") < dw1.index("if (nextReady)") < dw1.index("cubeGemm->PrefetchNext(")
+
+
+def test_native_db_replay_probe_acquires_only_consumed_halves():
+    stage = _W8A8 / "native" / "kernels" / "mega_moe" / "stage"
+    code = (stage / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    consume = _body(_body(code, "FusedTrain::ConsumeGradientTiles("), "const auto consume =")
+    assert "window.pending && ReadGmByPassDCache(" in consume
+    assert _body(consume, "if (!ready)") == "WaitFlagValue(DB_SEQUENCE, e, worker, sequence);"
+    fast = "else if (first < end && first * 128U < extent)"
+    assert _body(consume, fast) == _ACQUIRE
+    assert consume.index("FlagAddress(DB_SEQUENCE,") < consume.index(fast) < consume.index("ConsumeGradientTile(")
+    assert consume.count(_ACQUIRE) == 1
+
+
+def test_dx_and_dp_send_acquires_follow_successful_probes():
+    code = (_STAGE / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    tile = _body(code, "FusedTrain::SendNextDxTile(")
+    assert "WaitFlagValue(DX_SEQUENCE," in _body(tile, "if (wait)")
+    assert f"return false; }} else {{ {_ACQUIRE} }}" in tile
+    assert tile.index("ReadGmByPassDCache(") < tile.index(_ACQUIRE) < tile.index("SendTile(")
+    group = _body(code, "FusedTrain::SendNextDxRowGroup(")
+    band = _body(group, "if (band.count)")
+    assert _ACQUIRE not in _body(band, "while (true)")
+    assert f"}} }} {_ACQUIRE} SendDxRows(" in band
+    wait = _body(band, "while (ReadGmByPassDCache(counters + 1) < columns)")
+    assert f"if (dp->readyProducers != VCores()) {{ {_ACQUIRE} dp->readyProducers = VCores();" in wait
+    assert wait.index("FlagAddress(DZ_DONE,") < wait.index(">= columns) break;") < wait.index(_ACQUIRE)
+    assert wait.index(_ACQUIRE) < wait.index("ComputeDp(")
+    assert band.count(_ACQUIRE) == 2
+
+
+def test_shared_down_and_input_handshake_acquire_before_load():
+    code = (_W8A8 / "common/kernels/mega_moe/stage/mega_moe_unpermute.hpp").read_text(encoding="utf-8")
+    tokens = _body(code, "void UnpermuteTokens(")
+    fast = "if (!groupReady && ReadGmByPassDCache(context.sharedDownReady"
+    assert _body(tokens, fast) == f"{_ACQUIRE} groupReady = true;"
+    assert tokens.index(fast) < tokens.index("DataCopy(sharedBuf, sharedGm[")
+    assert "WaitUntilGmFlagAtLeast(context.sharedDownReady" in _body(tokens, "if (!sharedIssued)")
+    utils = (_STAGE.parent / "common/mega_moe_utils.hpp").read_text(encoding="utf-8")
+    sync = _body(utils, "template <bool Aiv1Only>")
+    arrival = "SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);"
+    assert sync.count(arrival) == 2 and sync.endswith(f"{arrival} {_ACQUIRE}")
+    assert _ACQUIRE not in _body(utils, "void SyncTopkValidIndexSendCores(").split("for (uint32_t peer")[1]
+
+
 def test_p2_host_and_diagnostic_guards() -> None:
     """Verify diagnostic stageActivation guard, 32B planner alignment checks, and late generation increments."""
-    from pathlib import Path
-
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     flex = csrc / "w8a8" / "flexbal"
     wave = (flex / "kernels" / "mega_moe" / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")

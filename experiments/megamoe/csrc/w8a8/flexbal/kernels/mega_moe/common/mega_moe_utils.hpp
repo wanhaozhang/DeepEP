@@ -744,6 +744,8 @@ __aicore__ inline void CrossRankSyncInWorldSize(GM_ADDR rankSyncInWorldPtr, uint
     DataSyncBarrier<MemDsbT::ALL>();
     PipeBarrier<PIPE_ALL>();
     SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);
+    // The first phase is ordered by the handshake. Acquire the final arrivals before dispatch.
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 template <AscendC::HardEvent event, int32_t eventId>
