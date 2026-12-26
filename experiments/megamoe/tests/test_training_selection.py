@@ -1,6 +1,7 @@
 """Host-only checks for W8A8 selection and the shared public buffer ABI."""
 
 import inspect
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -74,3 +75,66 @@ def test_prepared_weight_types_shared_between_variants():
 
     assert flex.PreparedW8A8Weight is plain.PreparedW8A8Weight
     assert flex.PreparedSharedW8A8Weights is plain.PreparedSharedW8A8Weights
+
+
+@pytest.mark.parametrize("mode", ["flexbal_train", "flexbal_dev", "w8a8_train", "train", "full"])
+def test_flexbal_extension_ownership(monkeypatch, mode):
+    from deep_ep_experimental.megamoe._flexbal import api as flex
+
+    primary = mode not in ("train", "full")
+    main = SimpleNamespace(build_mode=mode, api_protocol=16 if primary else 6)
+    extra = SimpleNamespace(build_mode=mode, api_protocol=16)
+    modules = {api.__package__ + "._C": main}
+    if not primary:
+        modules[".._flexbal_C"] = extra
+    loader = Mock(side_effect=lambda name, *args: modules[name])
+    for module in (api, flex):
+        monkeypatch.setattr(module, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
+        monkeypatch.setattr(module, "importlib", SimpleNamespace(import_module=loader))
+        module._extension.cache_clear()
+    try:
+        assert api.build_mode() == mode
+        assert flex._extension() is (main if primary else extra)
+        assert loader.call_count == (1 if primary else 2)
+        if primary:
+            assert flex.build_mode() == mode
+        api._extension.cache_clear()
+        main.api_protocol = 6 if primary else 16
+        with pytest.raises(RuntimeError, match="versions differ"):
+            api._extension()
+    finally:
+        api._extension.cache_clear()
+        flex._extension.cache_clear()
+
+
+def test_offline_shared_snapshot_uses_flexbal_without_changing_native(monkeypatch):
+    from deep_ep_experimental.megamoe._flexbal import api as flex
+
+    shared = (object(), object())
+    routed = (object(), object())
+    snapshot = Mock()
+    plain = Mock()
+    monkeypatch.setattr(flex, "prepare_w8a8_weights", snapshot)
+    monkeypatch.setattr(native, "prepare_w8a8_weights", plain)
+    assert api.prepare_w8a8_weights(*routed, shared_weights=shared) is snapshot.return_value
+    snapshot.assert_called_once_with(*routed, shared_weights=shared)
+    options = dict(sym_buffer=None, symmetric_layer=None, shared_weights=shared, weight_quant="2d")
+    assert api.prepare_w8a8_weights(*routed, **options) is snapshot.return_value
+    snapshot.assert_called_with(*routed, **options)
+    assert api.prepare_w8a8_weights(*routed) is plain.return_value
+    plain.assert_called_once_with(*routed)
+
+
+@pytest.mark.parametrize("phase", ["both", "forward", "backward", "backward_recompute"])
+def test_offline_shared_phase_reaches_both_quantizers(monkeypatch, phase):
+    pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe._flexbal import _w8a8, _w8a8_flexbal
+
+    routed, shared = Mock(), Mock()
+    monkeypatch.setattr(_w8a8, "prepare_weights", routed)
+    monkeypatch.setattr(_w8a8_flexbal, "prepare_shared_weights", shared)
+    w1, w2 = SimpleNamespace(device="cpu"), object()
+    pair = (object(), object())
+    assert api.prepare_w8a8_weights(w1, w2, phase=phase, shared_weights=pair) is shared.return_value
+    routed.assert_called_once_with(w1, w2, "2d", phase=phase)
+    shared.assert_called_once_with(routed.return_value, pair, "cpu", phase=phase)

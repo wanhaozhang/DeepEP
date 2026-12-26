@@ -46,7 +46,7 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     assert len({row[1] for row in outputs}) == 5
 
 
-def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None, variants=()):
+def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None, variants=(), mode=None):
     entries = {
         "deep_ep/_C.fake.so": b"not-an-executable",
         "deep_ep/_build_info.json": json.dumps(
@@ -94,8 +94,11 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
         runtime[name] = hashlib.sha256(data).hexdigest()
     info = json.loads(entries["deep_ep/_build_info.json"])
     info["shmem_runtime"] = runtime
+    if mode:
+        info["megamoe"]["build_mode"] = mode
+        entries["deep_ep_experimental/megamoe/_flexbal/api.py"] = b"fixture"
     if variants:
-        info["megamoe"]["build_mode"] = "full"
+        info["megamoe"].setdefault("build_mode", "full")
         for variant in variants:
             for path in (f"_{variant}/api.py", f"_{variant}_C.fake.so", f"libmegamoe_w8a8_{variant}.so"):
                 entries["deep_ep_experimental/megamoe/" + path] = b"fixture"
@@ -264,3 +267,16 @@ def test_training_wheel_requires_complete_variant_pairs(tmp_path, missing):
     else:
         with pytest.raises(RuntimeError, match="Incomplete MegaMoE"):
             validate.inspect_wheel(path)
+
+
+@pytest.mark.parametrize("mode", ["flexbal_train", "flexbal_dev", "w8a8_train"])
+def test_primary_flexbal_wheel(tmp_path, mode):
+    validate = load(ROOT / "scripts/validate_package.py")
+    args = dict(mode=mode, variants=("native",) if mode == "w8a8_train" else ())
+    path = wheel(tmp_path, True, True, **args)
+    assert validate.inspect_wheel(path)["megamoe"]["build_mode"] == mode
+    with pytest.raises(RuntimeError, match="primary FlexBal"):
+        validate.inspect_wheel(wheel(tmp_path, True, True, omit="_flexbal/api.py", **args))
+    stale = "deep_ep_experimental/megamoe/_flexbal_C.fake.so"
+    with pytest.raises(RuntimeError, match="one device library"):
+        validate.inspect_wheel(wheel(tmp_path, True, True, extra=stale, **args))

@@ -206,3 +206,15 @@ def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
         assert wait.index("ReadGmByPassDCache(signal)") < wait.index("DataSyncBarrier<MemDsbT::ALL>();") < wait.index(
             "cached |= bit;"
         )
+
+
+def test_flexbal_plan_round_trips_through_public_remapper():
+    from deep_ep_experimental.megamoe import FixedOwnerPlan
+    from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids as public_remap
+    from deep_ep_experimental.megamoe._flexbal.balancing_plan import identity_plan
+
+    counts = np.ones((2, 4), dtype=np.int32)
+    plan = identity_plan(counts, home_experts=2, replica_slots=2, max_recv_tokens=8)
+    assert isinstance(plan, FixedOwnerPlan)
+    ids = np.arange(4, dtype=np.int32).reshape(2, 2)
+    np.testing.assert_array_equal(public_remap(plan, 0, ids), [[0, 1], [4, 5]])
