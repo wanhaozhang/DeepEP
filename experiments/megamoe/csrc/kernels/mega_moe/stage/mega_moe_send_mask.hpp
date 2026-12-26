@@ -266,6 +266,7 @@ __aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t ex
             }
         }
     }
+    if (totalItems > 0) DataSyncBarrier<MemDsbT::ALL>();
     return totalItems;
 }
 

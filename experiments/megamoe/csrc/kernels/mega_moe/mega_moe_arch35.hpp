@@ -595,6 +595,7 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
         cursor.tileCount =
             Ops::Base::CeilDiv(commonConfig_.tokenNum, GMM1_TILE_M) *
             Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(L1_TILE_N));
+        if (cursor.nextTile < cursor.tileCount) DataSyncBarrier<MemDsbT::ALL>();
     }
     if (cursor.nextTile < cursor.tileCount) {
         // AIV1 did not enter shared GMM1. Rebind its separate epilogue and shared GM views;
