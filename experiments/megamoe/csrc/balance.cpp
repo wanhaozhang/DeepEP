@@ -121,9 +121,11 @@ void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& 
                 "balance operands must be on the plan device");
     TORCH_CHECK(first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16,
                 "balance operands must be BF16");
-    TORCH_CHECK(first.size(0) == experts && first.size(1) == 2 * config_.ffn && first.size(2) == config_.hidden &&
-                    second.size(0) == experts && second.size(1) == config_.hidden && second.size(2) == config_.ffn,
-                "balance operands must use canonical [E,2F,H]/[E,H,F] layout");
+    const auto h = config_.hidden, f = config_.ffn;
+    const bool canonical = first.size(1) == 2 * f && first.size(2) == h && second.size(1) == h && second.size(2) == f;
+    const bool megatron = first.size(1) == h && first.size(2) == 2 * f && second.size(1) == f && second.size(2) == h;
+    TORCH_CHECK(first.size(0) == experts && second.size(0) == experts && (canonical || megatron),
+                "balance operands must be a matching canonical or Megatron BF16 weight pair");
 }
 
 void BalancePlan::CheckMap(const torch::Tensor& mapping) const
@@ -320,6 +322,8 @@ void BalancePlan::restore_replica_weights(torch::Tensor weight1, torch::Tensor w
     TORCH_CHECK(config_.replicas > 0, "restore_replica_weights requires replica_slots > 0");
     const bool compact = output1.size(0) == config_.replicas;
     CheckWeights(output1, output2, compact ? config_.replicas : config_.home + config_.replicas);
+    TORCH_CHECK(weight1.size(1) == output1.size(1) && weight2.size(1) == output2.size(1),
+                "replica outputs must preserve the home layout");
     torch::Tensor replicaOut1 = output1;
     torch::Tensor replicaOut2 = output2;
     if (!compact) {
@@ -422,8 +426,8 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::reduce_gradients(torch::Te
     CheckAlive();
     CheckWeights(grad1, grad2, config_.home + config_.replicas);
     CheckMap(physical_to_logical);
-    auto output1 = torch::empty({config_.home, 2 * config_.ffn, config_.hidden}, grad1.options());
-    auto output2 = torch::empty({config_.home, config_.hidden, config_.ffn}, grad2.options());
+    auto output1 = torch::empty({config_.home, grad1.size(1), grad1.size(2)}, grad1.options());
+    auto output2 = torch::empty({config_.home, grad2.size(1), grad2.size(2)}, grad2.options());
     const auto stream = c10_npu::getCurrentNPUStream();
     mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(grad1), Ptr(grad2),
                                Ptr(physical_to_logical), Ptr(output1), Ptr(output2), &config_, true);

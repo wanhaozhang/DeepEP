@@ -44,7 +44,7 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL
 __aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
 
 template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false,
-          bool WideM = false, bool RotateJobs = false>
+          bool WideM = false, bool RotateJobs = false, bool SplitRight = false>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k,
                               const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr,
@@ -57,7 +57,7 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
                                            Copy<LA, LB>>;
     MM mm(resource);
     auto a = tla::MakeTensor(Plane(left, CacheLeft), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
-    auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, n), Catlass::Arch::PositionGM{});
+    auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, SplitRight ? 2 * n : n), Catlass::Arch::PositionGM{});
     auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
     constexpr uint32_t tileM = WideM ? MegaMoeImpl::kSharedWideRows : MegaMoeImpl::kSharedDownRows;
     constexpr uint32_t tileN = MegaMoeImpl::kSharedDownColumns;
@@ -115,6 +115,15 @@ __aicore__ inline void Projections(const SharedBF16Args& s, Catlass::Arch::Resou
 {
     using namespace MegaMoeBF16ForwardCatlassImpl;
     using namespace MegaMoeBF16Impl::Wave;
+    if (s.megatron) {
+        // Both [H,F] submatrices keep the original [H,2F] row stride.
+        for (uint32_t part = 0; part < 2; ++part) {
+            Matmul<Row, Row, false, false, false, false, false, true>(
+                resource, s.x, s.w1 + uint64_t(part) * s.f * 2,
+                s.gateUp + uint64_t(part) * s.m * s.f * 2, s.m, s.f, s.h);
+        }
+        return;
+    }
     if (s.f % kPairedColumns != 0) {
         Matmul<Row, Col>(resource, s.x, s.w1, s.gateUp, s.m, s.f, s.h);
         Matmul<Row, Col>(resource, s.x, s.w1 + uint64_t(s.f) * s.h * 2, s.gateUp + uint64_t(s.m) * s.f * 2,
@@ -332,6 +341,11 @@ __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDev
 {
     MegaMoeTrainTimerFixedScope timer(capture, MegaMoeTrainTimer::AIC_SHARED_DOWN, true);
     Catlass::Arch::Resource<Arch> resource;
+    if (s.megatron) {
+        Matmul<Row, Row, false, false, true, true>(
+            resource, s.activation, s.w2, s.output, s.m, s.h, s.f, &s, capture, OutputReady(s));
+        return;
+    }
     Matmul<Row, Col, false, false, true, true>(
         resource, s.activation, s.w2, s.output, s.m, s.h, s.f, &s, capture, OutputReady(s));
 }
@@ -339,11 +353,21 @@ __aicore__ inline void ForwardDown(const SharedBF16Args& s, MegaMoeTrainTimerDev
 __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     if (s.recompute) Projections(s, resource);
+    if (s.megatron) {
+        Matmul<Row, Col, true, true, false, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
+        return;
+    }
     Matmul<Row, Row, true, true, false, true>(resource, s.dy, s.w2, s.dh, s.m, s.f, s.h);
 }
 
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
+    if (s.megatron) {
+        Matmul<Col, Row, false, true>(resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m);
+        Matmul<Col, Row, true>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m);
+        Matmul<Row, Col, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+        return;
+    }
     // Reuse immutable caller operands across output tiles. Scratch planes
     // written by the vector lanes retain their existing cache policy.
     Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
@@ -354,6 +378,10 @@ __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch:
 
 __aicore__ inline void BackwardSharedDx(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
+    if (s.megatron) {
+        Matmul<Row, Col, false, true, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
+        return;
+    }
     Matmul<Row, Row, false, true, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
 }
 
@@ -362,6 +390,14 @@ __aicore__ inline void BackwardSharedWeightGrads(const SharedBF16Args& s, Catlas
     // dHp and the two native weight GEMMs share the wide BF16 geometry.
     // Move only ownership of output tiles, never a tile's reduction/order.
     const auto dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
+    if (s.megatron) {
+        const auto count = MegaMoeImpl::SharedWideTileCount(s.f, s.h);
+        Matmul<Col, Row, false, true, false, true, true>(resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m,
+                                                         nullptr, nullptr, nullptr, dhpTiles);
+        Matmul<Col, Row, true, false, false, true, true>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m,
+                                                         nullptr, nullptr, nullptr, dhpTiles + count);
+        return;
+    }
     const auto dw2Tiles = MegaMoeImpl::SharedWideTileCount(s.h, s.f);
     Matmul<Col, Row, true, false, false, true, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m,
                                                     nullptr, nullptr, nullptr, dhpTiles);

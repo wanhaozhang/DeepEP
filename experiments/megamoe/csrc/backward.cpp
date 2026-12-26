@@ -79,8 +79,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         TORCH_CHECK(physicalMap->device() == gradY.device() && physicalMap->scalar_type() == torch::kInt32 &&
                         physicalMap->size(0) == worldSize && physicalMap->size(1) == expertPerRank,
                     "physical_map must be int32 [EP, physical slots] on the backward device");
-        TORCH_CHECK(weightLayout.transW && homeExperts > 0 && homeExperts < expertPerRank,
-                    "tile gradient return requires canonical weights and replica capacity");
+        TORCH_CHECK(homeExperts > 0 && homeExperts < expertPerRank,
+                    "tile gradient return requires replica capacity");
         const auto extra = balance_buffer_size(worldSize, k, n / 2, homeExperts, expertPerRank - homeExperts,
                                                peerHomeWeights.has_value());
         TORCH_CHECK(balanceOffset >= 0 && balanceOffset % 512 == 0 && uint64_t(balanceOffset) >= peer_bytes_ &&
@@ -92,8 +92,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         TORCH_CHECK(!restoreReplicasInKernel, "restore_replicas_in_kernel requires physical_map and balance_offset");
     }
     if (restoreReplicasInKernel) {
-        TORCH_CHECK(weightLayout.transW && homeExperts > 0 && homeExperts < expertPerRank,
-                    "restore_replicas_in_kernel requires canonical weights and replica capacity");
+        TORCH_CHECK(homeExperts > 0 && homeExperts < expertPerRank,
+                    "restore_replicas_in_kernel requires replica capacity");
         tiling.restoreReplicasInKernel = static_cast<uint32_t>(expertPerRank - homeExperts);
     }
     if (peerHomeWeights.has_value()) {

@@ -32,11 +32,12 @@ struct GradientTiles {
     uint64_t tileCount[2]{};
     static constexpr uint32_t kMaskWorkers = 32U;
     uint32_t sharedHomes = 0;
+    bool megatron = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
                                 uint32_t physical, uint32_t h, uint32_t f, bool zeroCopyWeights = false,
-                                GM_ADDR maskScratch = nullptr, uint32_t lane = 0U)
+                                GM_ADDR maskScratch = nullptr, uint32_t lane = 0U, bool rowMajor = false)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -44,6 +45,9 @@ struct GradientTiles {
         world = ranks;
         home = homeCount;
         slots = physical;
+        // Both widths are 256-aligned, so transposition preserves flag counts.
+        // The owner must still use the producer's actual leading dimension.
+        megatron = rowMajor;
         hidden = h;
         ffn = f;
         const WindowLayout layout(world, h, f, home, slots - home, zeroCopyWeights);
@@ -260,8 +264,8 @@ struct GradientTiles {
         uint32_t lane = worker;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
-            const uint32_t cols = m ? ffn : hidden;
-            const uint32_t rows = m ? hidden : 2 * ffn;
+            const uint32_t cols = megatron ? (m ? hidden : 2 * ffn) : (m ? ffn : hidden);
+            const uint32_t rows = megatron ? (m ? ffn : hidden) : (m ? hidden : 2 * ffn);
             for (uint32_t e = 0; e < home; ++e) {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;

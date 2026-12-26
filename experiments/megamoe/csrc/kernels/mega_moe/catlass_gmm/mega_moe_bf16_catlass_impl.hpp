@@ -186,7 +186,8 @@ public:
         uint32_t weightStripe = ~0U;
         ForEachGateUpTile<WaveBlockScheduler>(
             slice.rows, f, h, core, cores, startBlock, [&](uint32_t m, uint32_t n, const auto& shape) __aicore__ {
-                const uint32_t stripe = n / MegaMoeReplicaForward::kStripeColumns;
+                // Megatron output columns span the full contiguous replica plane.
+                const uint32_t stripe = (TransW ? n : f - 1U) / MegaMoeReplicaForward::kStripeColumns;
                 if (!ready || (replica && weightStripe != stripe)) {
                     MegaMoeTrainTimerPassiveScope wait(params.timer, MegaMoeTrainTimer::AIC_GMM1_WAIT, slice.expert,
                                                        slice.row + m, shape.m(), n, kRows, kPairedColumns, h, f);
@@ -265,7 +266,8 @@ public:
             const auto shape = scheduler.GetActualBlockShape(coord);
             const uint32_t m = coord.m() * kDownRows, n = coord.n() * MegaMoeBF16Impl::Wave::kTileColumns;
             const uint32_t rows = shape.m(), columns = shape.n();
-            const uint32_t stripe = n / MegaMoeReplicaForward::kStripeColumns;
+            // Megatron output columns span the full contiguous replica plane.
+            const uint32_t stripe = (TransW ? n : h - 1U) / MegaMoeReplicaForward::kStripeColumns;
             if (m != readyM || (replica && stripe != weightStripe)) {
                 MegaMoeTrainTimerPassiveScope wait(params.timer, MegaMoeTrainTimer::AIC_GMM2_WAIT, slice.expert,
                                                    slice.row + m, rows, n, kDownRows,

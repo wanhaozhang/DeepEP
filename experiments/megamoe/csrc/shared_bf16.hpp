@@ -28,7 +28,12 @@ struct SharedBF16Launch {
         TORCH_CHECK(h > 0 && h % 64 == 0 && h <= INT32_MAX, "Invalid shared hidden width");
         const auto& w2 = tensors[2];
         CheckTensor(w2, 3, "shared_l2_weights");
-        const int64_t f = w2.size(2);
+        // Infer from the pair. W1 can be square at H=2F and W2 at H=F.
+        CheckTensor(tensors[1], 3, "shared_l1_weights");
+        const bool canonical = w2.size(1) == h && tensors[1].size(2) == h &&
+                               tensors[1].size(1) == 2 * w2.size(2);
+        const int64_t f = canonical ? w2.size(2) : w2.size(1);
+        args.megatron = !canonical;
         TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2 &&
                         m * f <= UINT32_MAX / 2 && h * f <= UINT32_MAX / 2 && m * h <= UINT32_MAX, "shared expert width must be a multiple of 64");
         auto input = [&](size_t idx, at::IntArrayRef shape, const char* name) {
@@ -49,8 +54,10 @@ struct SharedBF16Launch {
         args.limit = limit;
         args.recompute = recompute;
         args.x = input(0, {m, h}, "shared X");
-        args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
-        args.w2 = input(2, {1, h, f}, "shared_l2_weights");
+        const int64_t w1Shape[] = {1, canonical ? 2 * f : h, canonical ? h : 2 * f};
+        const int64_t w2Shape[] = {1, canonical ? h : f, canonical ? f : h};
+        args.w1 = input(1, w1Shape, "shared_l1_weights");
+        args.w2 = input(2, w2Shape, "shared_l2_weights");
         args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
         args.activation = temp({m, f});
         if (backward) {
@@ -58,8 +65,8 @@ struct SharedBF16Launch {
             args.dh = temp({m, f});
             args.dz = temp({m, 2 * f});
             args.dx = separate ? input(size + 1, {m, h}, "shared dX") : temp({m, h});
-            args.dw1 = input(4, {1, 2 * f, h}, "shared dW1");
-            args.dw2 = input(5, {1, h, f}, "shared dW2");
+            args.dw1 = input(4, w1Shape, "shared dW1");
+            args.dw2 = input(5, w2Shape, "shared dW2");
         } else {
             args.output = separate ? input(size, {m, h}, "shared Y") : temp({m, h});
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");

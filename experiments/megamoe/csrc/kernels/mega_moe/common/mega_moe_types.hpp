@@ -80,6 +80,7 @@ struct Bf16GMMAddrInfo {
     int32_t restoreReplicaSlot = -1;
     uint32_t restoreW1Panels = 0;
     uint32_t restoreW2Panels = 0;
+    bool restoreWholePlane = false;
 };
 
 struct Bf16Params {

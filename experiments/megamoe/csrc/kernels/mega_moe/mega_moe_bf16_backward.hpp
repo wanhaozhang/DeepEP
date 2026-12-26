@@ -148,7 +148,7 @@ public:
                               worldSize_ * (expertPerRank_ - home) >= workers;
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2,
                         params_.tilingData->peerHomeWeights != 0ULL,
-                        parallel ? bwWs_.ptrSharedSync + 13U * 64U : nullptr, blockIdx_);
+                        parallel ? bwWs_.ptrSharedSync + 13U * 64U : nullptr, blockIdx_, !TransposedWeights());
         prioritizeReplicas_ = (params_.tilingData->replaySourceX || params_.tilingData->shared.w1) &&
                               gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
     }
@@ -1378,6 +1378,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
         gmmAddrInfo.restoreReplicaSlot = static_cast<int32_t>(expertIdx - gradients_.home);
         gmmAddrInfo.restoreW1Panels = MegaMoeBackwardRestore::PanelCount(n_);
         gmmAddrInfo.restoreW2Panels = MegaMoeBackwardRestore::PanelCount(k_);
+        gmmAddrInfo.restoreWholePlane = !TransposedWeights();
     } else {
         gmmAddrInfo.restoreReady = nullptr;
         gmmAddrInfo.restoreReplicaSlot = -1;

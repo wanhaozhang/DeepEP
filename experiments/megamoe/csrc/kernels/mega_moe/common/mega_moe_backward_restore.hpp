@@ -711,6 +711,17 @@ __aicore__ inline auto WithOperandReady(const Tensor& tensor, const AddrInfo& ad
 {
     OperandReady r;
     if (addr.restoreReady != nullptr && addr.restoreReplicaSlot >= 0) {
+        // Restore partitions the raw bytes as [2F,H] and [H,F]. In Megatron
+        // storage a B tile can cross every panel. Acquire once per operand,
+        // before CATLASS can issue either the initial or prefetched GM read.
+        if (addr.restoreWholePlane) {
+            const uint32_t panels = projection ? addr.restoreW2Panels : addr.restoreW1Panels;
+            for (uint32_t i = 0; i < panels; ++i) {
+                WaitPanel(addr.restoreReady, static_cast<uint32_t>(addr.restoreReplicaSlot), projection, i,
+                          addr.restoreW1Panels, addr.restoreW2Panels, addr.timer);
+            }
+            return ReadyOperand<Tensor>(tensor, r);
+        }
         r.flags = addr.restoreReady;
         r.replicaSlot = addr.restoreReplicaSlot;
         r.projection = projection;

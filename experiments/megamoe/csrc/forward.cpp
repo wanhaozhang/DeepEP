@@ -249,8 +249,6 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
                         replicaDescriptor->device() == x.device(),
                     "replica_descriptor must be eight contiguous int64 values on the input NPU");
         TORCH_CHECK(weight_before_gmm2_, "replica transfers require a BF16 training Plan");
-        TORCH_CHECK(weightLayout.transW,
-                    "replica transfers require canonical weights [P,2F,H] and [P,H,F]");
         TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(tiling.k, tiling.epWorldSize, tiling.expertPerRank),
                     "replica weight copy buffer exceeds the AIV1 UB budget");
         at::assert_no_overlap(out, *replicaDescriptor);
