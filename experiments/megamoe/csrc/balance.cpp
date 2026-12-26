@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 
 #include "check.hpp"
@@ -270,6 +271,9 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                 "invalid rank planner dimensions or insufficient capacity");
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
+    for (const auto* t : {&physical, &map, &work})
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(t->data_ptr()) % 32) == 0,
+                    "rank planner output/workspace buffers must be 32-byte aligned");
     const auto stream = c10_npu::getCurrentNPUStream();
     TORCH_CHECK(signature.has_value() == probabilities.has_value(), "admission requires route weights and signature");
     TORCH_CHECK(!integrated_admission || signature, "integrated admission requires a call signature");
