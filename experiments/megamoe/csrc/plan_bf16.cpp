@@ -10,6 +10,7 @@
 
 #include <acl/acl.h>
 #include "check.hpp"
+#include "context_upload.hpp"
 #include "kernel_launch.hpp"
 #include "shmem.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
@@ -144,20 +145,15 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 
 constexpr std::size_t kDeviceLargePageBytes = 2 * 1024 * 1024;
 
-void InitializeMegaMoeBF16Context(torch::Tensor context, void* symmetric_buffer, int rank, int world_size)
+torch::Tensor MakeBF16Context(const torch::Tensor& like, void* symmetric_buffer, int rank, int world_size)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
-    const std::size_t context_bytes = static_cast<std::size_t>(context.numel()) * context.element_size();
-    TORCH_CHECK(context_bytes >= sizeof(Mc2Aclnn::Bf16MoeContext), "MegaMoe BF16 context tensor is too small");
     TORCH_CHECK(world_size <= 1024, "MegaMoe BF16 supports at most 1024 EP ranks");
     Mc2Aclnn::Bf16MoeContext host_context{};
     host_context.epRankId = static_cast<uint32_t>(rank);
     host_context.rankSizePerServer = static_cast<uint32_t>(world_size);
     deepep::megamoe::FillPeerAddresses(host_context.epHcclBuffer, symmetric_buffer, world_size);
-    const auto copy_status =
-        aclrtMemcpy(context.data_ptr(), context_bytes, &host_context, sizeof(host_context), ACL_MEMCPY_HOST_TO_DEVICE);
-    TORCH_CHECK(copy_status == ACL_SUCCESS, "failed to initialize MegaMoe BF16 communication context, acl error ",
-                copy_status);
+    return deepep::megamoe::UploadContext(host_context, like);
 }
 
 uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
@@ -414,9 +410,7 @@ torch::Tensor BF16Plan::Context(const torch::Tensor& like)
     const int rank = rank_;
     const int world_size = world_size_;
     if (!context_.defined()) {
-        auto new_context =
-            torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Bf16MoeContext))}, like.options().dtype(torch::kUInt8));
-        InitializeMegaMoeBF16Context(new_context, SymmetricBuffer(), rank, world_size);
+        auto new_context = MakeBF16Context(like, SymmetricBuffer(), rank, world_size);
         // Publish the persistent state only after initialization succeeds.
         // A failed first call must remain retryable instead of leaving a
         // defined but partially initialized context behind.

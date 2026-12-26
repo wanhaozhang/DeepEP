@@ -11,6 +11,7 @@
 #include <acl/acl.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "check.hpp"
+#include "context_upload.hpp"
 #include "shmem.h"
 #include "csrc/runtime/session.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
@@ -370,7 +371,6 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     workspace_ = workspace_hint.has_value() && workspace_hint->numel() >= bytes
                      ? *workspace_hint
                      : torch::empty({bytes}, example.options().dtype(torch::kUInt8));
-    context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, workspace_.options());
     if (w8a8_training) {
         training_plan_stream_ = c10_npu::getCurrentNPUStream(example.get_device()).unwrap();
     }
@@ -387,8 +387,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     } else {
         FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
     }
-    ASCEND_DEEPEP_CHECK_ACL(
-        aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
+    context_ = deepep::megamoe::UploadContext(context, example);
 }
 
 int64_t w8a8_training_buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
