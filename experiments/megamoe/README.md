@@ -7,23 +7,28 @@ Modified by Joyce_An 2026
 
 [HY4-Flash BF16 融合训练优化、配置与验证](docs/hy4-flash-bf16.md)
 
-MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
+MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
+| W8A8 FlexBal 训练 | `"fp8xfp8"`、`need_grad=True`、`flexbal=True` | `fp8_fp4_mega_moe` | 融合 MXFP8 共享专家 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe`、`mega_moe` | 训练支持一个 BF16 共享专家 |
 
 本分支新增 BF16 训练负载均衡入口 `BalancedBF16Buffer` / `balanced_bf16_mega_moe`。
 它保持逻辑专家和参数 Owner 不变，将部分路由交给动态权重副本执行，再把副本梯度求和归主。
 首版面向 EP2/4/8，建议构建模式 1；实现范围、内存开销、使用方式与 NPU 验收命令见
-[负载均衡说明](docs/balancing.md)。当前提交的 CPU 验证不代表已经通过 CANN 原生编译或 NPU 验收。
+[负载均衡说明](docs/balancing.md)。各模式的实测范围见下方训练包验收记录。
 
-## BF16 快速迭代
+## 训练构建模式与快速迭代
+
+[W8A8 整网接口、增量构建和设备验收](docs/training-wheel-compatibility.md)。
+整网使用 `flexbal_train`，普通 W8A8 和 FlexBal 需同包时使用 `w8a8_train`。
+同一环境需要 BF16 和 W8A8 训练时选择 `train` 或 `full`。
 
 `DEEPEP_MEGAMOE_BUILD_MODE=full` 为默认值，包含原有量化推理和 BF16。
-`bf16_train` 仅省去量化推理入口，保留普通 BF16、FlexBal、共享专家融合、反向重分发和 MoonEP。
+`bf16_train` 只构建 BF16 训练设备入口，保留普通 BF16、FlexBal、共享专家融合、反向重分发和 MoonEP。
 调用量化推理会明确报错。两种模式编译同一份 BF16 实现。切换模式时分开保存 wheel，
 避免同名文件覆盖。安装后可在 `deep_ep/_build_info.json` 查看 `megamoe.build_mode`。
 
