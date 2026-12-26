@@ -164,6 +164,7 @@ private:
     {
         do {
             if (ReadGmByPassDCache(sig_addr) != cmp_val) {
+                DataSyncBarrier<MemDsbT::ALL>();
                 return;
             }
         } while (true);
@@ -225,9 +226,13 @@ private:
     __aicore__ inline bool OutputSlotAvailable(uint32_t wave) const
     {
         using namespace MegaMoeBF16Impl::Wave;
-        return !scratch_.slotRows || wave < MegaMoeImpl::kWaveScratchSlots ||
-               ReadGmByPassDCache(waveReleased_ + (wave % MegaMoeImpl::kWaveScratchSlots) * INT_CACHELINE) >=
-                   static_cast<int32_t>((wave / MegaMoeImpl::kWaveScratchSlots) * blockNum_);
+        if (!scratch_.slotRows || wave < MegaMoeImpl::kWaveScratchSlots) return true;
+        if (ReadGmByPassDCache(waveReleased_ + (wave % MegaMoeImpl::kWaveScratchSlots) * INT_CACHELINE) <
+            static_cast<int32_t>((wave / MegaMoeImpl::kWaveScratchSlots) * blockNum_)) {
+            return false;
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        return true;
     }
     __aicore__ inline bool InputsConsumed(const WaveRange& range) const
     {
@@ -243,6 +248,7 @@ private:
             for (uint32_t m = 0; m < slice.rows; m += kGroupRows)
                 if (ReadGmByPassDCache(flags + first + m / kGroupRows) < static_cast<int32_t>(columns)) return false;
         }
+        DataSyncBarrier<MemDsbT::ALL>();
         return true;
     }
     GM_ADDR waveOutputBase_{nullptr};
@@ -1671,6 +1677,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             if (scratch_.slotRows) {
                 while (ReadGmByPassDCache(stagedInputDone_) < static_cast<int32_t>(blockNum_)) {
                 }
+                DataSyncBarrier<MemDsbT::ALL>();
             }
             current = first;
             while (current.valid) {

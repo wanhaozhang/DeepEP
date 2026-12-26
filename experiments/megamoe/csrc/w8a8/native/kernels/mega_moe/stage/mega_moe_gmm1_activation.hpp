@@ -262,7 +262,10 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                 const uint32_t rows = mLoc + config.tileM > config.m ? config.m - mLoc : config.tileM;
                 headReady = AscendC::ReadGmByPassDCache(gmmAddrInfo.dispatchToGmm1Flag +
                     uint64_t(group) * INT_CACHELINE) == static_cast<int32_t>(rows);
-                if (headReady) lastWaveWaited = group;
+                if (headReady) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                    lastWaveWaited = group;
+                }
             }
         }
         if (headReady) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, b, sb, shape);
@@ -292,13 +295,15 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             const uint32_t nextWave = nextMLoc / config.tileM;
             const uint32_t nextTarget =
                 (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
-            nextInputReady = (nextWave == waveIdx) || IsShared ||
+            const bool newWave = (nextWave != waveIdx) && !IsShared;
+            nextInputReady = !newWave ||
                              (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
                               AscendC::ReadGmByPassDCache(
                                   gmmAddrInfo.dispatchToGmm1Flag +
                                   static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
                                   static_cast<int32_t>(nextTarget));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             const auto actual = workSet.scheduler.GetBlockShape(nextCoord);
             auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
                 Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));

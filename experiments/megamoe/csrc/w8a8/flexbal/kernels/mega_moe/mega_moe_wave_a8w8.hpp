@@ -2091,6 +2091,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                         carry.Retire();
                         stopMmad();
                         PipeBarrier<PIPE_ALL>();
+                        DataSyncBarrier<MemDsbT::ALL>();
                         RunSharedMxDown(true);
                         PipeBarrier<PIPE_ALL>();
                         startMmad();

@@ -295,7 +295,10 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                                                           config.m, mLoc, config.tileM);
                     ready = rows && AscendC::ReadGmByPassDCache(gmmAddrInfo.dispatchToGmm1Flag +
                         uint64_t(mLoc / config.tileM) * INT_CACHELINE) == static_cast<int32_t>(rows);
-                    if (ready) prefetchedGroup = mLoc / config.tileM;
+                    if (ready) {
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                        prefetchedGroup = mLoc / config.tileM;
+                    }
                 }
             }
             if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, b, sb, shape);
@@ -341,13 +344,15 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
                 const uint32_t nextWave = nextMLoc / config.tileM;
                 const uint32_t nextTarget =
                     (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
-                nextInputReady = (nextWave == waveIdx) || IsShared ||
+                const bool newWave = (nextWave != waveIdx) && !IsShared;
+                nextInputReady = !newWave ||
                                  (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
                                   AscendC::ReadGmByPassDCache(
                                       gmmAddrInfo.dispatchToGmm1Flag +
                                       static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
                                       static_cast<int32_t>(nextTarget));
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 if (!IsShared && nextInputReady) prefetchedGroup = nextWave;
                 const auto actual = nextShape;
                 auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
@@ -907,7 +912,10 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
         // Only a matching tile tag completes the wait. Exhausting shared work
         // still requires the blocking poll below.
         for (;;) {
-            if (ReadGmByPassDCache(statusAddr) == roundTag) return;
+            if (ReadGmByPassDCache(statusAddr) == roundTag) {
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                return;
+            }
             if (!shared->RunTile()) break;
         }
 #else

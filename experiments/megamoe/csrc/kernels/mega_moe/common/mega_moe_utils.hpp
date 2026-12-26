@@ -442,6 +442,7 @@ __aicore__ inline void GmSignalWaitBarrier(__gm__ int32_t* sigAddr, int32_t comp
 {
     do {
         if (ReadGmByPassDCache(sigAddr) == compareValue) {
+            DataSyncBarrier<MemDsbT::ALL>();
             return;
         }
     } while (true);
@@ -637,6 +638,7 @@ __aicore__ inline void SyncTopkValidIndexSendCores(GM_ADDR syncPtr, const AivJob
             }
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // Small-BS W4A8 input uses count readiness instead of the input rank handshake.

@@ -453,6 +453,7 @@ __aicore__ inline void GmSignalWaitBarrier(__gm__ int32_t* sigAddr, int32_t comp
 {
     do {
         if (ReadGmByPassDCache(sigAddr) == compareValue) {
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             return;
         }
     } while (true);
@@ -648,6 +649,7 @@ __aicore__ inline void SyncTopkValidIndexSendCores(GM_ADDR syncPtr, const AivJob
             }
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // Small-BS W4A8 input uses count readiness instead of the input rank handshake.
@@ -661,6 +663,7 @@ __aicore__ inline void AdvanceInputEpochLocally(GM_ADDR rankSyncInWorldPtr, cons
         reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(job.jobIndex) * RANK_SYNC_COUNTER_SLOT_BYTES);
     WriteGmByPassDCache(counter, ReadGmByPassDCache(counter) + 1);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // BF16 publishes the next local epoch after every AIV has completed the peer handshake.

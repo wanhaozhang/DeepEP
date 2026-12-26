@@ -203,6 +203,7 @@ public:
                         observedFirstReplica = true;
                     }
                     weightStripe = stripe;
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
                     ready = true;
                 }
@@ -275,6 +276,7 @@ public:
                 weightStripe = stripe;
                 while (m != readyM && AscendC::ReadGmByPassDCache(hpFlags + m / kRows) < Ops::Base::CeilDiv(f, activationColumns)) {
                 }
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
                 readyM = m;
             }

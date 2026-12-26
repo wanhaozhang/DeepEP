@@ -439,6 +439,7 @@ private:
         do {
             chunk = ReadGmByPassDCache(WaveChunkSlot(expert));
         } while (chunk == 0);
+        DataSyncBarrier<MemDsbT::ALL>();
         return WavePlan(rows, n_ / 2, blockNum_, selfBegin, precedingTiles, static_cast<uint32_t>(chunk));
     }
     __aicore__ inline void DispatchStagedBackward(GM_ADDR dstBase, uint32_t expert, const WavePlan& plan);
@@ -561,6 +562,7 @@ private:
                 do {
                     encoded = ReadGmByPassDCache(DynamicOrderSlot(visit));
                 } while (encoded == 0);
+                DataSyncBarrier<MemDsbT::ALL>();
                 scheduleOrder_[visit] = static_cast<uint8_t>(encoded - 1);
             }
             expert = scheduleOrder_[visit];
@@ -1572,6 +1574,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             const uint32_t writers = PairedReplicaRows(donor) ? 2U * blockNum_ : blockNum_;
                             if (ReadGmByPassDCache(hpReady) < static_cast<int32_t>(writers)) return false;
                             if (ReadGmByPassDCache(priority) >= static_cast<int32_t>(arrivals)) return false;
+                            DataSyncBarrier<MemDsbT::ALL>();
                             Bf16GMMAddrInfo addr{};
                             UpdateGlobalBuffer(addr, BW_PHASE_DW2, donor, donorBase);
                             using DhpMmad = typename decltype(gmm2Params)::BlockMmad;

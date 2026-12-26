@@ -334,10 +334,16 @@ __aicore__ inline void GMM2GradStagedWave(
             const int32_t required = static_cast<int32_t>(arrivals);
             // The producer count is monotone until this strip retires. A failed
             // borrow can race the final arrival, so recheck only on that path.
-            if (AscendC::ReadGmByPassDCache(slot) >= required) return;
+            if (AscendC::ReadGmByPassDCache(slot) >= required) {
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                return;
+            }
             flushPending();
             while (borrow(slot, arrivals)) {
-                if (AscendC::ReadGmByPassDCache(slot) >= required) return;
+                if (AscendC::ReadGmByPassDCache(slot) >= required) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                    return;
+                }
             }
             if (AscendC::ReadGmByPassDCache(slot) < required) {
                 flushPending();
@@ -346,6 +352,7 @@ __aicore__ inline void GMM2GradStagedWave(
                 do {
                 } while (AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals));
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         };
         if constexpr (WideM) {
             constexpr uint32_t tileM = tla::get<0>(Dw1L1Tile{});
@@ -440,6 +447,7 @@ __aicore__ inline void GMM2GradStagedWave(
                 while (AscendC::ReadGmByPassDCache(slot + 1) < static_cast<int32_t>(writers)) {
                 }
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         };
         if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(epilogue.SavedMode(), n)) {
             // The partial path decodes a column tile at a time. Each tile
@@ -527,6 +535,7 @@ __aicore__ inline void GMM2GradSwiGLUGradGM(
             MegaMoeTrainTimerWaitScope timerWait(gmmAddrInfo.timer, MegaMoeTrainTimer::AIC_BW_DHP_WAIT);
             while (dispatchTarget != AscendC::ReadGmByPassDCache(dispatchReadyFlag)) {
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     } else {
         epilogueOp.UpdateGlobalAddr(expertRowBase);
@@ -535,6 +544,7 @@ __aicore__ inline void GMM2GradSwiGLUGradGM(
             MegaMoeTrainTimerWaitScope timerWait(gmmAddrInfo.timer, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD_WAIT);
             while (AscendC::ReadGmByPassDCache(dHpReadyFlag) < static_cast<int32_t>(gmm2Params.blockNum)) {
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         if (MegaMoeBF16Impl::UseWholeRowTopkGrad(epilogueOp.SavedMode(), n)) {
             // Recompute overlaps the dO dispatch. Both lanes can then take disjoint rows.
@@ -661,6 +671,7 @@ __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
                         while (AscendC::GetSystemCycle() - start < 100) {
                         }
                     }
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 }
             }
             if ((outstandingMask & targetBit) != 0) {
@@ -724,6 +735,7 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
             MegaMoeTrainTimerWaitScope timerWait(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT);
             while (AscendC::ReadGmByPassDCache(dxReady) < static_cast<int32_t>(mm.blockNum)) {
             }
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     }
     AscendC::GlobalTensor<bfloat16_t> a, b, c;

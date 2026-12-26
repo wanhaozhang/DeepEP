@@ -97,7 +97,19 @@ __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uin
         WaitFlagValue(section, e, 0, count);
         return;
     }
-    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
+    for (uint32_t worker = 0; worker < count; ++worker) {
+        auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        if (ReadGmByPassDCache(ptr) >= int32_t(value)) continue;
+        MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
+#endif
+        while (ReadGmByPassDCache(ptr) < int32_t(value)) {
+            const uint64_t begin = GetSystemCycle();
+            while (GetSystemCycle() - begin < 64) {
+            }
+        }
+    }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 __aicore__ inline bool FusedTrain::PeerwiseSourceReady() const
@@ -660,6 +672,7 @@ __aicore__ inline bool FusedTrain::CanBorrowDw2(uint32_t currentExpert)
                 auto ready = reinterpret_cast<__gm__ int32_t*>(
                     FlagAddress(needDz ? DZ_DONE : D_WGRAD_READY, dw2Donor_, 0));
                 if (ReadGmByPassDCache(ready) < static_cast<int32_t>(needDz ? VCores() : workers)) return false;
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 dw2Producers_ = needDz ? dependencies : workers;
             }
             if (Rows(dw2Donor_)) return true;
@@ -678,7 +691,10 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
         {
             MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT, e, row, rows);
             for (;;) {
-                if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
+                if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) {
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                    return;
+                }
                 if (CanBorrowDw2(e)) break;
                 const uint64_t start = GetSystemCycle();
                 while (GetSystemCycle() - start < 64) {
@@ -686,7 +702,10 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t e, uint32_t row, uint32
             }
         }
         // The final rows may have arrived while checking the dW2 donor.
-        if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
+        if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) {
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+            return;
+        }
         const uint32_t k = (Rows(dw2Donor_) + 63) / 64 * 64;
         const auto params = MakeDw2Params(dw2Donor_, k);
         Scheduler scheduler(params.problemShape, Catlass::MatrixCoord{256U, 256U});
@@ -740,7 +759,9 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                     cubeGemm->PrefetchNext(params, 0, row / plan.tileM, firstCol, false, true);
                     // Never withhold a gradient dependency while waiting for dY or borrowing dW2.
                     auto input = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM));
-                    if (ReadGmByPassDCache(input) < static_cast<int32_t>(rows)) {
+                    if (ReadGmByPassDCache(input) >= static_cast<int32_t>(rows)) {
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                    } else {
                         retireDhp();
                         WaitDhpInput(e, row, rows);
                     }
@@ -756,6 +777,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                                 ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                                     FlagAddress(DISPATCH_ROW_READY, e, nextRow / WavePlan::tileM))) >=
                                 static_cast<int32_t>(nextRows);
+                            if (nextReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                             cubeGemm->PrefetchNext(params, 0, nextRow / plan.tileM, nextCol, false, true, nextReady);
                         }
                         ++sequence;
@@ -1008,6 +1030,7 @@ __aicore__ inline void FusedTrain::PrepareDPrefix()
                 next += workers;
             }
             if (!count) return;
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true, false, dPrefix_[e], next);
             // RequantizeToken retires both load and store slots. No live UB
             // state is carried into GradientTile. Publish only in PrepareDExpert.
@@ -1055,16 +1078,19 @@ __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
                         DzStripes();
                     if (ReadGmByPassDCache(DzStripeReady(dw1Expert_, stripe)) < static_cast<int32_t>(rows))
                         return false;
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                 } else {
                     if (!dw1GradReady_) {
                         if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                                 FlagAddress(DZ_DONE, dw1Expert_, 0))) < static_cast<int32_t>(VCores())) return false;
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                         dw1GradReady_ = VCores();
                     }
                 }
                 if (!dw1XReady_) {
                     if (ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                             FlagAddress(WGRAD_READY, dw1Expert_, 0))) < static_cast<int32_t>(GetBlockNum())) return false;
+                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     dw1XReady_ = GetBlockNum();
                 }
                 return true;
@@ -1116,6 +1142,7 @@ __aicore__ inline void FusedTrain::RunReadyDw1Tile()
             const uint32_t nextStripe = WeightBlockCoord(
                 Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, nextDw1Job).m() % DzStripes();
             nextReady = ReadGmByPassDCache(DzStripeReady(e, nextStripe)) >= static_cast<int32_t>(Rows(e));
+            if (nextReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
         if (nextReady) {
             cubeGemm->PrefetchNext(dw1Params, nextDw1Job, 0xffffffffU, 0, true, true, true);

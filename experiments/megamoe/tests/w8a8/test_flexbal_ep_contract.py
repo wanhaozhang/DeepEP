@@ -218,3 +218,77 @@ def test_flexbal_plan_round_trips_through_public_remapper():
     assert isinstance(plan, FixedOwnerPlan)
     ids = np.arange(4, dtype=np.int32).reshape(2, 2)
     np.testing.assert_array_equal(public_remap(plan, 0, ids), [[0, 1], [4, 5]])
+
+
+def test_acquire_fast_paths_have_dsb_all() -> None:
+    """Every bypass-flag acquire fast path must issue DSB ALL before consuming payload."""
+    from pathlib import Path
+
+    csrc = Path(__file__).resolve().parents[2] / "csrc"
+    flex = csrc / "w8a8" / "flexbal" / "kernels" / "mega_moe"
+    wave = (flex / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
+    assert "DataSyncBarrier<MemDsbT::ALL>();\n                        RunSharedMxDown(true);" in wave
+
+    gmm1 = (flex / "stage" / "mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    assert (
+        "if (ready) {\n                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
+        "                        prefetchedGroup = mLoc / config.tileM;"
+    ) in gmm1
+    assert "if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in gmm1
+    assert (
+        "if (ReadGmByPassDCache(statusAddr) == roundTag) {\n"
+        "                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
+        "                return;\n            }"
+    ) in gmm1
+
+    gmm2 = (flex / "stage" / "mega_moe_gmm2_combine.hpp").read_text(encoding="utf-8")
+    assert (
+        "if (ready) {\n                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
+        "                        prefetchedGroup = group;"
+    ) in gmm2
+    assert "if (nextAReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in gmm2
+
+    bwd = (flex / "stage" / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    for fn_name in (
+        "FusedTrain::WaitFlagValue(",
+        "FusedTrain::WaitWorkers(",
+        "FusedTrain::WaitReplayRows(",
+        "FusedTrain::WaitDhpInput(",
+        "FusedTrain::PrepareDPrefix(",
+    ):
+        start = bwd.index(fn_name)
+        end = bwd.index("\n}", start)
+        assert "DataSyncBarrier<MemDsbT::ALL>();" in bwd[start:end], f"{fn_name} missing acquire DSB ALL"
+    assert "if (dyReady) {\n                        DataSyncBarrier<MemDsbT::ALL>();" in bwd
+    assert "if (nextReady) DataSyncBarrier<MemDsbT::ALL>();" in bwd
+
+    native = csrc / "w8a8" / "native" / "kernels" / "mega_moe"
+    ngmm1 = (native / "stage" / "mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    assert (
+        "if (headReady) {\n                    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n"
+        "                    lastWaveWaited = group;"
+    ) in ngmm1
+    assert "if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in ngmm1
+    nbwd = (native / "stage" / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    for fn_name in (
+        "FusedTrain::WaitWorkers(",
+        "FusedTrain::WaitDhpInput(",
+        "FusedTrain::PrepareDPrefix(",
+        "FusedTrain::CanRunReadyDw1Tile(",
+    ):
+        start = nbwd.index(fn_name)
+        end = nbwd.index("\n}", start)
+        assert "DataSyncBarrier<AscendC::MemDsbT::ALL>();" in nbwd[start:end], f"native {fn_name} missing DSB ALL"
+    assert "if (nextReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in nbwd
+
+    bf16 = csrc / "kernels" / "mega_moe"
+    bf16_fwd = (bf16 / "catlass_gmm" / "mega_moe_bf16_catlass_impl.hpp").read_text(encoding="utf-8")
+    assert bf16_fwd.count("AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();") == 1
+    assert "AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                    AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();" in bf16_fwd
+    bf16_bwd = (bf16 / "catlass_gmm" / "mega_moe_bf16_catlass_impl_backward.hpp").read_text(encoding="utf-8")
+    assert "if (AscendC::ReadGmByPassDCache(slot) >= required) {\n                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                return;\n            }" in bf16_bwd
+    bf16_grad = (bf16 / "common" / "mega_moe_gradient_tiles.hpp").read_text(encoding="utf-8")
+    assert "while (ReadGmByPassDCache(flag) != epoch) {}\n        DataSyncBarrier<MemDsbT::ALL>();" in bf16_grad
+    assert "DataSyncBarrier<MemDsbT::ALL>();\n        return true;" in bf16_grad
+    bf16_wave = (bf16 / "mega_moe_wave_bf16.hpp").read_text(encoding="utf-8")
+    assert "if (ReadGmByPassDCache(sig_addr) != cmp_val) {\n                DataSyncBarrier<MemDsbT::ALL>();\n                return;\n            }" in bf16_wave

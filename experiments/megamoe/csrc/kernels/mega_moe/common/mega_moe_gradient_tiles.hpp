@@ -133,6 +133,7 @@ struct GradientTiles {
     {
         auto* flag = Flags(peer, slot, matrix) + tile * kEpochLineWords;
         while (ReadGmByPassDCache(flag) != epoch) {}
+        DataSyncBarrier<MemDsbT::ALL>();
     }
 
     // H/F are multiples of 256 for balanced BF16. A 16 x 256 strip
@@ -203,6 +204,7 @@ struct GradientTiles {
             const uint32_t id = table.ids.Get(i);
             if (ReadGmByPassDCache(Flags(id / slots, id % slots, matrix) + index) != epoch) return false;
         }
+        DataSyncBarrier<MemDsbT::ALL>();
         return true;
     }
 
