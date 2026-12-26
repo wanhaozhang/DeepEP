@@ -49,7 +49,7 @@ class _MasterViews(torch.autograd.Function):
         return *unfold(dw1, dw2, ctx.layout), None
 
 
-def prepare(count, x, y, w1, w2, shared_x, shared_out, destinations, *, prepared=False, other=()):
+def prepare(count, x, y, w1, w2, shared_x, shared_out, destinations, *, prepared=False, other=(), native_single=False):
     layout = geometry(w1, w2)
     s, h, f, legacy = layout
     if s != count:
@@ -73,7 +73,7 @@ def prepare(count, x, y, w1, w2, shared_x, shared_out, destinations, *, prepared
                 raise ValueError("Shared and routed outputs must not overlap inputs or each other")
             used.append(t)
     restore = None
-    if s > 1 or legacy:
+    if s > 1 or (legacy and not native_single):
         if targets and len(targets) == 4:
             for t, w in zip(targets[2:], (w1, w2)):
                 if (not isinstance(t, torch.Tensor) or t.shape != w.shape or t.device != w.device

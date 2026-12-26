@@ -66,8 +66,12 @@ def owner(monkeypatch):
             )
 
         def backward(self, dy, p, w1, w2, counts, saved, dispatch, cap, limit, mode, timer,
-                     *tile_args, shared=(), source_replay=False, weight_grad_out=None):
+                     *tile_args, shared=(), source_replay=False, weight_grad_out=None, recompute_shared=False):
             if shared:
+                if recompute_shared:
+                    assert shared[3].shape == (2, dy.shape[0], 64)
+                    shared[3].fill_(shared[0][0, 0])
+                    events.append(("recompute", int(shared[3][0, 0, 0])))
                 if source_replay:
                     assert dispatch is shared[0]
                     assert torch.all(shared[3] == dispatch[0, 0])
@@ -666,3 +670,82 @@ def test_registered_home_admission_without_shared_experts(owner, asynchronous):
     )
     assert events == (["launch"] if asynchronous else ["launch", "readback"])
     assert plan.is_identity is not asynchronous
+
+
+@pytest.mark.parametrize(("tokens", "ep", "home", "expected"), [
+    (4096, 32, 8, 37888), (8192, 32, 8, 75520), (8192, 64, 8, 75520), (1, 8, 1, 16),
+])
+def test_balanced_capacity(tokens, ep, home, expected):
+    assert balance._receive_capacity(tokens, 8, ep, home, home, "moonep_rank_proportional") == expected
+    assert balance._receive_capacity(tokens, 8, ep, home, 0, "tile") == tokens * ep * min(8, home)
+
+
+@pytest.mark.parametrize("recompute", [True, False])
+@pytest.mark.parametrize("replay", [True, False])
+@pytest.mark.parametrize("megatron", [True, False])
+def test_slot_reverse_backward(owner, recompute, replay, megatron):
+    b, events, _, _ = owner
+    b.gradient_return = "tile"
+    b.fuse_shared_and_redispatch = True
+    b.redispatch_x = replay
+    b._buffer.save_dispatched_x = not replay
+    b.shared_gmm1_save_type = "none" if recompute else "bf16"
+    shapes = balance._weight_shapes(2, 8, 4, megatron) + balance._weight_shapes(1, 8, 64, megatron)
+    slot = [torch.empty(shape, dtype=torch.bfloat16, requires_grad=True) for shape in shapes]
+    versions, pending = [], []
+    for version in (3, 9):
+        x, p, _, _ = inputs(b, value=version)
+        with torch.no_grad():
+            for t in slot:
+                t.fill_(version)
+        def provider(v=version):
+            assert not b._buffer._lock.locked()
+            versions.append(v)
+            for t in slot:
+                t.fill_(v)
+            return slot[:2], slot[2:], v
+        grads = tuple(torch.empty_like(w) for w in slot)
+        y = balance.fast_bf16_mega_moe(
+            x, b.topk_idx, p, *slot[:2], b, weight_layout="megatron" if megatron else "canonical",
+            shared_l1_weights=slot[2], shared_l2_weights=slot[3], backward_weights_provider=provider,
+            weight_version=version, weight_grad_out=grads,
+        )
+        assert all(t is None or t.data_ptr() not in {w.data_ptr() for w in slot} for t in y.grad_fn.saved_tensors)
+        if recompute:
+            assert y.grad_fn.saved_tensors[-1] is None
+        pending.append((y, grads))
+    for y, grads in reversed(pending):
+        y.backward(torch.ones_like(y))
+        for g, v in zip(grads, (41, 42, 31, 32)):
+            assert g.dtype == torch.bfloat16 and torch.all(g == v)
+    assert versions == [9, 3]
+    assert [e[1] for e in events if e[0] == "recompute"] == ([9, 3] if recompute else [])
+
+
+@pytest.mark.parametrize("bad", ["exception", "version", "shape", "dtype", "missing"])
+def test_bad_provider_before_device_and_recovery(owner, bad):
+    b, events, _, _ = owner
+    x, p, w1, w2 = inputs(b)
+
+    def invalid():
+        if bad == "exception":
+            raise RuntimeError("provider failed")
+        if bad == "missing":
+            return None
+        return (w1.float() if bad == "dtype" else w1, w2[:1] if bad == "shape" else w2), None, int(bad == "version")
+
+    y = call(b, w1, w2, backward_weights_provider=invalid, weight_version=0)
+    with pytest.raises(ValueError, match="provider"):
+        y.backward(torch.ones_like(y))
+    assert not any(e[0] == "backward" for e in events)
+    call(b, w1, w2).sum().backward()
+    assert torch.all(x.grad == 1)
+
+
+def test_grad_outputs_reject_overlapping_views(owner):
+    b, events, _, _ = owner
+    b.gradient_return = "tile"
+    _, _, w1, w2 = inputs(b)
+    with pytest.raises(ValueError, match="overlap"):
+        call(b, w1, w2, weight_grad_out=(w1.detach(), torch.empty_like(w2)))
+    assert "publish" not in events

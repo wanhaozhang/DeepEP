@@ -2,6 +2,7 @@
 
 """Per-invocation physical weights and fixed-owner gradients for BF16."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
@@ -70,7 +71,7 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
             owner._balance.publish_weights(w1, w2, physical_map)
     shared = []
     if shared_weights:
-        gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
+        gate_up = x.new_empty((2, x.shape[0], call.shared_width or shared_weights[1].shape[-1]))
         source = shared_weights[2] if len(shared_weights) > 2 and shared_weights[2] is not None else x
         shared = [source, *shared_weights[:2], gate_up]
         if len(shared_weights) > 2 and shared_weights[3] is not None:
@@ -118,6 +119,39 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     return result, shared
 
 
+def _recover_weights(ctx):
+    """Fetch on the caller stream, outside the native lock. No tensor copies here."""
+    call, owner = ctx.call, ctx.owner
+    result = call.provider()
+    if call.weight_version is not None:
+        if (not isinstance(result, (tuple, list)) or len(result) != 3 or
+                type(result[2]) is not int or result[2] != call.weight_version):
+            raise ValueError("backward_weights_provider returned a stale weight version")
+        result = result[:2]
+    if not isinstance(result, (tuple, list)) or len(result) != 2:
+        raise ValueError("backward_weights_provider must return (routed, shared)")
+    routed, shared = result
+    if not isinstance(routed, (tuple, list)) or len(routed) != 2:
+        raise ValueError("provider must return both routed weights")
+    if len(ctx.weight_shapes) == 4:
+        if not isinstance(shared, (tuple, list)) or len(shared) != 2:
+            raise ValueError("provider must return both shared weights")
+    elif shared is not None:
+        raise ValueError("provider returned unexpected shared weights")
+    weights = (*routed, *(shared or ()))
+    for t, shape in zip(weights, ctx.weight_shapes):
+        if (not isinstance(t, torch.Tensor) or t.device != owner._buffer._device or
+                t.dtype != torch.bfloat16 or t.shape != shape or not t.is_contiguous()):
+            raise ValueError("provider must restore contiguous BF16 weights in the forward layout")
+    if call.peer_home_weights is not None:
+        if owner._resolve_peer_home_weights(*routed) is not call.peer_home_weights:
+            raise ValueError("provider must refill the original symmetric slot")
+    if call.weight_grad_out:
+        from .balancing import _check_destinations
+        _check_destinations(call.weight_grad_out, weights)
+    return weights
+
+
 class BalancedBF16Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, *shared_weights):
@@ -130,6 +164,15 @@ class BalancedBF16Function(torch.autograd.Function):
             # may overwrite it before the first layer's backward.
             dispatch = x.detach().clone(memory_format=torch.contiguous_format)
             call = replace(call, execution=None)
+        if call.provider is not None:
+            ctx.weight_shapes = tuple(t.shape for t in (w1, w2, *shared[1:3]))
+            # Retain the autograd edges, but never pin or version-check overwritten slots.
+            w1 = w2 = None
+            if shared:
+                shared[1] = shared[2] = None
+            call = replace(call, execution=None)
+        if shared and call.recompute_shared:
+            shared[3] = None
         ctx.owner, ctx.native, ctx.call = owner, native, call
         ctx.sequence = owner._sequence
         ctx.rebuild = None if owner._buffer.save_dispatched_x else owner.dispatch_rebuilder
@@ -151,13 +194,35 @@ class BalancedBF16Function(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy, shared_dy=None):
+        owner = ctx.owner
+        with getattr(owner, "_slot_lock", nullcontext()):
+            recovered = failure = None
+            if ctx.call.provider is not None:
+                try:
+                    owner._buffer._runtime.ensure_alive()
+                    owner._buffer._runtime.use_bf16_caller_stream()
+                    recovered = _recover_weights(ctx)
+                except Exception as exc:
+                    failure = exc
+            return BalancedBF16Function._launch_backward(ctx, dy, shared_dy, recovered, failure)
+
+    @staticmethod
+    def _launch_backward(ctx, dy, shared_dy, recovered, provider_failure):
         owner, call = ctx.owner, ctx.call
         b = owner._buffer
         with b._lock:
             error = None
             try:
+                if provider_failure is not None:
+                    raise provider_failure
                 b._runtime.ensure_alive()
                 p, _w1, _w2, counts, saved, dispatch, physical_map, ids, *shared = ctx.saved_tensors
+                if recovered is not None:
+                    _w1, _w2 = recovered[:2]
+                    if shared:
+                        shared[1:3] = recovered[2:]
+                if shared and call.recompute_shared:
+                    shared[3] = shared[0].new_empty((2, p.shape[0], call.shared_width))
                 if dy.dtype != torch.bfloat16 or dy.device != b._device or tuple(dy.shape) != (p.shape[0], owner.hidden):
                     raise ValueError("balanced backward requires BF16 dY matching the forward output")
                 caller = b._runtime.use_bf16_caller_stream()
@@ -168,10 +233,10 @@ class BalancedBF16Function(torch.autograd.Function):
             # every rank before any rank enters a device collective.
             from ._rank_plan import rank_control
             signature = None if error else (
-                ctx.sequence, call.save_type, call.limit, bool(shared), call.hy4_replay
+                ctx.sequence, call.save_type, call.limit, bool(shared), call.hy4_replay, call.weight_version
             )
             if owner.planner in RANK_PLANNERS:
-                if getattr(owner, "async_dispatch", False):
+                if getattr(owner, "async_dispatch", False) and call.provider is None:
                     if error is not None:
                         raise ValueError(error)
                 else:
@@ -219,6 +284,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 if use_replay and not ctx.separate:
                     dispatch = source_x
                 options = dict(shared=[*shared, *shared_grads], source_replay=use_replay)
+                if call.recompute_shared:
+                    options["recompute_shared"] = True
                 if ctx.separate:
                     shared_dx = torch.empty_like(shared[0])
                     options["shared"].extend((shared_dy.contiguous(), shared_dx))
@@ -252,7 +319,7 @@ class BalancedBF16Function(torch.autograd.Function):
                 dw1, dw2 = result.dw1[:owner.home_experts], result.dw2[:owner.home_experts]
             if shared_destinations:
                 shared_grads = (None, None)
-            for tensor in (physical_map, execution_w1, execution_w2, *destinations):
+            for tensor in (physical_map, execution_w1, execution_w2, *destinations, *(recovered or ())):
                 tensor.record_stream(caller)
         if ctx.extended:
             shared_grads += (shared_dx if ctx.separate else None, None, None)
