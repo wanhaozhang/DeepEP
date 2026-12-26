@@ -127,6 +127,13 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
         if any(component in n and not n.startswith(component) for n in names):
             raise RuntimeError("Wheel contains nested MegaMoE staging")
         if megamoe_enabled:
+            # A self-consistent package can still come from a different
+            # branch. Validate against the receiving checkout when supplied.
+            if source is not None:
+                lock = json.loads((source / "dependencies.lock.json").read_text(encoding="utf-8"))
+                revision = lock["shmem"]["revision"]
+                if not revision or info.get("shmem", {}).get("revision") != revision:
+                    raise RuntimeError("MegaMoE wheel SHMEM revision differs from dependencies.lock.json")
             required = (
                 "__init__.py",
                 "api.py",

@@ -280,3 +280,14 @@ def test_primary_flexbal_wheel(tmp_path, mode):
     stale = "deep_ep_experimental/megamoe/_flexbal_C.fake.so"
     with pytest.raises(RuntimeError, match="one device library"):
         validate.inspect_wheel(wheel(tmp_path, True, True, extra=stale, **args))
+
+
+def test_megamoe_rejects_wheel_from_different_sdk_pin(tmp_path):
+    validate = load(ROOT / "scripts/validate_package.py")
+    path = wheel(tmp_path, True, True, mode="flexbal_train")
+    lock = tmp_path / "dependencies.lock.json"
+    lock.write_text(json.dumps({"shmem": {"revision": "test-sdk"}}))
+    validate.inspect_wheel(path, source=tmp_path)
+    lock.write_text(json.dumps({"shmem": {"revision": "other-sdk"}}))
+    with pytest.raises(RuntimeError, match="SHMEM revision differs"):
+        validate.inspect_wheel(path, source=tmp_path)
