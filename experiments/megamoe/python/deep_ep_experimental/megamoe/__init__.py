@@ -28,7 +28,10 @@ def __getattr__(name):
     return value
 
 
+fp8_fp8_mega_moe = fp8_fp4_mega_moe
+
 __all__ = [
+    "fp8_fp8_mega_moe",
     "prepare_w8a8_weights",
     "prepare_shared_w8a8_weights",
     "prepare_quantized_w8a8_weights",

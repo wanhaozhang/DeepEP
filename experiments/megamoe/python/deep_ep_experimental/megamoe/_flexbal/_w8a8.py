@@ -250,7 +250,8 @@ def prepare_quantized_weights(w1, w2, expert_kind, phase, forward_w1):
 def prepare_shared_weights(w1, w2):
     if not all(isinstance(weight, PreparedW8A8Weight) for weight in (w1, w2)):
         raise TypeError("Expected two prepared W8A8 weights for the shared expert")
-    w1, w2 = _ordered_pairs((w1, w2))
+    from .._shared_training import fold_pairs
+    w1, w2 = fold_pairs(_ordered_pairs((w1, w2)))
     if (w1.dgrad_pair is None) != (w2.dgrad_pair is None):
         raise ValueError("Provide both shared dgrad pairs or neither")
     if w2.forward_pair is not None:
@@ -857,12 +858,12 @@ def _shared_forward_inputs(x, w1, w2, owner, prepared_shared, save_type="none", 
     return state
 
 
-def validate_shared(buffer, sw1, sw2, match, prepared_shared):
+def validate_shared(buffer, sw1, sw2, match, prepared_shared, shared_hidden=None):
     if buffer.num_shared_experts == 0:
         if sw1 is not None or sw2 is not None or prepared_shared is not None:
             raise ValueError("Configure num_shared_experts=1 to supply shared weights")
         return ()
-    h = buffer.hidden
+    h = shared_hidden or buffer.hidden
     legacy, (_, _, f) = _routed_weight_layout(sw1, sw2)
     if f <= 0 or f % 64:
         raise ValueError("Shared F_shared must be a positive multiple of 64")

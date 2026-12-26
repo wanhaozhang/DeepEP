@@ -757,7 +757,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Unpermute()
     int32_t coreLen, coreOffset;
     MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
     const auto& shared = params_.tilingData->shared;
-    auto sharedOutput = reinterpret_cast<GM_ADDR>(shared.output);
+    auto sharedOutput = shared.separateOutput ? nullptr : reinterpret_cast<GM_ADDR>(shared.output);
     auto* sharedReady = sharedOutput ? MegaMoeSharedBF16::OutputReady(shared) : nullptr;
     // Interleave complete groups across replica workers to spread late
     // shared rows. Keep the contiguous partition for tails and chunked rows.

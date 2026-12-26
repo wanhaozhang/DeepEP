@@ -2014,7 +2014,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
     } else {
         MegaMoeImpl::TilingByCore(m_, coreLen, coreOffset, 1);
     }
-    const auto sharedDx = params_.tilingData->shared.dx;
+    const auto& shared = params_.tilingData->shared;
+    const auto sharedDx = shared.separateOutput ? 0ULL : shared.dx;
     if (sharedDx && MegaMoeBF16Routing::TryUnpermute<TopkWeightT, true, HasDropped>(
                         params_.workspaceInfo.expandedRowIdxGather, params_.peermemInfo.ptrD,
                         params_.y2GmAddr, k_, topK_, coreOffset, coreLen, Catlass::Arch::Ascend950::UB_SIZE,

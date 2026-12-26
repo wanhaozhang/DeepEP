@@ -1,6 +1,6 @@
 # MegaMoE BF16 框架接入指南
 
-均衡路由可用 Native 直接执行。需要 MoonEP 在线分配副本时用 FlexBal。两条训练路径均能在主核内融合一个本地共享专家，并在反向从源端重新派发输入。路由和共享专家的 Gate/Up 均保存 BF16。路由专家使用同一份连续权重完成前向和反向，无需预先转置。
+均衡路由可用 Native 直接执行。需要 MoonEP 在线分配副本时用 FlexBal。两条训练路径均能在主核内融合 1 至 8 个本地共享专家，并在反向从源端重新派发输入。路由和共享专家的 Gate/Up 均保存 BF16。路由专家使用同一份连续权重完成前向和反向，无需预先转置。
 
 ## 初始化与通信
 
@@ -22,7 +22,7 @@
 | `x`、`y`、`dy` | 连续 BF16 `[M, H]`。`y` 写入前应为不要求梯度的独立缓冲区 |
 | `ids`、`p` | 连续 `[M, K]`。逻辑专家 ID 使用 int32，路由权重使用 FP32 或 BF16 |
 | `w1`、`w2` | 连续 BF16 `[home, 2*F, H]`、`[home, H, F]`，`home = num_experts // world_size` |
-| `sw1`、`sw2` | 共享专家的连续 BF16 权重，形状为 `[1, 2*Fs, H]` 和 `[1, H, Fs]`。共享宽度 `Fs` 为正且按 64 对齐 |
+| `sw1`、`sw2` | 共享专家的连续 BF16 权重，形状为 `[S, 2*Fs, Hs]` 和 `[S, Hs, Fs]`。`Hs` 和 `S * Fs` 均为 64 的正整数倍 |
 
 同一次调用的所有张量放在 Buffer 对应的设备上。`num_max_tokens_per_rank` 是本地输入行数上限，`max_recv_tokens` 限制每个执行 rank 的接收行数。分配容量时考虑最坏路由偏载和规划后各 rank 的实际行数。平均值 `M*K` 不能保证容纳所有分布。
 
@@ -113,3 +113,31 @@ def train_step(buf, x, ids, p, w1, w2, dy, *, flexbal, shared_weights=None):
 | 旧默认基线 (`29154bf`, 无 Arena, `redispatch=True`) | `5.981 ms (54.98%)` | `0.445 ms` | `10.105 ms (65.08%)` | `16.032 ms (61.53%)` | `14.885 ms (66.27%)` |
 | `599367b` (`SymArena + UDMA + redispatch=False`, 旧同步壳子) | `5.444 ms (60.41%)` | `0.000 ms` | `8.765 ms (75.03%)` | `14.126 ms (69.84%)` | `13.762 ms (71.68%)` |
 | **当时的快速接口 (`BalancedBF16Buffer.fast` + `fast_bf16_mega_moe` + `weight_grad_out`)** | **`5.472 ms (60.09%)`** (`fwd_native 5.228 ms`) | **`0.000 ms`** | **`8.571 ms (76.73%)`** (`bwd_native 8.541 ms`) | **`13.875 ms (71.10%)`** | **`13.463 ms (73.27%)`** |
+
+## 多共享专家与独立输入
+
+训练 buffer 设置 `num_shared_experts=S`，其中 S 为 1 至 8。FlexBal 同时打开
+`fuse_shared_and_redispatch=True`。所有 rank 使用一致配置。W1 和 W2 也可同时采用
+Megatron 布局 `[S,Hs,2*Fs]`、`[S,Fs,Hs]`。每个专家的 W1 先 Gate 后 Up。
+算子按所有 Gate、所有 Up 的顺序折叠。若框架已按此顺序预合并，使用 S=1 和合并后的宽度。
+显式 `weight_grad_out` 中的两个共享梯度沿用传入权重的形状及排列。
+
+当共享输入等于路由输入时，允许 Fs 与路由 FFN 宽度不同。省略 `shared_x` 和
+`shared_out` 会保留既有返回约定。若仅传入 `shared_out`，两路共用输入，反向由
+autograd 合并对该输入的梯度。独立输入模式下，框架负责后续投影与两路输出的组合。
+
+```python
+# x 为 [M,H]，sx 为 [M,Hs]，sw1 和 sw2 是两个本地共享专家的权重。
+y, sy = fast_bf16_mega_moe(
+    x, ids, p, w1, w2, buf,
+    shared_l1_weights=sw1, shared_l2_weights=sw2,
+    shared_x=sx, shared_out=torch.empty_like(sx),
+)
+torch.autograd.backward((y, sy), (dy, dsy))
+```
+
+Native 的 `bf16_mega_moe` 与 W8A8 训练入口接受相同的两个关键字。
+`shared_x`、`shared_out` 均为本设备连续 BF16，行数与路由输入一致。
+传入独立输入时可以省略输出缓冲。W8A8 可在准备权重时用
+`prepare_shared_w8a8_weights(*prepare_w8a8_weights(sw1, sw2, weight_quant="2d"))`；
+FlexBal 可在注册路由权重的同时传 `shared_weights=(sw1, sw2)`。更新权重后重新准备。

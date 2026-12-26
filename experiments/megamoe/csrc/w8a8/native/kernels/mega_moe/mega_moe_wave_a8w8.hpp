@@ -96,7 +96,7 @@ public:
     __aicore__ DEEPEP_W8A8_STAGE inline void Process();
     __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
     {
-        tokenUnpermuteConfig_.sharedOutput = shared.output;
+        tokenUnpermuteConfig_.sharedOutput = shared.separateOutput ? 0ULL : shared.output;
 #if defined(DEEPEP_W8A8_FWD_SHARED)
         if constexpr (!DEEPEP_W8A8_FWD_SHARED) {
 #else

@@ -202,8 +202,8 @@ class SymmBuffer:
             if shared_gmm1_save_type != "bf16":
                 raise ValueError("shared_gmm1_save_type must be bf16")
             if bf16 and num_shared_experts:
-                if num_shared_experts != 1 or not need_grad:
-                    raise ValueError("Fused BF16 requires one shared expert and need_grad=True")
+                if not need_grad:
+                    raise ValueError("Fused BF16 requires need_grad=True")
                 if not save_dispatched_x:
                     redispatch_x = True
             elif mma_type != "fp8xfp4" and num_shared_experts:
@@ -701,6 +701,8 @@ def mega_moe(
     activation_clamp=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
+    shared_x=None,
+    shared_out=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
@@ -719,9 +721,9 @@ def mega_moe(
         y = torch.empty_like(x) if out is None else out
         counts = run(
             y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
-            None, "swiglu", activation_clamp, True, weight_grad_out=weight_grad_out, inputs=(x, topk_idx, topk_weights),
+            None, "swiglu", activation_clamp, True, weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out, inputs=(x, topk_idx, topk_weights),
         )
-        return y, counts
+        return counts if shared_x is not None or shared_out is not None else (y, counts)
     training = getattr(sym_buffer, "_training_api", None)
     if training is not None:
         return training.mega_moe(
@@ -729,8 +731,9 @@ def mega_moe(
             shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
             out=out, timer=timer, activation_clamp=activation_clamp,
             weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
+            shared_x=shared_x, shared_out=shared_out,
         )
-    if activation_clamp is not None or weight_grad_dtype is not None or weight_grad_out is not None:
+    if any(v is not None for v in (shared_x, shared_out, activation_clamp, weight_grad_dtype, weight_grad_out)):
         raise ValueError("Training arguments require W8A8 training")
     return _run(
         x,
@@ -900,6 +903,8 @@ def fp8_fp4_mega_moe(
     backward_weights_provider=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
+    shared_x=None,
+    shared_out=None,
 ) -> None:
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
@@ -915,10 +920,10 @@ def fp8_fp4_mega_moe(
             cumulative_local_expert_recv_stats, recipe, activation, activation_clamp, fast_math,
             x=x, timer=timer, prepared_weights=prepared_weights, prepared_shared_weights=prepared_shared_weights,
             backward_weights_provider=backward_weights_provider, weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out,
+            weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
         )
     if any(value is not None for value in (
-        prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
+        shared_x, shared_out, prepared_weights, prepared_shared_weights, backward_weights_provider, weight_grad_dtype, weight_grad_out
     )):
         raise ValueError("Training arguments require W8A8 training")
     if recipe != (1, 1, 32) or activation != "swiglu" or activation_clamp is not None or fast_math is not True:
@@ -961,11 +966,13 @@ def bf16_mega_moe(
     fast_math=True,
     *,
     weight_grad_out=None,
-) -> None:
+    shared_x=None,
+    shared_out=None,
+):
     """Write BF16 y in place; inputs and save configuration belong to sym_buffer."""
     from ._bf16 import run
 
-    run(
+    result = run(
         y,
         l1_weights,
         l2_weights,
@@ -976,5 +983,7 @@ def bf16_mega_moe(
         activation,
         activation_clamp,
         fast_math,
-        weight_grad_out=weight_grad_out,
+        weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
     )
+    if shared_x is not None or shared_out is not None:
+        return result

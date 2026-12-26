@@ -17,12 +17,20 @@ struct SharedBF16Launch {
     {
         if (tensors.empty()) return;
         scratch.reserve(backward ? 4 : 3);
-        TORCH_CHECK(backward ? tensors.size() == 6 : tensors.size() == 4, "Incomplete BF16 shared expert state");
-        const int64_t m = like.size(0), h = like.size(1);
+        const bool separate = tensors.size() == (backward ? 8U : 5U);
+        const size_t suffix = separate ? (backward ? 2U : 1U) : 0U;
+        TORCH_CHECK(tensors.size() >= 4U + suffix, "Missing shared tensors");
+        const size_t size = tensors.size() - suffix;
+        args.separateOutput = separate;
+        TORCH_CHECK(size == (backward ? 6U : 4U), "Incomplete BF16 shared expert state");
+        CheckTensor(tensors[0], 2, "shared X");
+        const int64_t m = like.size(0), h = separate ? tensors[0].size(1) : like.size(1);
+        TORCH_CHECK(h > 0 && h % 64 == 0 && h <= INT32_MAX, "Invalid shared hidden width");
         const auto& w2 = tensors[2];
         CheckTensor(w2, 3, "shared_l2_weights");
         const int64_t f = w2.size(2);
-        TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2, "shared expert width must be a multiple of 64");
+        TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2 &&
+                        m * f <= UINT32_MAX / 2 && h * f <= UINT32_MAX / 2 && m * h <= UINT32_MAX, "shared expert width must be a multiple of 64");
         auto input = [&](size_t idx, at::IntArrayRef shape, const char* name) {
             const auto& tensor = tensors[idx];
             CheckTensor(tensor, shape.size(), name);
@@ -46,14 +54,14 @@ struct SharedBF16Launch {
         args.gateUp = input(3, {2, m, f}, "shared Gate/Up");
         args.activation = temp({m, f});
         if (backward) {
-            args.dy = reinterpret_cast<uint64_t>(like.data_ptr());
+            args.dy = separate ? input(size, {m, h}, "shared dY") : reinterpret_cast<uint64_t>(like.data_ptr());
             args.dh = temp({m, f});
             args.dz = temp({m, 2 * f});
-            args.dx = temp({m, h});
+            args.dx = separate ? input(size + 1, {m, h}, "shared dX") : temp({m, h});
             args.dw1 = input(4, {1, 2 * f, h}, "shared dW1");
             args.dw2 = input(5, {1, h, f}, "shared dW2");
         } else {
-            args.output = temp({m, h});
+            args.output = separate ? input(size, {m, h}, "shared Y") : temp({m, h});
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");
             const int64_t lines = (2 + MegaMoeImpl::SharedActivationChunks(m)) * blocks +
                                   MegaMoeImpl::SharedDownRowGroups(m);

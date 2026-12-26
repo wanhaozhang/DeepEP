@@ -23,7 +23,10 @@ class BF16Function(torch.autograd.Function):
         shared = []
         if shared_weights:
             gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
-            shared = [x, *shared_weights, gate_up]
+            source = shared_weights[2] if len(shared_weights) > 2 and shared_weights[2] is not None else x
+            shared = [source, *shared_weights[:2], gate_up]
+            if len(shared_weights) > 2 and shared_weights[3] is not None:
+                shared.append(shared_weights[3])
         result = plan.forward(
             out,
             x,
@@ -43,14 +46,17 @@ class BF16Function(torch.autograd.Function):
         saved = result.saved_state
         saved.gmm1_save_type = config.save_type
         ctx.owner, ctx.plan, ctx.config = owner, plan, config
-        ctx.save_for_backward(p, w1, w2, result.counts, saved, x if replay else result.dispatch_output, *shared)
-        ctx.mark_dirty(out)
+        ctx.save_for_backward(p, w1, w2, result.counts, saved, x if replay else result.dispatch_output, *shared[:4])
+        ctx.extended = len(shared_weights) > 2
+        ctx.restore = shared_weights[4] if ctx.extended else None
+        ctx.separate = len(shared) == 5
+        ctx.mark_dirty(out, shared[4]) if ctx.separate else ctx.mark_dirty(out)
         ctx.mark_non_differentiable(result.counts)
-        return result.y, result.counts
+        return (result.y, result.counts, shared[4]) if ctx.separate else (result.y, result.counts)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, dy, _counts=None):
+    def backward(ctx, dy, _counts=None, shared_dy=None):
         p, w1, w2, counts, saved, dispatched, *shared = ctx.saved_tensors
         b, config, capture = ctx.owner, ctx.config, ctx.capture
         runtime = b._runtime
@@ -72,6 +78,9 @@ class BF16Function(torch.autograd.Function):
             if shared:
                 shared_grads = destinations[2:] or (torch.empty_like(shared[1]), torch.empty_like(shared[2]))
                 options["shared"] = [*shared, *shared_grads]
+                if ctx.separate:
+                    shared_dx = torch.empty_like(shared[0])
+                    options["shared"].extend((shared_dy.contiguous(), shared_dx))
             result = ctx.plan.backward(
                 contiguous_dy,
                 p,
@@ -86,6 +95,9 @@ class BF16Function(torch.autograd.Function):
                 capture is not None,
                 **options,
             )
+            if ctx.restore is not None:
+                from ._shared_training import restore_grads
+                restore_grads(ctx.restore, shared_grads)
             if destinations:
                 torch.autograd.graph.increment_version(destinations)
                 if len(destinations) == 4:
@@ -93,4 +105,6 @@ class BF16Function(torch.autograd.Function):
             if capture is not None:
                 capture.backward = result.timer
         dw1, dw2 = (None, None) if destinations else (result.dw1, result.dw2)
+        if ctx.extended:
+            shared_grads += (shared_dx if ctx.separate else None, None, None)
         return None, None, None, result.dx, None, result.dtopk_weights, dw1, dw2, None, *shared_grads

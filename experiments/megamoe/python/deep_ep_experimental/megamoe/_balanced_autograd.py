@@ -71,7 +71,10 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     shared = []
     if shared_weights:
         gate_up = x.new_empty((2, x.shape[0], shared_weights[1].shape[-1]))
-        shared = [x, *shared_weights, gate_up]
+        source = shared_weights[2] if len(shared_weights) > 2 and shared_weights[2] is not None else x
+        shared = [source, *shared_weights[:2], gate_up]
+        if len(shared_weights) > 2 and shared_weights[3] is not None:
+            shared.append(shared_weights[3])
     options = {}
     if call.direct_home:
         options["home_weights"] = [w1, w2]
@@ -121,7 +124,7 @@ class BalancedBF16Function(torch.autograd.Function):
         result, shared = forward_call(
             owner, native, call, physical_ids, physical_map, x, p, w1, w2, out, shared_weights
         )
-        dispatch = result.dispatch_output
+        dispatch = x if len(shared) == 5 and getattr(owner, "redispatch_x", True) else result.dispatch_output
         if call.hy4_replay:
             # The input view belongs to a reusable buffer. A subsequent layer
             # may overwrite it before the first layer's backward.
@@ -137,14 +140,17 @@ class BalancedBF16Function(torch.autograd.Function):
         ctx.save_for_backward(
             p, w1, w2, result.counts,
             result.saved_state, dispatch, physical_map, physical_ids if ctx.rebuild is not None else None,
-            *shared,
+            *shared[:4],
         )
-        ctx.mark_dirty(out)
-        return result.y
+        ctx.extended = len(shared_weights) > 2
+        ctx.restore = shared_weights[4] if ctx.extended else None
+        ctx.separate = len(shared) == 5
+        ctx.mark_dirty(out, shared[4]) if ctx.separate else ctx.mark_dirty(out)
+        return (result.y, shared[4]) if ctx.separate else result.y
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, dy):
+    def backward(ctx, dy, shared_dy=None):
         owner, call = ctx.owner, ctx.call
         b = owner._buffer
         with b._lock:
@@ -210,9 +216,12 @@ class BalancedBF16Function(torch.autograd.Function):
                     torch.empty_like(sw1), torch.empty_like(sw2)
                 )
                 use_replay = bool(getattr(owner, "redispatch_x", True))
-                if use_replay:
+                if use_replay and not ctx.separate:
                     dispatch = source_x
                 options = dict(shared=[*shared, *shared_grads], source_replay=use_replay)
+                if ctx.separate:
+                    shared_dx = torch.empty_like(shared[0])
+                    options["shared"].extend((shared_dy.contiguous(), shared_dx))
             if compact:
                 options["home_weights"] = [_w1, _w2]
                 options["compact_replica_weights"] = True
@@ -226,6 +235,9 @@ class BalancedBF16Function(torch.autograd.Function):
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
                 call.max_recv, call.limit, call.save_type, False, *tile_args, **options,
             )
+            if ctx.restore is not None:
+                from ._shared_training import restore_grads
+                restore_grads(ctx.restore, shared_grads)
             if destinations:
                 torch.autograd.graph.increment_version(destinations)
             # This is an EP SUM, not an average over replicas. The owner-only
@@ -242,4 +254,6 @@ class BalancedBF16Function(torch.autograd.Function):
                 shared_grads = (None, None)
             for tensor in (physical_map, execution_w1, execution_w2, *destinations):
                 tensor.record_stream(caller)
+        if ctx.extended:
+            shared_grads += (shared_dx if ctx.separate else None, None, None)
         return None, None, None, None, None, result.dx, result.dtopk_weights, dw1, dw2, None, *shared_grads

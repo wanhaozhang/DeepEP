@@ -49,12 +49,13 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
 {
     // Fit two complete tokens in the original 240 KiB UB. Each slot holds
     // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
-    const bool merged = a.shared.f && a.shared.mxDy.data;
+    const bool addShared = a.shared.f && !a.shared.separateOutput;
+    const bool merged = addShared && a.shared.mxDy.data;
     const uint32_t sharedRows = merged ? 1U : 2U;
     constexpr uint32_t kTokenBytes = 120U * 1024U;
     const uint32_t h = a.hidden;
     const uint32_t k = a.topk;
-    if (backward && a.shared.f && k && h && h <= 8192U && h % 64U == 0U &&
+    if (backward && addShared && k && h && h <= 8192U && h % 64U == 0U &&
         (uint64_t(k) + sharedRows + 1U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
         GlobalTensor<bfloat16_t> source, gate, up, dst;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(Peer(a.rank, peer.result)));
@@ -136,7 +137,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
                        n = a.hidden - col < width ? a.hidden - col : width;
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 180224U + outputSlot * 16384U, 8192};
         const auto outId = outputSlot ? EVENT_ID1 : EVENT_ID0;
-        if (backward && a.shared.f) {
+        if (backward && addShared) {
             const uint64_t offset = (uint64_t(token) * a.hidden + col) * sizeof(bfloat16_t);
             GlobalTensor<bfloat16_t> gGate, gUp;
             gGate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate + offset));
@@ -192,7 +193,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             SetFlag<HardEvent::V_MTE2>(id);
             if (c + 2U < chunks) loadChunk(c + 2U);
         }
-        if (backward && a.shared.f) {
+        if (backward && addShared) {
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             PipeBarrier<PIPE_V>();
             if (merged) {

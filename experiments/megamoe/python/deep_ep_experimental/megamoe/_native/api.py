@@ -217,10 +217,6 @@ class SymmBuffer(_BaseBuffer):
                 raise ValueError(f"hidden must be divisible by {divisors[0]}; intermediate_hidden by {divisors[1]}")
             if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
-            if bf16 and num_shared_experts > 1:
-                raise ValueError("BF16 supports one local shared expert")
-            if mma_type == "fp8xfp8" and num_shared_experts > 1:
-                raise ValueError("W8A8 accepts one local BF16 shared MLP")
             if type(dispatch_bf16) is not bool:
                 raise ValueError("dispatch_bf16 must be a bool")
             if type(save_shared_gate_up) is not bool:
@@ -471,7 +467,8 @@ class SymmBuffer(_BaseBuffer):
             self._graph_plans[bs] = self._plan
 
     def _prepare_w8a8_training(self, bs):
-        shared_experts = self.num_shared_experts
+        # Shared training planes are folded into one physical FFN.
+        shared_experts = int(self.num_shared_experts > 0)
         if self.shared_forward is not None:
             shared_experts = 0
         key = (bs, self.max_recv_tokens, shared_experts)
@@ -719,6 +716,8 @@ def mega_moe(
     activation_clamp=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
+    shared_x=None,
+    shared_out=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
@@ -740,7 +739,7 @@ def mega_moe(
         timer=timer,
         activation_clamp=activation_clamp,
         weight_grad_dtype=weight_grad_dtype,
-        weight_grad_out=weight_grad_out,
+        weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
     )
 
 
@@ -760,6 +759,8 @@ def _run(
     activation_clamp=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
+    shared_x=None,
+    shared_out=None,
 ):
     import torch
 
@@ -785,7 +786,7 @@ def _run(
             shared_l1_weights,
             shared_l2_weights,
             weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out,
+            weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
         )
     raise TypeError("Expected a W8A8 training buffer")
 
@@ -856,7 +857,9 @@ def fp8_fp4_mega_moe(
     backward_weights_provider: BackwardWeightsProvider | None = None,
     weight_grad_dtype: dtype | None = None,
     weight_grad_out: tuple[Tensor, ...] | None = None,
-) -> None:
+    shared_x: Tensor | None = None,
+    shared_out: Tensor | None = None,
+):
     """Write BF16 y in place, return None; accumulate stats if supplied.
 
     Positional parameters follow DeepGEMM. Ascend-only keyword extensions:
@@ -907,7 +910,7 @@ def fp8_fp4_mega_moe(
 
         if timer is not None:
             raise ValueError("Use TimerCapture for W8A8 training")
-        run(
+        result = run(
             y,
             sym_buffer.x[:bs] if x is None else x,
             sym_buffer.topk_idx[:bs],
@@ -921,9 +924,9 @@ def fp8_fp4_mega_moe(
             shared_l2_weights,
             prepared_weights,
             weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out,
+            weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
             prepared_shared=prepared_shared_weights,
             backward_weights_provider=backward_weights_provider,
         )
-        return
+        return result if shared_x is not None or shared_out is not None else None
     raise TypeError("Expected a W8A8 training buffer")

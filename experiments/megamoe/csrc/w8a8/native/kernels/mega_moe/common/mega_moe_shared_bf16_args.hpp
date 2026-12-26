@@ -26,5 +26,6 @@ struct SharedBF16Args {
     uint32_t transposeWeightGrad;
     // Optional persisted MXFP8 planes. gateUp is then forward-only BF16 scratch.
     uint64_t savedGateUp;
+    uint32_t separateOutput;  // Shared Y and dX have independent destinations.
 };
 }  // namespace MegaMoeImpl

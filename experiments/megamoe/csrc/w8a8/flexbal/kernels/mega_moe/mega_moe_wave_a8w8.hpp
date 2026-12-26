@@ -97,7 +97,7 @@ public:
     __aicore__ inline void Process();
     __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
     {
-        tokenUnpermuteConfig_.sharedOutput = shared.output;
+        tokenUnpermuteConfig_.sharedOutput = shared.separateOutput ? 0ULL : shared.output;
         if (!MegaMoeFlexTrain::kOnly && !shared.f) {
             Process();
             return;

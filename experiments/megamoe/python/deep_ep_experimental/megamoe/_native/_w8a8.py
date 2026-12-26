@@ -153,7 +153,8 @@ def prepare_shared_weights(w1, w2):
         raise TypeError("Expected two prepared W8A8 weights for the shared expert")
     if w1.forward_row_major or w2.forward_row_major:
         raise ValueError("Row-major forward pairs are only supported for routed experts")
-    w1, w2 = _ordered_pairs((w1, w2))
+    from .._shared_training import fold_pairs
+    w1, w2 = fold_pairs(_ordered_pairs((w1, w2)))
     if (w1.dgrad_pair is None) != (w2.dgrad_pair is None):
         raise ValueError("Provide both shared dgrad pairs or neither")
     if w2.forward_pair is not None and w1.forward_pair is None:
@@ -460,10 +461,14 @@ class W8A8Function(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, owner, limit, x, ids, p, w1, w2, out, sw1, sw2, prepared,
-        weight_grad_dtype, weight_grad_out, prepared_shared, backward_weights_provider=None, legacy_weights=None,
+        weight_grad_dtype, weight_grad_out, prepared_shared, backward_weights_provider=None, legacy_weights=None, *extra,
     ):
         ctx.weight_grad_dtype = weight_grad_dtype
         ctx.weight_grad_out = weight_grad_out
+        ctx.extended = bool(extra)
+        ctx.separate = bool(extra and extra[0] is not None)
+        ctx.restore = extra[2] if extra else None
+        sx = extra[0] if ctx.separate else x
         ctx.legacy_weights = _routed_weight_layout(w1, w2)[0] if legacy_weights is None else legacy_weights
         ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
         replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
@@ -477,8 +482,10 @@ class W8A8Function(torch.autograd.Function):
         if sw1 is not None and external_forward is not None:
             finish_forward = start_shared_forward(external_forward, x, sw1, sw2, owner.save_shared_gate_up, limit)
         shared = () if sw1 is None or finish_forward is not None else _shared_forward_inputs(
-            x, sw1, sw2, owner, prepared_shared, owner.shared_gmm1_save_type, limit
+            sx, sw1, sw2, owner, prepared_shared, owner.shared_gmm1_save_type, limit
         )
+        if ctx.separate:
+            shared = _separate_forward(shared, extra[1])
         ctx.shared_backward = getattr(owner, "shared_backward", None)
         ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
         shared_z = shared[3] if shared and owner.save_shared_gate_up else None
@@ -542,7 +549,7 @@ class W8A8Function(torch.autograd.Function):
             scales,
             routes,
             offsets,
-            x if sw1 is not None and not replay_x else None,
+            sx if ctx.separate or (sw1 is not None and not replay_x) else None,
             sw1,
             sw2,
             shared_z,
@@ -551,12 +558,16 @@ class W8A8Function(torch.autograd.Function):
             *shared_weights,
         )
         ctx.mark_non_differentiable(state.counts)
+        if ctx.separate:
+            ctx.set_materialize_grads(True)
+            ctx.mark_dirty(out, extra[1])
+            return out, state.counts, extra[1]
         ctx.mark_dirty(out)
         return out, state.counts
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, dy, _counts=None):
+    def backward(ctx, dy, _counts=None, shared_dy=None):
         w1, w2, dispatch, scales, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
         prepared_shared = ()
         if ctx.backward_weights_provider is not None:
@@ -648,6 +659,10 @@ class W8A8Function(torch.autograd.Function):
                 capture.begin_backward()
             if finish_shared is not None:
                 shared_dx, dsw1, dsw2 = finish_shared()
+            if ctx.separate:
+                shared_dx = torch.empty_like(source)
+                up = shared_dx if ctx.shared_mx else torch.empty_like(source)
+                shared += (shared_dy.contiguous(), shared_dx, up)
             dx, dp, dw1, dw2, timer = plan.backward(
                 contiguous_dy,
                 p,
@@ -677,13 +692,19 @@ class W8A8Function(torch.autograd.Function):
                 torch.autograd.graph.increment_version(destinations)
             if capture is not None:
                 capture.backward = timer
+        if ctx.separate and not ctx.shared_mx:
+            shared_dx.add_(up)
+        if ctx.restore is not None:
+            from .._shared_training import restore_grads
+            restore_grads(ctx.restore, shared_destinations)
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
         if destinations:
             dw1 = dw2 = None
         if shared_destinations:
             dsw1 = dsw2 = None
-        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None, None
+        suffix = (shared_dx if ctx.separate else None, None, None) if ctx.extended else ()
+        return None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None, None, *suffix
 
 
 def validate_inputs(buffer, bs, x, ids, p):
@@ -706,6 +727,12 @@ def validate_inputs(buffer, bs, x, ids, p):
     return match
 
 
+def _separate_forward(state, output):
+    if len(state) == 8:
+        state = (*state[:4], *_shared_operand(state[0]), *state[4:])
+    return (*state, output)
+
+
 def _shared_forward_inputs(x, w1, w2, owner, prepared_shared, save_type="none", limit=0.0):
     if w1 is None:
         return ()
@@ -721,12 +748,12 @@ def _shared_forward_inputs(x, w1, w2, owner, prepared_shared, save_type="none", 
     return state
 
 
-def validate_shared(buffer, sw1, sw2, match, prepared_shared):
+def validate_shared(buffer, sw1, sw2, match, prepared_shared, shared_hidden=None):
     if buffer.num_shared_experts == 0:
         if sw1 is not None or sw2 is not None or prepared_shared is not None:
             raise ValueError("Configure num_shared_experts=1 to supply shared weights")
         return ()
-    h = buffer.hidden
+    h = shared_hidden or buffer.hidden
     legacy, (_, _, f) = _routed_weight_layout(sw1, sw2)
     if f <= 0 or f % 64:
         raise ValueError("Shared F_shared must be a positive multiple of 64")
@@ -750,7 +777,8 @@ def validate_shared(buffer, sw1, sw2, match, prepared_shared):
 
 
 def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=None, prepared=None, *,
-        weight_grad_dtype=None, weight_grad_out=None, prepared_shared=None, backward_weights_provider=None):
+        weight_grad_dtype=None, weight_grad_out=None, prepared_shared=None, backward_weights_provider=None,
+        shared_x=None, shared_out=None):
     limit = training_clamp(activation_clamp)
     bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
     runtime = buffer._runtime
@@ -776,7 +804,16 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
                 raise ValueError("Prepared routed weights must match the local layer shape and device")
             if operand.forward_row_major and operand.forward_pair[1].shape != (experts, k // 64, n, 2):
                 raise ValueError("Row-major routed weights require [E,K/64,N,2] forward scales")
-    shared = validate_shared(buffer, sw1, sw2, match, prepared_shared)
+    extra = ()
+    separate = shared_x is not None or shared_out is not None
+    if separate or buffer.num_shared_experts > 1:
+        from .._shared_training import prepare
+        if buffer.shared_forward is not None or buffer.shared_backward is not None:
+            raise ValueError("Multiple or separate shared experts require the built-in training path")
+        sw1, sw2, weight_grad_out, extra = prepare(
+            buffer.num_shared_experts, x, y, sw1, sw2, shared_x, shared_out, weight_grad_out,
+            prepared=prepared_shared is not None, other=(w1, w2, ids, p, stats))
+    shared = validate_shared(buffer, sw1, sw2, match, prepared_shared, extra[0].shape[1] if separate else None)
     inputs = (x, ids, p, w1, w2, *shared)
     if prepared_shared is not None:
         inputs += (*prepared_shared.forward, *prepared_shared.dgrad)
@@ -785,7 +822,7 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
     if stats is not None:
         match(stats, (e,), (torch.int32,), "cumulative_local_expert_recv_stats")
     input_ranges = validate_output_storage(inputs, y, stats, collect_ranges=weight_grad_out is not None)
-    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
+    gradients = torch.is_grad_enabled() and (any(t.requires_grad for t in (x, p, w1, w2, *shared)) or (separate and extra[0].requires_grad))
     if backward_weights_provider is not None:
         if not callable(backward_weights_provider) or (prepared is None and prepared_shared is None):
             raise ValueError("backward_weights_provider must be callable and requires prepared weights")
@@ -816,16 +853,19 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             w1.record_stream(caller)
             w2.record_stream(caller)
         if gradients:
-            y, counts = W8A8Function.apply(
+            outputs = W8A8Function.apply(
                 buffer, limit, x, ids, p, w1, w2, y, sw1, sw2, prepared, weight_grad_dtype, destinations,
-                prepared_shared, backward_weights_provider, legacy,
+                prepared_shared, backward_weights_provider, legacy, *extra,
             )
+            y, counts = outputs[:2]
         else:
             provider = getattr(buffer, "shared_forward", None)
             finish = None
             if sw1 is not None and provider is not None:
                 finish = start_shared_forward(provider, x, sw1, sw2, False, limit)
-            shared_inputs = () if finish is not None else _shared_forward_inputs(x, sw1, sw2, buffer, prepared_shared)
+            shared_inputs = () if finish is not None else _shared_forward_inputs(extra[0] if separate else x, sw1, sw2, buffer, prepared_shared)
+            if separate:
+                shared_inputs = _separate_forward(shared_inputs, extra[1])
             state, _, _ = _launch_forward(
                 buffer, x, ids, p, w1, w2, y, limit, "none", False, False, shared_inputs, prepared, legacy
             )
@@ -835,4 +875,6 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
         if stats is not None:
             stats.add_(counts)
             stats.record_stream(caller)
+    if separate:
+        return y, extra[1]
     return y, counts

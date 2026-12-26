@@ -25,6 +25,7 @@ struct SharedBF16Args {
     float limit;
     uint32_t useRoutedQuantizedInput;
     uint32_t quantizeBackwardTokens;
+    uint32_t separateOutput;  // Shared Y and dX have independent destinations.
     SharedMXPair mxX, mxW1, mxW2, mxActivation;
     SharedMXPair mxDy, mxW1T, mxW2T, mxXToken, mxDyToken;
     SharedMXPair mxDz, mxDzToken, mxActivationToken;

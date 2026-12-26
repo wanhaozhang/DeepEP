@@ -145,6 +145,7 @@ class BalancedBF16Buffer:
         planner: str = "tile",
         save_dispatched_x: bool = True,
         fuse_shared_and_redispatch: bool = False,
+        num_shared_experts: int | None = None,
         redispatch_x: bool = True,
         gradient_return: str = "tile",
         in_kernel_backward_restore: bool = True,
@@ -189,6 +190,11 @@ class BalancedBF16Buffer:
                 raise ValueError("gradient_return must be tile or staged")
             if type(save_dispatched_x) is not bool:
                 raise TypeError("save_dispatched_x must be bool")
+            if num_shared_experts is not None and (
+                type(num_shared_experts) is not int or not 0 <= num_shared_experts <= 8
+                or bool(num_shared_experts) != fuse_shared_and_redispatch
+            ):
+                raise ValueError("num_shared_experts must match shared fusion and be at most 8")
             if type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("fuse_shared_and_redispatch must be bool")
             if type(redispatch_x) is not bool:
@@ -235,7 +241,7 @@ class BalancedBF16Buffer:
             replica_slots, max_recv_tokens, need_grad, gmm1_save_type, ranks_per_node,
             tile_rows, min_transfer_rows, min_gain_rows, planner, planner_mode, locality_quota,
             save_dispatched_x, gradient_return,
-            fuse_shared_and_redispatch, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
+            fuse_shared_and_redispatch, num_shared_experts, redispatch_x, in_kernel_backward_restore, zero_copy_home_weights, len(external_vmm_buffers),
             udma_stages, replica_weight_udma,
         )
         if symmetric_weight_layers:
@@ -294,6 +300,7 @@ class BalancedBF16Buffer:
         self.zero_copy_home_weights = use_sym_weights
         self.symmetric_weight_layers = symmetric_weight_layers
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+        self.num_shared_experts = int(fuse_shared_and_redispatch) if num_shared_experts is None else num_shared_experts
         self.redispatch_x = redispatch_x
         self.async_dispatch = async_dispatch
         self.dispatch_rebuilder = None
@@ -601,7 +608,7 @@ class BalancedBF16Buffer:
 def balanced_bf16_mega_moe(
     y, l1_weights, l2_weights, sym_buffer, *, plan=None, activation_clamp=None,
     shared_l1_weights=None, shared_l2_weights=None, peer_home_weights=None,
-    weight_grad_out=None,
+    weight_grad_out=None, shared_x=None, shared_out=None,
 ):
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
 
@@ -622,7 +629,8 @@ def balanced_bf16_mega_moe(
     k3_situ = getattr(owner, "_k3_situ", False)
     with b._lock:
         error, bs, gradients, limit = None, None, False, 0.0
-        shared_weights, shared_width = (), 0
+        shared_weights, shared_width, extra = (), 0, ()
+        separate = shared_x is not None or shared_out is not None
         fused = owner.fuse_shared_and_redispatch
         try:
             b._runtime.ensure_alive()
@@ -644,10 +652,17 @@ def balanced_bf16_mega_moe(
                 sw1, sw2 = shared_l1_weights, shared_l2_weights
                 if not all(isinstance(t, torch.Tensor) and t.ndim == 3 for t in (sw1, sw2)):
                     raise ValueError("Supply both BF16 shared weights")
+                count = getattr(owner, "num_shared_experts", 1)
+                if separate or count != 1 or sw1.shape[-1] != h or sw2.shape[1] != h:
+                    from ._shared_training import prepare
+                    sw1, sw2, weight_grad_out, extra = prepare(
+                        count, owner.x[:bs], y, sw1, sw2, shared_x, shared_out, weight_grad_out,
+                        other=(owner.topk_idx, owner.topk_weights, l1_weights, l2_weights))
+                sh = extra[0].shape[1] if separate else h
                 shared_width = sw2.shape[2]
                 if (
                     shared_width == 0 or shared_width % 64
-                    or sw1.shape != (1, 2 * shared_width, h) or sw2.shape != (1, h, shared_width)
+                    or sw1.shape != (1, 2 * shared_width, sh) or sw2.shape != (1, sh, shared_width)
                     or any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous()
                            for t in (sw1, sw2))
                 ):
@@ -655,7 +670,7 @@ def balanced_bf16_mega_moe(
                 if owner.dispatch_rebuilder is not None:
                     raise ValueError("Clear dispatch_rebuilder when using fused shared expert and redispatch")
                 shared_weights = (sw1, sw2)
-            elif shared_l1_weights is not None or shared_l2_weights is not None:
+            elif separate or shared_l1_weights is not None or shared_l2_weights is not None:
                 raise ValueError("Set fuse_shared_and_redispatch=True to use shared weights")
             if any(
                 y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
@@ -677,6 +692,8 @@ def balanced_bf16_mega_moe(
                 raise ValueError("Use need_grad=True for differentiable balanced BF16")
             if peer_home_weights is None:
                 peer_home_weights = owner._resolve_peer_home_weights(l1_weights, l2_weights)
+            if separate and torch.is_grad_enabled() and extra[0].requires_grad:
+                gradients = True
             if weight_grad_out is not None:
                 valid_len = (2, 4) if fused else (2,)
                 if not isinstance(weight_grad_out, (tuple, list)) or len(weight_grad_out) not in valid_len:
@@ -689,8 +706,8 @@ def balanced_bf16_mega_moe(
                 ]
                 if len(weight_grad_out) == 4:
                     checks.extend([
-                        ("weight_grad_out[2]", weight_grad_out[2], (1, 2 * shared_width, h)),
-                        ("weight_grad_out[3]", weight_grad_out[3], (1, h, shared_width)),
+                        ("weight_grad_out[2]", weight_grad_out[2], (1, 2 * shared_width, sh)),
+                        ("weight_grad_out[3]", weight_grad_out[3], (1, sh, shared_width)),
                     ])
                 for name, grad_buf, shape in checks:
                     if (
@@ -781,12 +798,14 @@ def balanced_bf16_mega_moe(
         x, p = owner.x[:bs], owner.topk_weights[:bs]
         if gradients:
             BalancedBF16Function.apply(
-                owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, *shared_weights
+                owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, *shared_weights, *extra
             )
         else:
-            forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights)
+            forward_call(owner, native, call, physical_ids, physical_map, x, p, l1_weights, l2_weights, y, shared_weights + extra)
         owner.last_plan = placement
         owner._sequence += 1
+        if separate:
+            return y, extra[1]
 
 
 def fast_bf16_mega_moe(
@@ -804,6 +823,8 @@ def fast_bf16_mega_moe(
     weight_grad_out=None,
     plan=None,
     peer_home_weights=None,
+    shared_x=None,
+    shared_out=None,
 ):
     """Performance-first functional BF16 MegaMoE entry aligned with W8A8 mega_moe().
 
@@ -818,7 +839,7 @@ def fast_bf16_mega_moe(
     sym_buffer.x = x
     sym_buffer.topk_idx = topk_idx
     sym_buffer.topk_weights = topk_weights
-    balanced_bf16_mega_moe(
+    result = balanced_bf16_mega_moe(
         y,
         l1_weights,
         l2_weights,
@@ -828,6 +849,6 @@ def fast_bf16_mega_moe(
         shared_l1_weights=shared_l1_weights,
         shared_l2_weights=shared_l2_weights,
         peer_home_weights=peer_home_weights,
-        weight_grad_out=weight_grad_out,
+        weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
     )
-    return y
+    return result if shared_x is not None or shared_out is not None else y

@@ -141,6 +141,8 @@ def test_public_signature_and_export():
         "activation_clamp",
         "fast_math",
         "weight_grad_out",
+        "shared_x",
+        "shared_out",
     ]
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe

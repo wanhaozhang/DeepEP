@@ -28,24 +28,32 @@ struct SharedBF16Launch {
     {
         if (tensors.empty()) return;
         const size_t base = backward ? 6 : 4;
-        bool mx = tensors.size() != base;
-        const bool useRoutedQuantizedX = !backward && tensors.size() == base + 4;
+        const bool separate = (tensors.size() % 2) != 0;
+        const size_t suffix = separate ? (backward ? 3U : 1U) : 0U;
+        TORCH_CHECK(tensors.size() >= 4U + suffix, "Missing shared tensors");
+        const size_t size = tensors.size() - suffix;
+        args.separateOutput = separate;
+        bool mx = size != base;
+        const bool useRoutedQuantizedX = !backward && size == base + 4;
         // Compact W8A8 input: two dgrad pairs and, on recompute, one forward W1 pair.
         // The full operand list remains available for external-reference checks.
         const bool quantizeBackwardTokens = backward && allowBackwardTokenQuant &&
-                                            tensors.size() == base + (recompute ? 6 : 4);
-        const bool useRoutedQuantizedDy = quantizeBackwardTokens && allowRoutedQuantizedDy;
-        TORCH_CHECK(!mx || useRoutedQuantizedX || quantizeBackwardTokens ||
-                        tensors.size() == base + (backward ? (recompute ? 14 : 10) : 6),
+                                            size == base + (recompute ? 6 : 4);
+        const bool useRoutedQuantizedDy = quantizeBackwardTokens && allowRoutedQuantizedDy && !separate;
+        TORCH_CHECK(!mx || (!separate && useRoutedQuantizedX) || quantizeBackwardTokens ||
+                        size == base + (backward ? (recompute ? 14 : 10) : 6),
                     "Incomplete shared MXFP8 expert state");
-        const int64_t m = like.size(0), h = like.size(1);
+        CheckTensor(tensors[0], 2, "shared X");
+        const int64_t m = like.size(0), h = separate ? tensors[0].size(1) : like.size(1);
+        TORCH_CHECK(h > 0 && h % 64 == 0 && h <= INT32_MAX, "Invalid shared hidden width");
         const auto& w2 = tensors[2];
         TORCH_CHECK(w2.defined() && w2.dim() == 3, "shared_l2_weights must be 3D");
         const auto& w1 = tensors[1];
         const bool transpose = mx && w1.defined() && w1.dim() == 3 && w1.size(1) == h && w2.size(2) == h &&
                                w1.size(2) / 2 == w2.size(1);
         const int64_t f = w2.size(transpose ? 1 : 2);
-        TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2, "shared expert width must be a multiple of 64");
+        TORCH_CHECK(f > 0 && f % 64 == 0 && f <= INT32_MAX / 2 &&
+                        m * f <= UINT32_MAX / 2 && h * f <= UINT32_MAX / 2 && m * h <= UINT32_MAX, "shared expert width must be a multiple of 64");
         if (mx) {
             TORCH_CHECK(w1.defined() && w1.sizes() == at::IntArrayRef({1, transpose ? h : 2 * f, transpose ? 2 * f : h})
                             && w2.sizes() == at::IntArrayRef({1, transpose ? f : h, transpose ? h : f}),
@@ -125,17 +133,17 @@ struct SharedBF16Launch {
         }
         if (!mx || backward) args.activation = temp({m, f});
         if (backward) {
-            args.dy = reinterpret_cast<uint64_t>(like.data_ptr());
+            args.dy = separate ? input(size, {m, h}, "shared dY") : reinterpret_cast<uint64_t>(like.data_ptr());
             args.dh = temp({m, f});
             args.dz = temp({2, m, f});
-            args.dxGate = temp({m, h});
-            args.dxUp = temp({m, h});
+            args.dxGate = separate ? input(size + 1, {m, h}, "shared dX") : temp({m, h});
+            args.dxUp = separate && !mx ? input(size + 2, {m, h}, "shared dX Up") : temp({m, h});
             args.dw1 = grad(4, w1.sizes(), "shared dW1");
             args.dw2 = grad(5, w2.sizes(), "shared dW2");
             args.transposeWeightGrad = transpose;
             args.fp32WeightGrad = fp32_weight_grad;
         } else {
-            args.output = temp({m, h});
+            args.output = separate ? input(size, {m, h}, "shared Y") : temp({m, h});
         }
         if (mx) {
             size_t index = base;
@@ -171,7 +179,7 @@ struct SharedBF16Launch {
             if (!backward || recompute) {
                 // A matching replay source is bound to its peer window on the device.
                 if (quantizeBackwardTokens) {
-                    if (!replaySource || replaySource != args.x) args.mxX = quantBuffer(m * h);
+                    if (separate || !replaySource || replaySource != args.x) args.mxX = quantBuffer(m * h);
                 } else {
                     args.mxX = useRoutedQuantizedX ? quantBuffer(m * h) : operand(m, h);
                 }

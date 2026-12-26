@@ -34,6 +34,7 @@ struct SharedBF16Args {
     uint64_t forwardFlags;
     uint32_t m, h, f, recompute;
     float limit;
+    uint32_t separateOutput;  // Shared Y and dX have independent destinations.
 };
 
 }  // namespace MegaMoeImpl
