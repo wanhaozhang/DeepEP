@@ -69,14 +69,22 @@ def _weight_shapes(experts, hidden, ffn, megatron):
 def _check_destinations(destinations, inputs):
     import torch
 
-    live = [t for t in inputs if isinstance(t, torch.Tensor)]
+    # Every operand has already passed the contiguous-tensor check. Cache
+    # address intervals once, including views into shared backing storage.
+    spans = []
+    for src in inputs:
+        if isinstance(src, torch.Tensor):
+            begin = src.data_ptr()
+            spans.append((begin, begin + src.nbytes))
     for dst in destinations:
         if dst.requires_grad:
             raise ValueError("weight_grad_out must not require grad")
-        if any(dst.data_ptr() < src.data_ptr() + src.nbytes and
-               src.data_ptr() < dst.data_ptr() + dst.nbytes for src in live):
-            raise ValueError("weight_grad_out must not overlap another operand")
-        live.append(dst)
+        begin = dst.data_ptr()
+        end = begin + dst.nbytes
+        for lo, hi in spans:
+            if begin < hi and lo < end:
+                raise ValueError("weight_grad_out must not overlap another operand")
+        spans.append((begin, end))
 
 
 def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
@@ -809,6 +817,7 @@ def balanced_bf16_mega_moe(
         save_type = owner.gmm1_save_type if gradients else "none"
         hy4_replay = error is None and _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights)
         call_key = (signature, online_rank, owner.planner, hy4_replay)
+        recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
         direct_home = online_rank and (owner.forward_schedule == 1 or hy4_replay)
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
@@ -855,7 +864,9 @@ def balanced_bf16_mega_moe(
             call = _BalancedCall(owner.max_recv_tokens, limit, save_type, has_replicas, execution,
                                  owner.gradient_return, direct_home, placement if defer_status else None,
                                  peer_home_weights, rank_launch, hy4_replay=hy4_replay,
-                                 weight_grad_out=weight_grad_out)
+                                 weight_grad_out=weight_grad_out, provider=backward_weights_provider,
+                                 weight_version=weight_version, shared_width=shared_width,
+                                 recompute_shared=recompute_shared)
         else:
             if rank_mode:
                 rank_control(owner, "rank call", error, call_key)
@@ -869,15 +880,12 @@ def balanced_bf16_mega_moe(
                 native = prepare_plan(b, bs, limit, save_type)
                 call = _BalancedCall(owner.max_recv_tokens, limit, save_type, not placement.is_identity,
                                      gradient_return=owner.gradient_return, peer_home_weights=peer_home_weights,
-                                     weight_grad_out=weight_grad_out)
+                                     weight_grad_out=weight_grad_out, provider=backward_weights_provider,
+                                     weight_version=weight_version, shared_width=shared_width,
+                                     recompute_shared=recompute_shared)
             except Exception as failure:
                 error = str(failure)
             collective_check(owner.group, "balanced preparation", error)
-        if backward_weights_provider is not None or shared_weights:
-            from dataclasses import replace
-            call = replace(call, provider=backward_weights_provider, weight_version=weight_version,
-                           shared_width=shared_width, recompute_shared=(
-                               getattr(owner, "shared_gmm1_save_type", "bf16") == "none"))
         x, p = owner.x[:bs], owner.topk_weights[:bs]
         if gradients:
             BalancedBF16Function.apply(

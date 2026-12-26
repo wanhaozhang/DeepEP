@@ -42,6 +42,9 @@ def owner(monkeypatch):
         def __init__(self, *args):
             plans.append(self)
 
+        def _use_k3_situ(self):
+            events.append("k3 situ")
+
         def prepare(self, *args):
             self.mode = args[-2]
 
@@ -749,3 +752,50 @@ def test_grad_outputs_reject_overlapping_views(owner):
     with pytest.raises(ValueError, match="overlap"):
         call(b, w1, w2, weight_grad_out=(w1.detach(), torch.empty_like(w2)))
     assert "publish" not in events
+
+
+@pytest.mark.parametrize(("home", "hidden", "ffn", "save", "cap"), [
+    (8, 1536, 1536, "none", 151552),
+    (7, 3584, 3072, "bf16", None),
+])
+def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
+    # Exercise the real host checks and stop before allocating the 64-rank workspace.
+    class ReachedBuffer(Exception):
+        pass
+
+    def check(group, stage, error, signature=None):
+        assert error is None
+
+    def create(group, physical, m, k, h, f, **kwargs):
+        assert (physical, m, k, h, f) == (128 * home, 8192, 16, hidden, ffn)
+        assert kwargs["gmm1_save_type"] == save and kwargs["save_dispatched_x"]
+        assert kwargs["max_recv_tokens"] == (cap or 150784)
+        assert not kwargs["_reserve_replica_weight_qps"]
+        raise ReachedBuffer
+
+    native = SimpleNamespace(
+        balance_protocol=4, max_balance_ep_ranks=64,
+        rank_window_size=lambda world, home: 0, bf16_balance_buffer_size=lambda *a: 0,
+    )
+    monkeypatch.setattr(balance, "collective_check", check)
+    monkeypatch.setattr(api, "_extension", lambda: native)
+    monkeypatch.setattr(api, "SymmBuffer", create)
+    monkeypatch.setenv("HY4_P0_RELAY", "x" if home == 8 else "off")
+    with pytest.raises(ReachedBuffer):
+        balance.BalancedBF16Buffer(
+            StoreGroup(None, 0, 64, prefix="test"), 64 * home, 8192, 16, hidden, ffn,
+            planner="moonep_rank_proportional", gmm1_save_type=save, udma_stages=31,
+            max_recv_tokens=cap, ranks_per_node=8, replica_slots=home, gradient_return="tile",
+        )
+
+
+def test_k3_situ_keeps_legacy_call(owner):
+    b, events, *_ = owner
+    b._k3_situ = True
+    x, p, w1, w2 = inputs(b)
+    y = call(b, w1, w2)
+    y.backward(torch.ones_like(y))
+    assert events.count("k3 situ") == 1
+    assert b._buffer._k3_situ and x.grad is not None and p.grad is not None
+    with pytest.raises(ValueError, match="SiTU|[Kk]3"):
+        call(b, w1, w2, activation_clamp=10)
