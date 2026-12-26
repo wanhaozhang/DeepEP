@@ -32,7 +32,8 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 6:
+    primary_w8a8 = getattr(extension, "build_mode", None) in ("flexbal_train", "flexbal_dev", "w8a8_train")
+    if getattr(extension, "api_protocol", None) != (16 if primary_w8a8 else 6):
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     return extension
 
@@ -862,6 +863,12 @@ def prepare_shared_w8a8_weights(*args, **kwargs):
 def prepare_w8a8_weights(*args, **kwargs):
     """Prepare local weights or register them with the selected training buffer."""
     owner = kwargs.get("sym_buffer")
+    if owner is None and ("shared_weights" in kwargs or "symmetric_layer" in kwargs):
+        # Offline FlexBal snapshots have no buffer yet. Keep the paired
+        # routed/shared preparation and phase validation in one implementation.
+        from ._flexbal.api import prepare_w8a8_weights as prepare
+
+        return prepare(*args, **kwargs)
     if owner is not None:
         if not getattr(owner, "flexbal", False):
             kwargs.pop("sym_buffer")

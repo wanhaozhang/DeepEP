@@ -52,7 +52,7 @@ static void StageMxReplica(const std::vector<torch::Tensor>& src, const std::vec
 
 namespace py = pybind11;
 
-PYBIND11_MODULE(_flexbal_C, module)
+PYBIND11_MODULE(DEEPEP_MEGAMOE_PY_MODULE, module)
 {
     module.attr("api_protocol") = 16;
     module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;

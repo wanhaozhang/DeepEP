@@ -149,7 +149,9 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             variants = []
             if mode in ("full", "train", "w8a8_train"):
                 variants.append("native")
-            if mode in ("full", "train", "w8a8_train", "flexbal_train", "flexbal_dev"):
+            if mode in ("w8a8_train", "flexbal_train", "flexbal_dev") and component + "_flexbal/api.py" not in names:
+                raise RuntimeError("Incomplete MegaMoE primary FlexBal extension")
+            if mode in ("full", "train"):
                 variants.append("flexbal")
             for variant in variants:
                 prefix = component + f"_{variant}_C."

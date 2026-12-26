@@ -94,7 +94,12 @@ function(megamoe_w8a8_variant variant)
     set(symbols mega_moe_w8a8_training_forward mega_moe_w8a8_training_forward_do
         mega_moe_w8a8_backward mega_moe_w8a8_backward_do)
     if(variant STREQUAL "flexbal")
-        list(APPEND entries mega_moe_balance moonep_rank)
+        # StageMxReplica lives in moonep_rank. Only legacy placement
+        # requires mega_moe_balance and the matching Host calls.
+        if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_")
+            list(APPEND entries mega_moe_balance)
+        endif()
+        list(APPEND entries moonep_rank)
         list(APPEND host "${src}/balance.cpp")
         list(APPEND symbols mega_moe_moonep_placement moonep_placement_do mega_moe_moonep_rank
             moonep_rank_budget_do mega_moe_stage_mx_replica stage_mx_replica_do)
@@ -119,25 +124,33 @@ function(megamoe_w8a8_variant variant)
     endforeach()
 
     set(target "megamoe_w8a8_${variant}")
+    set(module "_${variant}_C")
     set(soname "lib${target}.so")
+    if(w8a8_primary AND variant STREQUAL "flexbal")
+        set(module "_C")
+        set(soname "libmegamoe_kernel.so")
+    endif()
     set(library "${root}/${soname}")
+    # Re-link when a narrower mode removes an object from the input list.
+    file(GENERATE OUTPUT "${root}/kernel.entries" CONTENT "${objects}\n")
     add_custom_command(OUTPUT "${library}"
         COMMAND "${BISHENG}" -shared --cce-fatobj-link ${objects}
         "-L${ASCEND_HOME_PATH}/lib64" "-L${SHMEM_ROOT}/lib"
         -Wl,--no-as-needed -lruntime -lascendcl -lshmem -lgraph_base -ltiling_api -lplatform -lregister -ldl
         -Wl,--as-needed -lstdc++ -lm "-Wl,-rpath,$ORIGIN" "-Wl,-soname,${soname}" -o "${library}"
-        DEPENDS ${objects} VERBATIM)
+        DEPENDS ${objects} "${root}/kernel.entries" VERBATIM)
     add_custom_target(${target}_device DEPENDS "${library}")
     pybind11_add_module(${target} ${host})
     add_dependencies(${target} ${target}_device)
-    set_target_properties(${target} PROPERTIES OUTPUT_NAME "_${variant}_C"
+    set_target_properties(${target} PROPERTIES OUTPUT_NAME "${module}"
         INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
     target_include_directories(${target} PRIVATE ${includes} ${quantized_include_dirs} ${bf16_include_dirs}
         ${TORCH_INCLUDE_DIRS} "${TORCH_NPU_PATH}/include" "${TORCH_NPU_PATH}/..")
     separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
     target_compile_options(${target} PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
     target_compile_definitions(${target} PRIVATE ${megamoe_definitions} ${bf16_definitions} ${definitions}
-        DEEPEP_MEGAMOE_BUILD_MODE="w8a8_train" DEEPEP_MEGAMOE_BUILD_INFERENCE=0
+        DEEPEP_MEGAMOE_PY_MODULE=${module}
+        DEEPEP_MEGAMOE_BUILD_MODE="${DEEPEP_MEGAMOE_BUILD_MODE}" DEEPEP_MEGAMOE_BUILD_INFERENCE=0
         DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN=1 DEEPEP_MEGAMOE_BUILD_BF16_TRAIN=0)
     target_link_libraries(${target} PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
         "${DEEPEP_TORCH_NPU}" "${library}" shmem ascendcl ascend_runtime platform tiling_api)

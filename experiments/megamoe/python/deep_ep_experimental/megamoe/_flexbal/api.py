@@ -14,7 +14,7 @@ import threading
 import sys
 from typing import TYPE_CHECKING, Literal
 
-from ..api import SymmBuffer as _BaseBuffer, _MegaRuntime
+from ..api import SymmBuffer as _BaseBuffer, _MegaRuntime, _extension as _primary_extension
 from deep_ep._runtime import _physical_device_id, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
@@ -37,6 +37,9 @@ def _extension():
     core = require_native("MegaMoE")
     if not hasattr(core, "create_megamoe_runtime"):
         raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
+    primary = _primary_extension()
+    if primary.api_protocol == 16:
+        return primary
     try:
         extension = importlib.import_module(".._flexbal_C", __package__)
     except ImportError as error:
