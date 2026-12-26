@@ -2154,7 +2154,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             gmm2Queue.Advance(wave, current, retiredEarly, finishWave);
         } else {
             gmm2Queue.last = current;
-            if (!lagGmm2) finishWave(wave, current);
+            if (!lagGmm2 && !stageActivation) finishWave(wave, current);
         }
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
