@@ -180,3 +180,29 @@ def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
     assert "if (replayByExpert) {" in snippet, "ownerLane must acquire phase-0 peers whenever replayByExpert is set"
     assert "WaitReplaySource(r);" in snippet
     assert "DataSyncBarrier<MemDsbT::ALL>();" in snippet
+
+
+def test_acquire_fast_paths_have_dsb_all():
+    """Every bypass-flag acquire fast path must issue DSB ALL before consuming payload."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe"
+    wave = (root / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
+    assert "DataSyncBarrier<MemDsbT::ALL>();\n                        RunSharedMxDown(true);" in wave
+
+    gmm1 = (root / "stage" / "mega_moe_gmm1_activation.hpp").read_text(encoding="utf-8")
+    assert "if (ready) {\n                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                        prefetchedGroup = mLoc / config.tileM;" in gmm1
+    assert "if (newWave && nextInputReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in gmm1
+    assert "if (ReadGmByPassDCache(statusAddr) == roundTag) {\n                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                return;\n            }" in gmm1
+
+    gmm2 = (root / "stage" / "mega_moe_gmm2_combine.hpp").read_text(encoding="utf-8")
+    assert "if (ready) {\n                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();\n                        prefetchedGroup = group;" in gmm2
+    assert "if (nextAReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();" in gmm2
+
+    bwd = (root / "stage" / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    for fn_name in ("FusedTrain::WaitFlagValue(", "FusedTrain::WaitWorkers(", "FusedTrain::WaitReplayRows(", "FusedTrain::WaitDhpInput(", "FusedTrain::PrepareDPrefix("):
+        start = bwd.index(fn_name)
+        end = bwd.index("\n}", start)
+        assert "DataSyncBarrier<MemDsbT::ALL>();" in bwd[start:end], f"{fn_name} missing acquire DSB ALL"
+    assert "if (dyReady) {\n                        DataSyncBarrier<MemDsbT::ALL>();" in bwd
+    assert "if (nextReady) DataSyncBarrier<MemDsbT::ALL>();" in bwd

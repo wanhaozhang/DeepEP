@@ -735,7 +735,10 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                     const uint32_t group = mLoc / L1_TILE_M_256;
                     ready = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + uint64_t(group) * INT_CACHELINE) ==
                             Gmm2InputTarget(config, group);
-                    if (ready) prefetchedGroup = group;
+                    if (ready) {
+                        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                        prefetchedGroup = group;
+                    }
                 }
             }
         }
@@ -787,6 +790,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                     if (nextGroup != curGroup) {
                         nextAReady = ReadGmByPassDCache(gmmAddrInfo.activationToGmm2Flag + nextGroup * INT_CACHELINE) ==
                                      Gmm2InputTarget(config, nextGroup);
+                        if (nextAReady) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
                     }
                     if (nextAReady) prefetchedGroup = nextGroup;
                 }

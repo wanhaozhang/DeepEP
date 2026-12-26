@@ -106,7 +106,10 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
     auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     // Already-ready dependencies have zero blocking time and need no interval.
-    if (ReadGmByPassDCache(ptr) >= int32_t(value)) return;
+    if (ReadGmByPassDCache(ptr) >= int32_t(value)) {
+        DataSyncBarrier<MemDsbT::ALL>();
+        return;
+    }
     MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
 #endif
     while (ReadGmByPassDCache(ptr) < int32_t(value)) {
@@ -114,6 +117,7 @@ __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, u
         while (GetSystemCycle() - begin < 64) {
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value)
@@ -122,7 +126,19 @@ __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uin
         WaitFlagValue(section, e, 0, count);
         return;
     }
-    for (uint32_t worker = 0; worker < count; ++worker) WaitFlagValue(section, e, worker, value);
+    for (uint32_t worker = 0; worker < count; ++worker) {
+        auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        if (ReadGmByPassDCache(ptr) >= int32_t(value)) continue;
+        MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
+#endif
+        while (ReadGmByPassDCache(ptr) < int32_t(value)) {
+            const uint64_t begin = GetSystemCycle();
+            while (GetSystemCycle() - begin < 64) {
+            }
+        }
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // The dX lane also finishes dP for early owners. Any pages served by its
@@ -210,6 +226,7 @@ __aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t grou
         while (GetSystemCycle() - begin < 64) {
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // All Vector lanes finish publishing source dY/X and send their usual notifications.
@@ -1114,7 +1131,10 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, ui
             MegaMoeTrainTimerPassiveScope wait(timer_, MegaMoeTrainTimer::AIC_BW_DHP_WAIT, e, row, rows);
             for (;;) {
                 // Recheck only when a potential donor was found, before starting its work.
-                if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
+                if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) {
+                    DataSyncBarrier<MemDsbT::ALL>();
+                    return;
+                }
                 if (CanBorrowDw2(visit)) break;
                 runShared = CanBorrowSharedGradient();
                 if (runShared) break;
@@ -1127,7 +1147,10 @@ __aicore__ inline void FusedTrain::WaitDhpInput(uint32_t visit, uint32_t row, ui
                 }
             }
         }
-        if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) return;
+        if (ReadGmByPassDCache(ready) >= static_cast<int32_t>(rows)) {
+            DataSyncBarrier<MemDsbT::ALL>();
+            return;
+        }
         if (runShared) {
             RunSharedGradient(flex);
             continue;
@@ -1194,7 +1217,9 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                     const bool dyReady =
                         ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                             FlagAddress(DISPATCH_ROW_READY, e, row / WavePlan::tileM))) >= static_cast<int32_t>(rows);
-                    if (!dyReady) {
+                    if (dyReady) {
+                        DataSyncBarrier<MemDsbT::ALL>();
+                    } else {
                         if (hasPendingDb) retirePendingDb();
                         WaitDhpInput(visit, row, rows);
                     }
@@ -1216,6 +1241,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
                                 ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
                                     FlagAddress(DISPATCH_ROW_READY, e, nextRow / WavePlan::tileM))) >=
                                 static_cast<int32_t>(nextRows);
+                            if (nextReady) DataSyncBarrier<MemDsbT::ALL>();
                             // A missing row can cause WaitDhpInput to switch
                             // projections. Leave no speculative B slot live.
                             if (nextReady || !readyGrad_)
@@ -1815,6 +1841,7 @@ __aicore__ inline void FusedTrain::PrepareDPrefix()
                 next += workers;
             }
             if (!count) return;
+            DataSyncBarrier<MemDsbT::ALL>();
             RequantizeToken(0, 0, a.dt, a.sdt, a.hidden, worker, workers, e, true, false, dPrefix_[e], next);
             // RequantizeToken retires both load and store slots. No live UB
             // state is carried into GradientTile. Publish only in PrepareDExpert.
