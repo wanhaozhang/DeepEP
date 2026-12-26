@@ -31,6 +31,8 @@ struct MegaMoeTrainTimerPassiveScope { MegaMoeTrainTimerPassiveScope(...) {} };
 struct Timer { void SetWave(int) {} };
 constexpr U DISPATCH_ROW_READY = 1, DISPATCH_EXPERT_DONE = 2, EVENT_ID0 = 0, EVENT_ID1 = 1;
 enum class HardEvent { MTE3_MTE2 };
+enum class MemDsbT { ALL };
+template<MemDsbT> void DataSyncBarrier() {}
 
 struct FusedTrain {
     Params a;

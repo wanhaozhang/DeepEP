@@ -1,5 +1,8 @@
 """Exercise the proportional routing oracle across the product EP range."""
 
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -204,8 +207,69 @@ def test_acquire_fast_paths_have_dsb_all():
         start = bwd.index(fn_name)
         end = bwd.index("\n}", start)
         assert "DataSyncBarrier<MemDsbT::ALL>();" in bwd[start:end], f"{fn_name} missing acquire DSB ALL"
-    assert "if (dyReady) {\n                        DataSyncBarrier<MemDsbT::ALL>();" in bwd
-    assert "if (nextReady) DataSyncBarrier<MemDsbT::ALL>();" in bwd
+    db = _body(bwd, "FusedTrain::ComputeDBTiles(")
+    assert _body(db, "if (dyReady)") == _ACQUIRE
+    assert f"if (nextReady) {_ACQUIRE}" in db
+
+
+_STAGE = Path(__file__).resolve().parents[2] / "csrc" / "kernels" / "mega_moe" / "stage"
+_ACQUIRE = "DataSyncBarrier<MemDsbT::ALL>();"
+
+
+def _body(source, marker):
+    """Isolate a single function, lambda or branch, ignoring whitespace and comments."""
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
+    assert code.count(marker) == 1, marker
+    start = code.index("{", code.index(marker) + len(marker))
+    depth = 1
+    for i in range(start + 1, len(code)):
+        depth += (code[i] == "{") - (code[i] == "}")
+        if not depth:
+            return " ".join(code[start + 1 : i].split())
+    raise AssertionError(f"Unclosed block after {marker}")
+
+
+def test_early_dy_and_deferred_x_acquire_before_load():
+    code = (_STAGE / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    consume = _body(code, "FusedTrain::ConsumeGradientTiles(")
+    dy = _body(consume, "if (dyReady)")
+    assert dy.startswith(f"PipeBarrier<PIPE_ALL>(); {_ACQUIRE} PrepareDExpert(e, true);")
+    assert _ACQUIRE not in _body(consume.split("bool dyReady = true;")[1], "for (uint32_t r = 0; r < m; r += 256U)")
+
+    # Only row-ready X is deferred. Both quantizers acquire each group before its first DMA.
+    assert "UsesReplayRowReady(e) && !xReady(e)) deferredX = e;" in consume
+    assert "PrepareXExpert(deferredX, false);" in _body(consume, "if (!sub && deferredX != UINT32_MAX && xReady(deferredX))")
+    assert "!forward && UsesReplayRowReady(e)" in _body(code, "FusedTrain::PrepareXExpert(")
+    assert _body(code, "FusedTrain::WaitReplayRows(").endswith(f"}} {_ACQUIRE}")
+    quant = (_STAGE / "mega_moe_w8a8_requantize_backward.hpp").read_text(encoding="utf-8")
+    for name in ("RequantizeTokenTiles", "RequantizeToken"):
+        body = _body(quant, f"FusedTrain::{name}(")
+        assert body.index("if (waitReplay &&") < body.index("WaitReplayRows(") < body.index("DataCopyPad(")
+
+
+def test_backward_gradient_acquires_are_on_success_only():
+    code = (_STAGE / "mega_moe_w8a8_schedule_backward.hpp").read_text(encoding="utf-8")
+    for name in ("CanBorrowDw2", "CanBorrowSharedGradient"):
+        assert _ACQUIRE not in _body(code, f"FusedTrain::{name}(")
+    dhp = _body(code, "FusedTrain::WaitDhpInput(")
+    assert f"); {_ACQUIRE} RunGradientJob(params, dw2Job_, donor, 1);" in dhp
+    shared = _body(code, "FusedTrain::RunSharedGradient(")
+    assert shared.startswith(f"PipeBarrier<PIPE_ALL>(); {_ACQUIRE}")
+
+    dw2 = _body(code, "FusedTrain::WaitDw2InputsWithDw1(")
+    wait = _body(dw2, "const auto waitProducers =")
+    assert wait.count(_ACQUIRE) == 1
+    assert f"RetireBorrowedFix(credit); }} if (lines.count) {_ACQUIRE} return lines.count ==" in wait
+    assert _ACQUIRE not in _body(wait, "while (!lines.Reached(ReadGmByPassDCache(ptr)))")
+
+    local = _body(code, "FusedTrain::TryRunLocalDw1(")
+    assert _ACQUIRE not in _body(local, "while (local.xReady < GetBlockNum())")
+    assert f"); {_ACQUIRE} RunGradientJob(MakeDw1Params(e, k), local.job, e, 0);" in local
+    dw1 = _body(code, "FusedTrain::RunReadyDw1Tile(")
+    assert f"MakeDw1Params(e, k); {_ACQUIRE} RunGradientJob(dw1Params, job, e, 0, pending);" in dw1
+    stripe = _body(dw1, "if (DzStripes())")
+    assert stripe.endswith(f"if (nextReady) {_ACQUIRE}")
+    assert dw1.index("DzStripeReady(") < dw1.index("if (nextReady)") < dw1.index("cubeGemm->PrefetchNext(")
 
 
 def test_p2_host_and_diagnostic_guards():

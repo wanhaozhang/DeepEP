@@ -24,6 +24,8 @@ uint32_t H = 3584;
 constexpr uint32_t PIPE_V = 0, EVENT_ID2 = 2, EVENT_ID3 = 3, EVENT_ID4 = 4, EVENT_ID5 = 5, EVENT_ID6 = 6;
 constexpr uint64_t qBase = 0x10000000, sBase = 0x50000000;
 enum class HardEvent { MTE3_V, MTE3_S, MTE3_MTE2, V_MTE2, MTE2_V, MTE2_S };
+enum class MemDsbT { ALL };
+template<MemDsbT> void DataSyncBarrier() {}
 struct Load { uint64_t base; uint32_t rows, columns, pitch; };
 struct Lane {
     int flags[6][8]{};
