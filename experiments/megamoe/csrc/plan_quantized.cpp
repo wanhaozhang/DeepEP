@@ -8,6 +8,7 @@
 
 #include <acl/acl.h>
 #include "check.hpp"
+#include "context_upload.hpp"
 #include "shmem.h"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -296,7 +297,6 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
     TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
     workspace_ = torch::empty({bytes}, example.options().dtype(torch::kUInt8));
-    context_ = torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Mc2MoeContext))}, workspace_.options());
 
     // peer 地址和 context 只在准备阶段解析，不在每次 forward 中重新分配、同步拷贝。
     Mc2Aclnn::Mc2MoeContext context{};
@@ -306,8 +306,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     context.epRankId = static_cast<uint32_t>(rank);
     context.rankSizePerServer = static_cast<uint32_t>(world);
     FillPeerAddresses(context.epHcclBuffer_, reinterpret_cast<void*>(symmetric_address), world);
-    ASCEND_DEEPEP_CHECK_ACL(
-        aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
+    context_ = deepep::megamoe::UploadContext(context, example);
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)

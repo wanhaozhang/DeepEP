@@ -4,6 +4,7 @@ function(megamoe_stage_w8a8_sources variant src)
     set(core_headers kernels/common/mega_moe_wave_math.hpp)
     set(megamoe_headers
         check.hpp
+        context_upload.hpp
         kernels/mega_moe/catlass_gmm/a8w4_k_plan.hpp
         kernels/mega_moe/catlass_gmm/resource.hpp
         kernels/mega_moe/common/ascend_timer_v2.hpp

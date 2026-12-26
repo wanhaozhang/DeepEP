@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "check.hpp"
+#include "context_upload.hpp"
 #include "plan.hpp"
 #include "kernels/mega_moe/common/mega_moe_replica_forward.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
@@ -100,9 +101,7 @@ BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, 
     host.epRankId = rank;
     host.rankSizePerServer = world;
     FillPeerAddresses(host.epHcclBuffer, reinterpret_cast<void*>(address), world);
-    context_ = torch::empty({static_cast<int64_t>(sizeof(host))}, like.options().dtype(torch::kUInt8));
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(context_.data_ptr(), sizeof(host), &host, sizeof(host),
-                                       ACL_MEMCPY_HOST_TO_DEVICE));
+    context_ = deepep::megamoe::UploadContext(host, like);
     // Construction is followed by the wrapper's collective barrier. Only the
     // control suffix is initialized; every payload byte is overwritten before use.
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<uint8_t*>(address) + base_offset, layout_.controlBytes,
