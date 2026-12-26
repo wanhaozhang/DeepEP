@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 
 #include "check.hpp"
@@ -230,6 +231,9 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
                 "invalid rank planner dimensions or insufficient capacity");
     for (const auto* t : {&ids, &physical, &work})
         TORCH_CHECK(t->device() == context_.device() && t->scalar_type() == torch::kInt32, "invalid rank tensor");
+    for (const auto* t : {&physical, &map, &work})
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(t->data_ptr()) % 32) == 0,
+                    "rank planner output/workspace buffers must be 32-byte aligned");
     const auto stream = c10_npu::getCurrentNPUStream();
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
     const auto homeBudget = MegaMoeBalance::HomeRowBudget(config_.world, config_.home, config_.hidden, config_.ffn,

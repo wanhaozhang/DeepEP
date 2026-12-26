@@ -479,7 +479,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.capacity = r;
     a.mapStride = mapStride;
     a.saveMode = save_mode;
-    a.generation = ++generation_;
     a.limit = static_cast<float>(limit);
     a.topkWeightType = p_type == torch::kFloat32;
     if (stream.unwrap() != peers_stream_) {
@@ -646,6 +645,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
                                          int64_t{a.shared.m} * a.shared.f, balance_map.has_value())
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
+    a.generation = ++generation_;
     deepep::megamoe::bench::AlignLaunch(stream.stream());
     mega_moe_w8a8_backward_do(platform_.block_dim, platform_.ub, stream.stream(), &a, ffts_, timer_addr);
     flexBackwardTransportFlags.store(a.backwardTransportFlags, std::memory_order_relaxed);

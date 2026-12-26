@@ -206,3 +206,21 @@ def test_acquire_fast_paths_have_dsb_all():
         assert "DataSyncBarrier<MemDsbT::ALL>();" in bwd[start:end], f"{fn_name} missing acquire DSB ALL"
     assert "if (dyReady) {\n                        DataSyncBarrier<MemDsbT::ALL>();" in bwd
     assert "if (nextReady) DataSyncBarrier<MemDsbT::ALL>();" in bwd
+
+
+def test_p2_host_and_diagnostic_guards():
+    """Verify diagnostic stageActivation guard, 32B planner alignment check, and late generation increment."""
+    from pathlib import Path
+
+    csrc = Path(__file__).resolve().parents[2] / "csrc"
+    wave = (csrc / "kernels" / "mega_moe" / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")
+    assert "if (!lagGmm2 && !stageActivation) finishWave(wave, current);" in wave
+
+    bal = (csrc / "balance.cpp").read_text(encoding="utf-8")
+    assert "(reinterpret_cast<uintptr_t>(t->data_ptr()) % 32) == 0" in bal
+
+    bwd_cpp = (csrc / "backward.cpp").read_text(encoding="utf-8")
+    gen_pos = bwd_cpp.index("a.generation = ++generation_;")
+    alloc_pos = bwd_cpp.index("AllocateW8A8Timer(")
+    launch_pos = bwd_cpp.index("mega_moe_w8a8_backward_do(")
+    assert alloc_pos < gen_pos < launch_pos, "generation_ must increment only after all checks/allocations succeed"
