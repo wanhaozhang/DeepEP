@@ -73,6 +73,8 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
         address = native.megamoe_workspace_address(b._runtime.native)
         transport = (dict(udma_stages=b._udma_stages, udma_qps=b._udma_qps)
                      if getattr(b, "_udma_stages", 0) else {})
+        if b._runtime._bf16_context is not None:
+            transport["context"] = b._runtime._bf16_context
         plan = _extension().BF16Plan(
             address,
             b._runtime.native.capacity,
@@ -96,6 +98,10 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
             mode,
             p.dtype == torch.float32,
         )
+        # Publish only after prepare succeeds. Older protocol-6 wheels
+        # without a context handle continue to construct standalone plans.
+        if b._runtime._bf16_context is None:
+            b._runtime._bf16_context = getattr(plan, "_context", None)
         b._plan, b._plan_key, b._plan_bs = plan, key, bs
     return b._plan
 

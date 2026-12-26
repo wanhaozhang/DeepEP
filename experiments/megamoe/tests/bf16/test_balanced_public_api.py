@@ -39,7 +39,8 @@ def owner(monkeypatch):
     monkeypatch.setattr(balance, "_gather", lambda group, value, stage: [value, value])
 
     class Native:
-        def __init__(self, *args):
+        def __init__(self, *args, context=None):
+            self._context = context if context is not None else SimpleNamespace(_release=lambda: None)
             plans.append(self)
 
         def _use_k3_situ(self):
@@ -146,12 +147,13 @@ def owner(monkeypatch):
     b.mma_type, b.save_dispatched_x = "bf16xbf16", True
     b._plan = b._plan_key = b._plan_bs = None
     b._runtime = object.__new__(api._MegaRuntime)
+    b._runtime._bf16_context = None
     b._runtime.closed = False
     b._runtime.ensure_alive = lambda: None
     b._runtime.native = SimpleNamespace(capacity=2 << 20)
     b._runtime.rank, b._runtime.world_size, b._runtime.device = 0, 2, 0
     b._runtime.stream = stream
-    b._runtime.close = lambda: events.append("runtime close")
+    monkeypatch.setattr(api.Runtime, "close", lambda self: events.append("runtime close"))
     result = balance.BalancedBF16Buffer.__new__(balance.BalancedBF16Buffer)
     result._buffer, result._balance, result.group = b, BalanceNative(), b.group
     result.rank, result.world_size = 0, 2
@@ -255,6 +257,18 @@ def test_parameter_update_is_rejected_before_backward_collective_kernel(owner):
     with pytest.raises(ValueError, match="modified by an inplace operation"):
         y.sum().backward()
     assert not any(isinstance(e, tuple) and e[0] == "backward" for e in events)
+
+
+def test_balanced_reuses_buffer_context_across_save_modes(owner):
+    b, _, _, plans = owner
+    _, _, w1, w2 = inputs(b)
+    with torch.no_grad():
+        call(b, w1, w2)
+    call(b, w1, w2).sum().backward()
+    assert [p.mode for p in plans] == ["none", "bf16"]
+    assert plans[0]._context is plans[1]._context is b._buffer._runtime._bf16_context
+    b.destroy()
+    assert b._buffer._runtime._bf16_context is None
 
 
 def test_no_grad_keeps_training_semantics_without_graph(owner):

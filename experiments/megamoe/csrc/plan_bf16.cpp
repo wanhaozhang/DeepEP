@@ -180,6 +180,15 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 
 constexpr std::size_t kDeviceLargePageBytes = 2 * 1024 * 1024;
 
+void CheckBF16Reference(const torch::Tensor& like)
+{
+    TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
+    TORCH_CHECK(like.device().type() == c10::DeviceType::PrivateUse1,
+                "MegaMoe BF16 context reference tensor must be an NPU tensor");
+    TORCH_CHECK(like.is_contiguous(), "MegaMoe BF16 context reference tensor must be contiguous");
+    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "MegaMoe BF16 context reference tensor must be bfloat16");
+}
+
 torch::Tensor MakeBF16Context(const torch::Tensor& like, void* symmetric_buffer, int rank, int world_size)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
@@ -334,8 +343,26 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
     return timer;
 }
 
+BF16SessionContext::BF16SessionContext(const torch::Tensor& like, uintptr_t address, int64_t bytes, int rank, int world)
+    : table_(MakeBF16Context(like, reinterpret_cast<void*>(address), rank, world)),
+      address_(address),
+      bytes_(bytes),
+      rank_(rank),
+      world_(world),
+      origin_(c10_npu::getCurrentNPUStream(like.get_device()).unwrap())
+{
+    ready_.record(c10_npu::getCurrentNPUStream(like.get_device()));
+}
+
+uintptr_t BF16SessionContext::data_ptr() const
+{
+    TORCH_CHECK(table_.defined(), "BF16 session context has been released");
+    return reinterpret_cast<uintptr_t>(table_.data_ptr());
+}
+
 BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like,
-                   bool weight_before_gmm2, int ranks_per_node, uint32_t udma_stages, uint32_t udma_qps)
+                   bool weight_before_gmm2, int ranks_per_node, uint32_t udma_stages, uint32_t udma_qps,
+                   c10::optional<std::shared_ptr<BF16SessionContext>> context)
     : address_(address),
       bytes_(bytes),
       rank_(rank),
@@ -361,7 +388,21 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
     TORCH_CHECK(aclshmem_my_pe() == rank && aclshmem_n_pes() == world_size,
                 "training identity disagrees with the root Session");
     ffts_addr_ = shmemx_get_ffts_config();
-    (void)Context(like);
+    CheckBF16Reference(like);
+    if (context) {
+        const auto& shared = *context;
+        TORCH_CHECK(shared && shared->table_.defined(), "BF16 session context has been released");
+        TORCH_CHECK(shared->address_ == address && shared->bytes_ == bytes && shared->rank_ == rank &&
+                        shared->world_ == world_size,
+                    "BF16 context belongs to a different SHMEM window or rank");
+        const auto& table = shared->table_;
+        TORCH_CHECK(table.device() == like.device() && table.scalar_type() == torch::kUInt8 && table.is_contiguous() &&
+                        table.nbytes() == sizeof(Mc2Aclnn::Bf16MoeContext),
+                    "invalid BF16 session context tensor");
+        context_ = shared;
+    } else {
+        context_ = std::make_shared<BF16SessionContext>(like, address, bytes, rank, world_size);
+    }
     platform_ = GetPlatformInfo();
 }
 
@@ -413,7 +454,8 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
                 "MegaMoe BF16 split workspace layout does not match the legacy "
                 "forward workspace capacity");
 
-    auto workspace = AllocateForwardTransientWorkspace(context_, tiling);
+    TORCH_CHECK(context_ && context_->table_.defined(), "BF16 session context has been released");
+    auto workspace = AllocateForwardTransientWorkspace(context_->table_, tiling);
     workspace_stream_ = c10_npu::getCurrentNPUStream(workspace.get_device()).unwrap();
     peer_bytes_ = host.peer_bytes;
     tiling_ = tiling;
@@ -469,38 +511,26 @@ void BF16Plan::close()
     planner_readback_.reset();
     allocations_.clear();
     address_ = 0;
-    context_ = torch::Tensor();
+    context_.reset();
     workspace_ = torch::Tensor();
     backward_workspace_ = torch::Tensor();
-    context_stream_.reset();
+    context_ready_stream_.reset();
     workspace_stream_.reset();
     backward_workspace_stream_.reset();
 }
 
-torch::Tensor BF16Plan::Context(const torch::Tensor& like)
+torch::Tensor BF16Plan::Context(const torch::Tensor& like, const c10_npu::NPUStream& stream)
 {
-    TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
-    TORCH_CHECK(like.device().type() == c10::DeviceType::PrivateUse1,
-                "MegaMoe BF16 context reference tensor must be an NPU tensor");
-    TORCH_CHECK(like.is_contiguous(), "MegaMoe BF16 context reference tensor must be contiguous");
-    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "MegaMoe BF16 context reference tensor must be bfloat16");
-    const int rank = rank_;
-    const int world_size = world_size_;
-    if (!context_.defined()) {
-        auto new_context = MakeBF16Context(like, SymmetricBuffer(), rank, world_size);
-        // Publish the persistent state only after initialization succeeds.
-        // A failed first call must remain retryable instead of leaving a
-        // defined but partially initialized context behind.
-        context_stream_ = c10_npu::getCurrentNPUStream(new_context.get_device()).unwrap();
-        context_ = new_context;
-        context_rank_ = rank;
-        context_world_size_ = world_size;
-    } else {
-        TORCH_CHECK(context_.device() == like.device(), "MegaMoe BF16 context device changed across calls");
-        TORCH_CHECK(context_rank_ == rank && context_world_size_ == world_size,
-                    "MegaMoe BF16 SHMEM rank/world size changed across calls");
+    CheckBF16Reference(like);
+    TORCH_CHECK(context_ && context_->table_.defined(), "BF16 session context has been released");
+    TORCH_CHECK(context_->table_.device() == like.device(), "MegaMoe BF16 context device changed across calls");
+    // Visibility follows the upload event. Allocator lifetime still follows
+    // the original allocation stream, even for a plan constructed elsewhere.
+    if (stream.unwrap() != context_->origin_ && stream.unwrap() != context_ready_stream_) {
+        context_->ready_.block(stream);
+        context_ready_stream_ = stream.unwrap();
     }
-    return context_;
+    return context_->table_;
 }
 
 void* BF16Plan::SymmetricBuffer() const

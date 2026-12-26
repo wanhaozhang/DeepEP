@@ -133,10 +133,17 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("dw1", &BackwardResult::dw1)
         .def_readonly("dw2", &BackwardResult::dw2)
         .def_readonly("timer", &BackwardResult::timer);
+    using deepep::megamoe::bf16::BF16SessionContext;
+    py::class_<BF16SessionContext, std::shared_ptr<BF16SessionContext>>(module, "_BF16SessionContext")
+        .def("data_ptr", &BF16SessionContext::data_ptr)
+        .def("_release", &BF16SessionContext::release);
     py::class_<BF16Plan>(module, "BF16Plan")
-        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t>(), py::arg("address"), py::arg("bytes"),
-             py::arg("rank"), py::arg("world_size"), py::arg("like"), py::arg("weight_before_gmm2"),
-             py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U, py::arg("udma_qps") = 0U)
+        .def(py::init<uintptr_t, int64_t, int, int, torch::Tensor, bool, int, uint32_t, uint32_t,
+                      c10::optional<std::shared_ptr<BF16SessionContext>>>(),
+             py::arg("address"), py::arg("bytes"), py::arg("rank"), py::arg("world_size"), py::arg("like"),
+             py::arg("weight_before_gmm2"), py::arg("ranks_per_node") = 0, py::arg("udma_stages") = 0U,
+             py::arg("udma_qps") = 0U, py::arg("context") = c10::nullopt)
+        .def_property_readonly("_context", &BF16Plan::session_context)
         .def("_use_k3_situ", &BF16Plan::UseKimiSiTU)
         .def("prepare", &BF16Plan::prepare)
         .def_property_readonly("workspace_bytes", &BF16Plan::workspace_bytes)

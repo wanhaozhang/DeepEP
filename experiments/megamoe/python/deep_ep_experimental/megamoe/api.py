@@ -81,6 +81,7 @@ class _MegaRuntime(Runtime):
         debug_collectives=False,
         **kwargs,
     ):
+        self._bf16_context = None
         self._megamoe_train = bf16 or w8a8_training
         self._megamoe = not self._megamoe_train
         self._megamoe_udma_qps = udma_qps
@@ -88,6 +89,14 @@ class _MegaRuntime(Runtime):
         self._use_caller_stream = bf16 or w8a8_training
         self._weight_arena = weight_arena
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
+
+    def close(self):
+        # Drain the buffer's streams and close the window before invalidating
+        # handles retained by older plans, including outstanding graphs.
+        super().close()
+        if self._bf16_context is not None:
+            self._bf16_context._release()
+            self._bf16_context = None
 
     def use_caller_stream(self):
         # The buffer lock orders submissions on the host. Order the shared SHMEM window

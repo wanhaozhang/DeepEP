@@ -41,3 +41,18 @@ def test_w8a8_stages_upload_header_for_both_variants():
     cmake = (CSRC.parent / "cmake/W8A8.cmake").read_text(encoding="utf-8")
     common = cmake.split("set(megamoe_headers", 1)[1].split(")", 1)[0]
     assert "context_upload.hpp" in common.split()
+
+
+def test_shared_bf16_context_validates_identity_and_orders_foreign_streams():
+    plan = (CSRC / "plan_bf16.cpp").read_text(encoding="utf-8")
+    for check in ("address_ == address", "bytes_ == bytes", "rank_ == rank", "world_ == world_size"):
+        assert check in plan
+    assert "table.device() == like.device()" in plan
+    assert "table.scalar_type() == torch::kUInt8" in plan
+    assert "table.is_contiguous()" in plan
+    assert "table.nbytes() == sizeof(Mc2Aclnn::Bf16MoeContext)" in plan
+    assert "ready_.record(" in plan and "ready_.block(stream)" in plan
+    for source in ("forward.cpp", "backward.cpp"):
+        code = (CSRC / source).read_text(encoding="utf-8")
+        assert "stream.unwrap() != context_->origin_" in code
+        assert "recordStream(context.storage().data_ptr(), stream)" in code

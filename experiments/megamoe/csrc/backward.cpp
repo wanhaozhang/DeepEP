@@ -47,7 +47,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     const torch::Tensor timer =
         captureTimer ? AllocateTimer(gradY, topkWeights, weight1, weight2, maxRecvTokens, 1, save_gmm1_output)
                      : torch::Tensor();
-    auto context = Context(gradY);
+    const auto stream = c10_npu::getCurrentNPUStream();
+    auto context = Context(gradY, stream);
     const int worldSize = world_size_;
     CheckTensor(gradY, 2, "grad_y");
     CheckTensor(topkWeights, 2, "topk_weights");
@@ -162,7 +163,6 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(backwardLayout.controlOffset <= backwardLayout.totalBytes &&
                     backwardLayout.totalBytes <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()),
                 "invalid MegaMoe BF16 backward workspace initialization range");
-    const auto stream = c10_npu::getCurrentNPUStream();
     // Match W8A8 FlexBal: only serialized FlexBal calls (physicalMap) persist
     // backward_workspace_ across invocations; non-FlexBal calls use a transient
     // arena so multi-stream callers remain isolated.
@@ -228,7 +228,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     for (const auto* tensor : {&gradY, &topkWeights, &weight1, &weight2}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
-    if (stream.unwrap() != context_stream_) {
+    if (stream.unwrap() != context_->origin_) {
         c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
     }
     // Rebuilt dispatch and hook-restored storage can belong to a different stream.

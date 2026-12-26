@@ -12,6 +12,7 @@
 #include <string>
 #include <tuple>
 #include <torch/extension.h>
+#include <torch_npu/csrc/core/npu/NPUEvent.h>
 #include "host_utils.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
@@ -79,11 +80,32 @@ struct BackwardResult {
 class BalancePlan;
 class PlannerStatusReadback;
 
+// Only the buffer owns the lifetime of this borrowed SHMEM address table.
+// Python can pass the handle between plans but cannot mutate the tensor.
+class BF16SessionContext {
+public:
+    BF16SessionContext(const torch::Tensor& like, uintptr_t address, int64_t bytes, int rank, int world);
+    uintptr_t data_ptr() const;
+    void release() { table_ = torch::Tensor(); }
+
+private:
+    friend class BF16Plan;
+    torch::Tensor table_;
+    const uintptr_t address_;
+    const int64_t bytes_;
+    const int rank_;
+    const int world_;
+    const c10::Stream origin_;
+    c10_npu::NPUEvent ready_;
+};
+
 class BF16Plan {
 public:
     BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like, bool weight_before_gmm2,
-             int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0);
+             int ranks_per_node = 0, uint32_t udma_stages = 0, uint32_t udma_qps = 0,
+             c10::optional<std::shared_ptr<BF16SessionContext>> context = c10::nullopt);
     ~BF16Plan();
+    std::shared_ptr<BF16SessionContext> session_context() const { return context_; }
 
     void UseKimiSiTU()
     {
@@ -152,7 +174,7 @@ private:
 
     PlatformInfo platform_;
     MegaMoeBf16TilingData tiling_{};
-    torch::Tensor Context(const torch::Tensor& like);
+    torch::Tensor Context(const torch::Tensor& like, const c10_npu::NPUStream& stream);
 
     void* SymmetricBuffer() const;
     std::size_t SymmetricBufferBytes() const;
@@ -162,10 +184,10 @@ private:
     int rank_;
     int world_size_;
     uint64_t ffts_addr_;
-    torch::Tensor context_;
+    std::shared_ptr<BF16SessionContext> context_;
     torch::Tensor workspace_;
     torch::Tensor backward_workspace_;
-    c10::optional<c10::Stream> context_stream_;
+    c10::optional<c10::Stream> context_ready_stream_;
     c10::optional<c10::Stream> workspace_stream_;
     c10::optional<c10::Stream> backward_workspace_stream_;
     bool weight_before_gmm2_;
@@ -175,8 +197,6 @@ private:
     uint32_t udma_qps_;
 
     std::unique_ptr<PlannerStatusReadback> planner_readback_;
-    int context_rank_ = -1;
-    int context_world_size_ = -1;
 };
 
 int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, int64_t topk, int64_t world,

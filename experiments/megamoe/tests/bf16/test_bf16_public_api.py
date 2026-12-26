@@ -8,6 +8,7 @@ import importlib
 import inspect
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -23,7 +24,8 @@ def buffer(monkeypatch):
     monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device: stream))
 
     class Plan:
-        def __init__(self, address, capacity, rank, world_size, like, weight_before_gmm2, ranks_per_node):
+        def __init__(self, address, capacity, rank, world_size, like, weight_before_gmm2, ranks_per_node, context=None):
+            self._context = context if context is not None else Mock()
             self.before = weight_before_gmm2
             self.ranks_per_node = ranks_per_node
             plans.append(self)
@@ -86,6 +88,7 @@ def buffer(monkeypatch):
     b.mma_type = "bf16xbf16"
     b._plan = b._plan_key = b._plan_bs = None
     b._runtime = object.__new__(api._MegaRuntime)
+    b._runtime._bf16_context = None
     b._runtime.closed = True
     b._runtime.ensure_alive = lambda: None
     b._runtime.native = SimpleNamespace(capacity=2 << 20)
@@ -218,14 +221,68 @@ def test_external_dispatch_is_bound_per_microbatch(buffer):
     assert seen == [2, 1]
 
 
-def test_destroy_releases_prepared_bf16_plan_and_inputs(buffer):
+def test_context_survives_plan_changes_but_saved_graphs_keep_their_plans(buffer):
+    b, _, plans = buffer
+    _, _, w1, w2 = inputs(b)
+    first = call(b, w1, w2)
+    with torch.no_grad():
+        call(b, w1, w2)
+        call(b, w1, w2)
+    second = call(b, w1, w2)
+    b._prepare(2)
+    b._prepare(2, limit=1.0)
+    assert [p.spec[0] for p in plans] == [3, 3, 3, 2, 2]
+    assert [p.spec[-2] for p in plans] == ["bf16", "none", "bf16", "bf16", "bf16"]
+    assert len({id(p) for p in plans}) == 5
+    assert all(p._context is b._runtime._bf16_context for p in plans)
+    second.sum().backward()
+    first.sum().backward()
+    assert torch.equal(w1.grad, torch.full_like(w1, 6))
+
+
+def test_failed_prepare_does_not_publish_a_context_or_replace_the_live_plan(buffer, monkeypatch):
+    b, _, plans = buffer
+    inputs(b)
+    plan_type = api._extension().BF16Plan
+    for size in (3, 2):
+        before = (b._plan, b._plan_key, b._runtime._bf16_context)
+        with monkeypatch.context() as patch:
+            patch.setattr(plan_type, "prepare", Mock(side_effect=RuntimeError("prepare failed")))
+            with pytest.raises(RuntimeError, match="prepare failed"):
+                b._prepare(size)
+        assert (b._plan, b._plan_key, b._runtime._bf16_context) == before
+        b._prepare(size)
+    assert plans[0]._context is not plans[1]._context
+    assert plans[1]._context is plans[2]._context is plans[3]._context
+
+
+def test_legacy_protocol_six_plan_without_context_handle(buffer, monkeypatch):
+    b, _, _ = buffer
+    inputs(b)
+
+    class Legacy:
+        def __init__(self, *args):
+            pass
+
+        def prepare(self, *args):
+            pass
+
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(BF16Plan=Legacy))
+    assert b._prepare(3) is not b._prepare(2)
+    assert b._runtime._bf16_context is None
+
+
+def test_destroy_releases_prepared_bf16_plan_and_inputs(buffer, monkeypatch):
     b, _, _ = buffer
     _, _, w1, w2 = inputs(b)
     call(b, w1, w2)
     assert b._plan is not None
     calls = []
-    b._runtime.close = lambda: calls.append("close")
+    monkeypatch.setattr(api.Runtime, "close", lambda self: calls.append("close"))
+    context = b._runtime._bf16_context
     b.destroy()
+    context._release.assert_called_once_with()
+    assert b._runtime._bf16_context is None
     assert calls == ["close"]
     assert b._plan is b._plan_key is b._plan_bs is None
     assert b.x is b.topk_idx is b.topk_weights is None

@@ -210,7 +210,8 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const torch::Tensor timer =
         captureTimer ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, replicaDescriptor.has_value())
                      : torch::Tensor();
-    auto context = Context(x);
+    const auto stream = c10_npu::getCurrentNPUStream();
+    auto context = Context(x, stream);
     CheckTensor(x, 2, "x");
     CheckTensor(topkIds, 2, "topk_ids");
     CheckTensor(topkWeights, 2, "topk_weights");
@@ -276,7 +277,6 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     }
     if (!clearInKernel) ClearWindowControl();
 
-    const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     auto* replica = replicaDescriptor.has_value() ? ptr(*replicaDescriptor) : nullptr;
     const uint32_t block_dim = platform_.aic;
@@ -323,7 +323,7 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     if (replicaDescriptor.has_value()) {
         c10_npu::NPUCachingAllocator::recordStream(replicaDescriptor->storage().data_ptr(), stream);
     }
-    if (stream.unwrap() != context_stream_) {
+    if (stream.unwrap() != context_->origin_) {
         c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
     }
     if (stream.unwrap() != workspace_stream_) {
