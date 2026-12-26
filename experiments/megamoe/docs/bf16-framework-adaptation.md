@@ -1,6 +1,8 @@
 # MegaMoE BF16 框架接入指南
 
-均衡路由可用 Native 直接执行。需要 MoonEP 在线分配副本时用 FlexBal。两条训练路径均能在主核内融合 1 至 8 个本地共享专家，并在反向从源端重新派发输入。路由和共享专家的 Gate/Up 均保存 BF16。路由专家使用同一份连续权重完成前向和反向，无需预先转置。
+[整网兼容与设备验证记录](bf16-validation-20261226.md)
+
+均衡路由可用 Native 直接执行。需要 MoonEP 在线分配副本时用 FlexBal。两条训练路径均能在主核内融合 1 至 8 个本地共享专家，并在反向从源端重新派发输入。默认保存 BF16 Gate/Up。FlexBal 训练可选择重算。路由专家使用同一份连续权重完成前向和反向，无需预先转置。
 
 ## 初始化与通信
 
@@ -25,6 +27,68 @@
 | `sw1`、`sw2` | 共享专家的连续 BF16 权重，形状为 `[S, 2*Fs, Hs]` 和 `[S, Hs, Fs]`。`Hs` 和 `S * Fs` 均为 64 的正整数倍 |
 
 同一次调用的所有张量放在 Buffer 对应的设备上。`num_max_tokens_per_rank` 是本地输入行数上限，`max_recv_tokens` 限制每个执行 rank 的接收行数。分配容量时考虑最坏路由偏载和规划后各 rank 的实际行数。平均值 `M*K` 不能保证容纳所有分布。
+
+## FlexBal 整网接入
+
+现有 `BalancedBF16Buffer`、`balanced_bf16_mega_moe` 和原有显式容量仍可使用。以下选项用于 BF16 训练。梯度缓冲区仍须为 BF16。框架如需 FP32 累加，可在消费结果时自行累加。
+
+| 布局 | 路由 W1、W2 | 单共享 W1、W2 |
+|---|---|---|
+| 默认 `canonical` | `[home,2F,H]`、`[home,H,F]` | `[1,2Fs,H]`、`[1,H,Fs]` |
+| `megatron` | `[home,H,2F]`、`[home,F,H]` | `[1,H,2Fs]`、`[1,Fs,H]` |
+
+均为连续行主序。路由布局显式传 `weight_layout`。单共享专家按一对权重的形状识别布局。200B 的 W1 为方阵，切换选项不会改变现有数据，务必按实际存储方向传参。四份 dW 各自保持输入布局。多共享专家继续用下文的折叠路径。
+
+### 在两次前向之间复用一个槽
+
+以下代码假设 `mm` 已导入，`group` 是 EP 组，`load_layer(version)` 由框架提供，在当前流上返回同一版本的两组连续 Megatron 权重。训练框架应保证该版本在反向前仍能取得。不同在途前向各自保留激活、TopK、输出和梯度缓冲。不要在它们之间改写这些张量。
+
+```python
+buf = mm.BalancedBF16Buffer.fast(
+    group, num_experts=256, num_max_tokens_per_rank=4096, num_topk=8,
+    hidden=3584, intermediate_hidden=1792, max_recv_tokens=None,
+    symmetric_weight_layers=1, redispatch_x=True,
+    gmm1_save_type="none", shared_gmm1_save_type="none",
+)
+
+def layer(x, ids, p, version, grad_out):
+    def restore():
+        routed, shared = load_layer(version)
+        slot = buf.stage_symmetric_weights(*routed, slot=0)
+        return slot, shared, version
+
+    slot, shared, _ = restore()
+    return mm.fast_bf16_mega_moe(
+        x, ids, p, *slot, buf, weight_layout="megatron",
+        shared_l1_weights=shared[0], shared_l2_weights=shared[1],
+        activation_clamp=10., weight_grad_out=grad_out,
+        backward_weights_provider=restore, weight_version=version,
+    )
+```
+
+- `grad_out` 为四个独立的连续 BF16 张量，依次对应路由 W1、W2 和共享 W1、W2。上例由需要梯度的 x 或 p 驱动反向。框架自行管理权重梯度写回。直接在槽内生成数据时可用 `buf.allocate_symmetric_weights(slot=0, megatron=True)` 取得零拷贝视图。
+- 所有 rank 按相同顺序调用，版本号使用各 rank 一致的整数。无版本号时回调返回 `(routed, shared)`。无共享专家时 shared 为 None。带版本号时追加第三项 version。回调在反向前恢复原位置、原内容和原布局，未恢复的权重不能用改版本号代替。不要额外传入 `peer_home_weights`。回调模式仅支持无共享或单共享专家。
+- 同一槽内每次准备和使用须串行。外部拷贝流应先建立事件依赖。回调返回前保证当前调用流可见。没有回调的训练调用在反向完成前不可覆盖权重。
+- `gmm1_save_type` 与 `shared_gmm1_save_type` 分别控制两支 Gate/Up。`"none"` 使对应激活不跨前反向保留，反向需要额外计算。共享重算使用单融合共享专家。X 重派发独立配置，原有 fast 默认保存派发 X。
+- `max_recv_tokens=None` 在 rank 规划路径按 `max(ceil(1.15*M*K), M*K+256)` 向上对齐 256 行并限制到物理上界。4K Top8 EP32 为 37,888 行。任意 tile 放置按 `M*world*min(K,home+replica_slots)` 保守分配。以生产容量运行时建议显式指定，避免把自动容量与历史固定容量结果混比。
+- 旧 HY4 和 K3 接入仍按各自配置。保留非融合入口、原有 X 复用约定、激活参数和各自的编译调度。通用 200B 的设备结果不能代替两种整网的 64P 验收。
+
+### 两层复用检查
+
+先安装同一份支持目标 EP 的 BF16 wheel，在每台节点上执行下列命令。调用前按框架配置好 SHMEM 端点、设备可见性和分布式启动参数。使用自带的 `tests/bf16/balanced_training_replay.py`，工作目录为仓库根目录。
+
+```bash
+torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  experiments/megamoe/tests/bf16/balanced_training_replay.py "$ROUTES" \
+  --redispatch-x --routed-save none --shared-save none
+```
+
+使用 Timer OFF 的 wheel 时可追加 `--cost-report /path/to/cost.json`，由 rank 0 导出单层调用的短测。分别测 canonical、Megatron、Megatron 加原槽四份权重拷回，2 次预热、5 次采样。两次主核间先同步再等待 2.1 ms。包含反向回调开销，外部的权重预备不计入计时。显存只报告 NPU 分配器的已分配峰值和相对于调用前的增量，不含框架外申请的 SHMEM。普通计时与 `--capture-dir` 分开执行。
+
+输入是 `[8*NNODES,M,8]` 的整数 NPY，ID 在 0 到 255 之间。去掉后三个选项即可测试默认保存模式。测试在第二层循环平移一个 rank 的专家 ID，并对权重取负。先独立计算两层，再复用单槽，逆序执行两次反向，逐位核对 y、dX、dP、四组 dW 和物理计数，检查回调顺序。独立 BF16 数值参考仍用 `tests/bf16/test_balanced_mega_moe.py`。
+
+使用 Timer wheel 时可追加 `--capture-dir "$TRACE_DIR"`。预先建立全组可写的空目录，特别留意跨节点的 UID 映射。每个 rank 应写出一份描述文件和前、反向两个二进制文件。打点开关核对发生在同一 Timer wheel 内。该脚本用于正确性验证，不能用它的总耗时推算 MFU。
 
 ## 构造训练 Buffer
 
@@ -62,10 +126,10 @@ def make_buffer(group, num_experts, max_tokens, k, h, f, capacity,
 
 ## 注册参数与训练
 
-Native 可直接使用框架持有的路由权重。FlexBal 的快速入口要求路由权重位于当前 Buffer 的 `SymmetricWeightArena` 中。每个活跃层分配独立槽位。以下两种方式任选一种。
+Native 可直接使用框架持有的路由权重。FlexBal 的快速入口要求路由权重位于当前 Buffer 的 `SymmetricWeightArena` 中。未传 `backward_weights_provider` 时，每个活跃层分配独立槽位。有回调时按上文的单槽协议恢复权重。以下两种方式任选一种。
 
 - **直接注册**。调用 `w1, w2 = buf.allocate_symmetric_weights(slot=i)`，在 `torch.no_grad()` 下初始化，再作为框架参数注册。优化器应原地更新并保留底层存储。
-- **从已有权重复制**。调用 `w1, w2 = buf.stage_symmetric_weights(src1, src2, slot=i)`。复制发生在调用流上，不建立与源参数的梯度连接。训练时对返回张量设置 `requires_grad_(True)`，并将返回的梯度交给对应的源参数。槽位复用前确保依赖旧权重的前反向和异步读写都已完成。
+- **从已有权重复制**。调用 `w1, w2 = buf.stage_symmetric_weights(src1, src2, slot=i)`。复制发生在调用流上，不建立与源参数的梯度连接。训练时对返回张量设置 `requires_grad_(True)`，并将返回的梯度交给对应的源参数。没有回调时，槽位复用前确保依赖旧权重的前反向和异步读写都已完成。
 
 示例以显式梯度缓冲区接入框架。`shared_weights` 可传 `(sw1, sw2)` 或 `None`，须与构造时选择的模式一致。`dy` 是上游传入的输出梯度。训练使用的输入与权重应按需开启梯度。
 
