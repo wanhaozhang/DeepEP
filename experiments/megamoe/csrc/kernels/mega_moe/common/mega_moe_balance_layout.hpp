@@ -106,10 +106,12 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t c
     return uint64_t(row / kGradTileM) * ((cols + kGradTileN - 1) / kGradTileN) + col / kGradTileN;
 }
 
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
 MEGAMOE_BALANCE_HD constexpr uint32_t GradientElementBytes(bool fp32Dw)
 {
     return fp32Dw ? sizeof(float) : sizeof(uint16_t);
 }
+#endif
 
 struct WindowLayout {
     uint64_t counterOffset;
