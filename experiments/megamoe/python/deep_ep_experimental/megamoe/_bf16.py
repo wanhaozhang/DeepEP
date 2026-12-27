@@ -21,6 +21,7 @@ class Call:
     limit: float
     save_type: str
     weight_grad_out: tuple = ()
+    weight_grad_dtype: torch.dtype = torch.bfloat16
 
 
 def validate_buffer_inputs(b, bs, inputs=None):
@@ -107,7 +108,7 @@ def prepare_plan(b, bs, limit, save_type, inputs=None):
 
 
 def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math, *,
-        weight_grad_out=None, inputs=None, shared_x=None, shared_out=None):
+        weight_grad_dtype=None, weight_grad_out=None, inputs=None, shared_x=None, shared_out=None):
     from .api import SymmBuffer
 
     if not isinstance(b, SymmBuffer) or b.mma_type != "bf16xbf16":
@@ -179,6 +180,10 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
     mode = b.gmm1_save_type if gradients else "none"
+    if weight_grad_dtype is None:
+        weight_grad_dtype = torch.bfloat16
+    if weight_grad_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("weight_grad_dtype must be torch.bfloat16 or torch.float32")
     destinations = ()
     if weight_grad_out is not None:
         if not gradients or not isinstance(weight_grad_out, (list, tuple)) or len(weight_grad_out) not in (2, 2 + len(shared)):
@@ -187,14 +192,14 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math,
         used = [(t.data_ptr(), t.data_ptr() + t.nbytes) for t in (x, ids, p, w1, w2, *shared, y, stats)
                 if t is not None]
         for dst, weight in zip(destinations, (w1, w2, *shared)):
-            if (not isinstance(dst, torch.Tensor) or dst.shape != weight.shape or dst.dtype != weight.dtype
+            if (not isinstance(dst, torch.Tensor) or dst.shape != weight.shape or dst.dtype != weight_grad_dtype
                     or dst.device != weight.device or not dst.is_contiguous() or dst.requires_grad):
-                raise ValueError("weight_grad_out must match the contiguous BF16 weights and not require gradients")
+                raise ValueError("weight_grad_out must match weight layout and gradient dtype and not require gradients")
             ptr = dst.data_ptr()
             if any(ptr < end and ptr + dst.nbytes > start for start, end in used):
                 raise ValueError("weight_grad_out must not overlap inputs or other outputs")
             used.append((ptr, ptr + dst.nbytes))
-    config = Call(b.max_recv_tokens, limit, mode, destinations)
+    config = Call(b.max_recv_tokens, limit, mode, destinations, weight_grad_dtype)
     with b._lock:
         runtime = b._runtime
         runtime.ensure_alive()

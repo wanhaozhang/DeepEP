@@ -290,7 +290,8 @@ class BalancedBF16Function(torch.autograd.Function):
             if shared:
                 source_x, sw1, sw2, _ = shared
                 shared_grads = shared_destinations if shared_destinations else (
-                    torch.empty_like(sw1), torch.empty_like(sw2)
+                    torch.empty_like(sw1, dtype=owner.weight_grad_dtype),
+                    torch.empty_like(sw2, dtype=owner.weight_grad_dtype),
                 )
                 use_replay = bool(getattr(owner, "redispatch_x", True))
                 if use_replay and not ctx.separate:
@@ -308,6 +309,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["restore_replicas_in_kernel"] = True
             if call.peer_home_weights is not None:
                 options["peer_home_weights"] = call.peer_home_weights
+            if owner.weight_grad_dtype == torch.float32:
+                options["fp32_weight_grad"] = True
             if routed_destinations:
                 options["weight_grad_out"] = list(routed_destinations)
             result = ctx.native.backward(
