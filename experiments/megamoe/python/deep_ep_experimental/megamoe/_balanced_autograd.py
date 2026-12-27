@@ -323,7 +323,8 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["weight_grad_out"] = list(routed_destinations)
             result = ctx.native.backward(
                 contiguous_dy, p, execution_w1, execution_w2, counts, saved, dispatch,
-                call.max_recv, call.limit, call.save_type, False, *tile_args, **options,
+                call.max_recv, call.limit, call.save_type, False, *tile_args,
+                fp32_weight_grad=owner.weight_grad_dtype is torch.float32, **options,
             )
             if ctx.restore is not None:
                 from ._shared_training import restore_grads

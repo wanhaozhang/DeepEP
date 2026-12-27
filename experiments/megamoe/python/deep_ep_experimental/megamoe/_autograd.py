@@ -98,6 +98,7 @@ class BF16Function(torch.autograd.Function):
                 config.limit,
                 config.save_type,
                 capture is not None,
+                fp32_weight_grad=config.weight_grad_dtype is torch.float32,
                 **options,
             )
             if ctx.restore is not None:
