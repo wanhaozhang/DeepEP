@@ -72,8 +72,6 @@ class BF16Function(torch.autograd.Function):
                 dy.record_stream(caller)
             destinations = config.weight_grad_out
             options = {"source_replay": True} if ctx.replay else {}
-            if config.weight_grad_dtype == torch.float32:
-                options["fp32_weight_grad"] = True
             if destinations:
                 options["weight_grad_out"] = list(destinations[:2])
             shared_grads = ()

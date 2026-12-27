@@ -812,6 +812,8 @@ def balanced_bf16_mega_moe(
                     ):
                         label = "BF16" if dtype == torch.bfloat16 else "FP32"
                         raise ValueError(f"{name} must be contiguous {label} {shape} on the buffer device")
+                if owner.gradient_return != "tile" and owner.replica_slots:
+                    raise ValueError("weight_grad_out requires tile return when replicas are enabled")
                 _check_destinations(weight_grad_out, (y, owner.x, owner.topk_weights, owner.topk_idx,
                                                       l1_weights, l2_weights, *shared_weights, shared_x, shared_out))
                 weight_grad_out = tuple(weight_grad_out)

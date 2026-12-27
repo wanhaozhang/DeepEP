@@ -317,8 +317,6 @@ class BalancedBF16Function(torch.autograd.Function):
                 options["restore_replicas_in_kernel"] = True
             if call.peer_home_weights is not None:
                 options["peer_home_weights"] = call.peer_home_weights
-            if owner.weight_grad_dtype == torch.float32:
-                options["fp32_weight_grad"] = True
             if routed_destinations:
                 options["weight_grad_out"] = list(routed_destinations)
             result = ctx.native.backward(
