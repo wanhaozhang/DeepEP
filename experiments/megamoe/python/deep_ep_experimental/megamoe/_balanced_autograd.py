@@ -112,7 +112,15 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
                 else:
                     call.online_plan.is_identity = False
             else:
-                call.online_plan.accept_status(minimum, result.planner_has_replicas)
+                has_replicas = getattr(result, "planner_has_replicas", None)
+                if has_replicas is None:
+                    defer = getattr(call.online_plan, "defer_status", None)
+                    if callable(defer):
+                        defer()
+                    else:
+                        call.online_plan.is_identity = False
+                else:
+                    call.online_plan.accept_status(minimum, has_replicas)
         else:
             # Report admission failure before publishing counts or attaching an autograd
             # node to out. The routed launch already has its unanimous device guard.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026, FlexBal contributors
-// Correctness-first SHMEM weight publication and owner gradient reduction.
+// MoonEP placement in both extensions. Only BF16 publishes home weights here.
 
 #if __has_include("version/asc_devkit_version.h")
 #include "version/asc_devkit_version.h"
@@ -12,13 +12,13 @@
 #endif
 
 #if defined(__NPU_DEVICE__)
-#include <type_traits>
 #include "kernel_operator.h"
 #include "common/moonep_placement.hpp"
 #include "common/moonep_rank_barrier.hpp"
 #include "mc2_common/mc2_moe_context.hpp"
 
 #ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+#include <type_traits>
 namespace MegaMoeBalance {
 using namespace AscendC;
 
