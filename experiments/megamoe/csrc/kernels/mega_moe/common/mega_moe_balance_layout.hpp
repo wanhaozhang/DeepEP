@@ -106,6 +106,11 @@ MEGAMOE_BALANCE_HD constexpr uint64_t GradientTileIndex(uint32_t row, uint32_t c
     return uint64_t(row / kGradTileM) * ((cols + kGradTileN - 1) / kGradTileN) + col / kGradTileN;
 }
 
+MEGAMOE_BALANCE_HD constexpr uint32_t GradientElementBytes(bool fp32Dw)
+{
+    return fp32Dw ? sizeof(float) : sizeof(uint16_t);
+}
+
 struct WindowLayout {
     uint64_t counterOffset;
     uint64_t epochOffset, activeOffset, tileReadyOffset;
@@ -124,7 +129,8 @@ struct WindowLayout {
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
                                              uint32_t replicas)
 #else
-                                             uint32_t replicas, bool zeroCopyWeights = false)
+                                             uint32_t replicas, bool zeroCopyWeights = false,
+                                             bool fp32Dw = false)
 #endif
         : counterOffset(Align(uint64_t(world) * 64)),
           epochOffset(counterOffset + uint64_t(kMaxVectorCores) * 64),
@@ -150,10 +156,10 @@ struct WindowLayout {
           weight1Offset(controlBytes),
           weight2Offset(weight1Offset + (zeroCopyWeights ? 0ULL : Align(uint64_t(home) * 2 * ffn * hidden * 2))),
           grad1Offset(weight2Offset + (zeroCopyWeights ? 0ULL : Align(uint64_t(home) * hidden * ffn * 2))),
-          grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * 2)),
+          grad2Offset(grad1Offset + Align(uint64_t(replicas) * 2 * ffn * hidden * GradientElementBytes(fp32Dw))),
           weight1Elements(uint64_t(2) * ffn * hidden),
           weight2Elements(uint64_t(hidden) * ffn),
-          totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * 2))
+          totalBytes(grad2Offset + Align(uint64_t(replicas) * hidden * ffn * GradientElementBytes(fp32Dw)))
 #endif
     {
     }
@@ -193,6 +199,10 @@ struct ReplicaDescriptor {
 struct KernelConfig {
     uint64_t baseOffset;
     uint32_t rank, world, hidden, ffn, home, replicas;
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+    uint32_t fp32Dw = 0;
+    uint32_t zeroCopyWeights = 0;
+#endif
 };
 
 }  // namespace MegaMoeBalance

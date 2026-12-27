@@ -14,7 +14,8 @@ struct SharedBF16Launch {
     std::vector<torch::Tensor> scratch;
 
     SharedBF16Launch(const std::vector<torch::Tensor>& tensors, const torch::Tensor& like, float limit,
-                     bool backward, bool recompute = false, uint32_t blocks = 0, bool clearInKernel = false)
+                     bool backward, bool recompute = false, uint32_t blocks = 0, bool clearInKernel = false,
+                     bool fp32WeightGrad = false)
     {
         if (tensors.empty()) return;
         scratch.reserve(backward ? 4 : 3);
@@ -24,6 +25,7 @@ struct SharedBF16Launch {
         const size_t size = tensors.size() - suffix;
         TORCH_CHECK(size == (backward ? 6U : 4U), "Incomplete BF16 shared expert state");
         args.megatron = shared::SetLayout(args, tensors, like, limit, recompute, separate, true);
+        args.fp32WeightGrad = fp32WeightGrad;
         const int64_t m = args.m, h = args.h, f = args.f;
         const auto input = shared::BindInputs(tensors, like, [](const torch::Tensor& tensor) {
             c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), c10_npu::getCurrentNPUStream());
@@ -43,8 +45,9 @@ struct SharedBF16Launch {
             args.dh = temp({m, f});
             args.dz = temp({m, 2 * f});
             args.dx = separate ? input(size + 1, {m, h}, "shared dX") : temp({m, h});
-            args.dw1 = input(4, w1Shape, "shared dW1");
-            args.dw2 = input(5, w2Shape, "shared dW2");
+            const auto dwType = fp32WeightGrad ? torch::kFloat32 : torch::kBFloat16;
+            args.dw1 = input(4, w1Shape, "shared dW1", dwType);
+            args.dw2 = input(5, w2Shape, "shared dW2", dwType);
         } else {
             args.output = separate ? input(size, {m, h}, "shared Y") : temp({m, h});
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");

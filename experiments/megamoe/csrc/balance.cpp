@@ -72,7 +72,7 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
                             int64_t replica_slots)
 #else
-                            int64_t replica_slots, bool zero_copy_weights)
+                            int64_t replica_slots, bool zero_copy_weights, bool fp32_dw)
 #endif
 {
     CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
@@ -80,7 +80,7 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
     const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots);
 #else
     const MegaMoeBalance::WindowLayout layout(world, hidden, intermediate, home_experts, replica_slots,
-                                              zero_copy_weights);
+                                              zero_copy_weights, fp32_dw);
 #endif
     TORCH_CHECK(layout.totalBytes <= uint64_t(std::numeric_limits<int64_t>::max()), "balance window overflow");
     return static_cast<int64_t>(layout.totalBytes);
@@ -99,17 +99,21 @@ BalancePlan::BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, 
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
                           int64_t replica_slots)
 #else
-                          int64_t replica_slots, bool zero_copy_weights)
+                          int64_t replica_slots, bool zero_copy_weights, bool fp32_dw)
 #endif
     : address_(address), capacity_bytes_(bytes),
       platform_(GetPlatformInfo()),
       config_{static_cast<uint64_t>(base_offset), static_cast<uint32_t>(rank), static_cast<uint32_t>(world),
               static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate),
-              static_cast<uint32_t>(home_experts), static_cast<uint32_t>(replica_slots)},
+              static_cast<uint32_t>(home_experts), static_cast<uint32_t>(replica_slots)
+#ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
+              , static_cast<uint32_t>(fp32_dw), static_cast<uint32_t>(zero_copy_weights)
+#endif
+              },
 #ifdef DEEPEP_MEGAMOE_W8A8_FLEXBAL
       layout_(world, hidden, intermediate, home_experts, replica_slots)
 #else
-      layout_(world, hidden, intermediate, home_experts, replica_slots, zero_copy_weights)
+      layout_(world, hidden, intermediate, home_experts, replica_slots, zero_copy_weights, fp32_dw)
 #endif
 {
     CheckDimensions(world, hidden, intermediate, home_experts, replica_slots);
@@ -141,19 +145,21 @@ void BalancePlan::CheckAlive() const
 }
 
 #ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const
+void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts,
+                               bool gradients) const
 {
     CheckTensor(first, 3, "balance weight1/gradient1");
     CheckTensor(second, 3, "balance weight2/gradient2");
     TORCH_CHECK(first.device() == context_.device() && second.device() == context_.device(),
                 "balance operands must be on the plan device");
-    TORCH_CHECK(first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16,
-                "balance operands must be BF16");
+    const auto dtype = gradients && config_.fp32Dw ? torch::kFloat32 : torch::kBFloat16;
+    TORCH_CHECK(first.scalar_type() == dtype && second.scalar_type() == dtype,
+                "balance operand dtype does not match the plan");
     const auto h = config_.hidden, f = config_.ffn;
     const bool canonical = first.size(1) == 2 * f && first.size(2) == h && second.size(1) == h && second.size(2) == f;
     const bool megatron = first.size(1) == h && first.size(2) == 2 * f && second.size(1) == f && second.size(2) == h;
     TORCH_CHECK(first.size(0) == experts && second.size(0) == experts && (canonical || megatron),
-                "balance operands must be a matching canonical or Megatron BF16 weight pair");
+                "balance operands must be a matching canonical or Megatron pair");
 }
 #endif
 
@@ -477,7 +483,7 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::reduce_gradients(torch::Te
                                                                     torch::Tensor physical_to_logical)
 {
     CheckAlive();
-    CheckWeights(grad1, grad2, config_.home + config_.replicas);
+    CheckWeights(grad1, grad2, config_.home + config_.replicas, true);
     CheckMap(physical_to_logical);
     auto output1 = torch::empty({config_.home, grad1.size(1), grad1.size(2)}, grad1.options());
     auto output2 = torch::empty({config_.home, grad2.size(1), grad2.size(2)}, grad2.options());

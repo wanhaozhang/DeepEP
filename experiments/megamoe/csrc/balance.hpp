@@ -18,7 +18,8 @@ int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate,
 #else
 namespace deepep::megamoe::bf16 {
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                            int64_t replica_slots, bool zero_copy_weights = false);
+                            int64_t replica_slots, bool zero_copy_weights = false,
+                            bool fp32_dw = false);
 #endif
 int64_t rank_planner_window_size(int64_t world, int64_t home_experts);
 
@@ -32,7 +33,7 @@ public:
                 int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots);
 #else
                 int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots,
-                bool zero_copy_weights = false);
+                bool zero_copy_weights = false, bool fp32_dw = false);
 #endif
 
 #ifndef DEEPEP_MEGAMOE_MOONEP_ONLY
@@ -73,7 +74,8 @@ public:
 private:
     void CheckAlive() const;
 #ifndef DEEPEP_MEGAMOE_W8A8_FLEXBAL
-    void CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const;
+    void CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts,
+                      bool gradients = false) const;
 #endif
     void CheckMap(const torch::Tensor& mapping) const;
     void CheckReplicaReady(const torch::Tensor& ready) const;

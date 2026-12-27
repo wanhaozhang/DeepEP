@@ -70,14 +70,14 @@ PYBIND11_MODULE(_C, module)
     module.attr("bf16_forward_schedule") = DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE;
     module.def("bf16_balance_buffer_size", &deepep::megamoe::bf16::balance_buffer_size, py::arg("world"),
                py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"), py::arg("replica_slots"),
-               py::arg("zero_copy_weights") = false);
+               py::arg("zero_copy_weights") = false, py::arg("fp32_dw") = false);
     py::class_<MegaMoeBalance::ReplicaDescriptor>(module, "ReplicaDescriptor");
     using deepep::megamoe::bf16::BalancePlan;
     py::class_<BalancePlan>(module, "BalancePlan")
-        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t, bool>(),
+        .def(py::init<uintptr_t, int64_t, int64_t, int, int, torch::Tensor, int64_t, int64_t, int64_t, int64_t, bool, bool>(),
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
-             py::arg("replica_slots"), py::arg("zero_copy_weights") = false)
+             py::arg("replica_slots"), py::arg("zero_copy_weights") = false, py::arg("fp32_dw") = false)
         .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
              py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
              py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
@@ -162,7 +162,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("shared") = std::vector<torch::Tensor>{}, py::arg("recompute_shared") = false,
              py::arg("source_replay") = false, py::arg("home_weights") = std::vector<torch::Tensor>{},
              py::arg("compact_replica_weights") = false, py::arg("restore_replicas_in_kernel") = false,
-             py::arg("peer_home_weights") = c10::nullopt, py::arg("weight_grad_out") = c10::nullopt)
+             py::arg("peer_home_weights") = c10::nullopt, py::arg("weight_grad_out") = c10::nullopt,
+             py::arg("fp32_weight_grad") = false)
         .def("close", &BF16Plan::close);
 #endif
     module.def("ffts_config", [] { return shmemx_get_ffts_config(); });

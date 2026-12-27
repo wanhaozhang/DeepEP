@@ -118,7 +118,7 @@ static_assert(2U * MAX_SINGLE_MN * sizeof(bfloat16_t) <= ArchTag::UB_SIZE, "The 
 // GmOutput selects L0C -> GM for recompute, saved-mode data gradients
 // and weight gradients; otherwise Fixpipe targets the paired AIV UB
 // for save=none data gradients.
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, bool GmOutput>
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, bool GmOutput, class OutputT>
 struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB,
                                                                      bfloat16_t, RowMajor, void> {
     using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
@@ -149,11 +149,11 @@ struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bf
 };
 
 // L0C -> GM specialization for recompute, saved data gradients and dW.
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx>
-struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
-    : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t, RowMajor,
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, class OutputT>
+struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true, OutputT>
+    : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, OutputT, RowMajor,
                                              void> {
-    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
+    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, OutputT,
                                                         RowMajor, void>;
     using TensorL0C = typename Base::TensorL0C;
     template <class TensorB>
@@ -172,14 +172,14 @@ using Dw1L1Tile = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
 using Dw1L0Tile = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<64>>;
 
 template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false, bool DeepK = false,
-          bool WideDw1 = false>
+          bool WideDw1 = false, class OutputT = bfloat16_t>
 class BackwardGroupMatmulParam {
 public:
-    using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput>;
+    using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput, OutputT>;
     using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy,
                                                              std::conditional_t<WideDw1, Dw1L1Tile, std::conditional_t<DeepK, DeepL1TileShape, L1TileShape>>,
                                                              std::conditional_t<WideDw1, Dw1L0Tile, L0TileShape>, bfloat16_t,
-                                                             bfloat16_t, bfloat16_t, void, TileCopy>;
+                                                             bfloat16_t, OutputT, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
         __aicore__ inline explicit BlockMmad(Catlass::Arch::Resource<ArchTag>& r) : BaseBlockMmad(r) {}
@@ -760,63 +760,36 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
                 // All dX source rows are immutable until this band retires.
                 // Queue distinct peers first, then drain only peers touched by this worker.
                 const auto& tiling = *params.tilingData;
-                const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(tiling.udmaStages);
-                const bool sparseDx = sparseLanes > 0U && MegaMoeUdmaPlan::SparseActive(mm.blockNum, sparseLanes);
-                const bool deferDx = sparseDx || MegaMoeImpl::K3Bf16Transport(tiling) ||
+                const bool deferDx = MegaMoeImpl::K3Bf16Transport(tiling) ||
                     MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain(tiling, mm.blockNum);
                 MegaMoeImpl::ForwardCombinePendingPeers dxPeers{};
-                const auto band = sparseDx ? MegaMoeImpl::WorkRange{0U, m}
-                                           : MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
+                const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
                 MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
                                                    band.start, band.count);
                 const uint32_t rank = params.tilingData->rankId, world = params.tilingData->epWorldSize;
                 const uint32_t experts = params.tilingData->expertPerRank;
-                const uint32_t rpn = params.tilingData->dispatchRanksPerNode;
                 const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
                     reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrcumsumMM)};
                 auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
                 const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
-                    mm.blockIdx, rank, world, rpn, mm.blockNum);
+                    mm.blockIdx, rank, world, params.tilingData->dispatchRanksPerNode, mm.blockNum);
                 const uint32_t rowBytes = n * sizeof(bfloat16_t);
                 MegaMoeBF16Impl::VisitCanonicalPeerRows(
                     prefix, world, experts, expertIdx, band.start, band.start + band.count,
                     [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) __aicore__ {
-                        const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(rank, peer, world, rpn, sparseLanes);
-                        uint32_t subStart = 0U, subCount = count;
-                        if (sparseDx) {
-                            MegaMoeImpl::WorkRange sub{};
-                            if (!useUdma) {
-                                sub = MegaMoeImpl::GetBalancedTokenRange(count, mm.blockIdx, mm.blockNum);
-                            } else {
-                                uint32_t lane = 0U;
-                                if (MegaMoeUdmaPlan::TokenPeerLane(rank, peer, qp, world, rpn, mm.blockNum,
-                                                                   sparseLanes, lane)) {
-                                    sub = MegaMoeImpl::GetBalancedTokenRange(count, lane, sparseLanes);
-                                }
-                            }
-                            if (!sub.count) return;
-                            subStart = sub.start;
-                            subCount = sub.count;
-                        }
                         const uint64_t dstRow =
-                            uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) +
-                            ordinal + subStart;
-                        auto* src = dxBase + uint64_t(row + subStart) * rowBytes;
-                        if (useUdma) {
-                            auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
+                            uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) + ordinal;
+                        auto* dst = params.peermemInfo.ptrD + dstRow * rowBytes;
+                        auto* src = dxBase + uint64_t(row) * rowBytes;
+                        if (peer != rank) {
                             if (deferDx) {
-                                MegaMoeUrma::PutSpan<false>(dst, src, subCount * rowBytes, peer, qp);
+                                MegaMoeUrma::PutSpan<false>(dst, src, count * rowBytes, peer, qp);
                                 dxPeers.Mark<true>(peer);
                             } else {
-                                MegaMoeUrma::PutSpan(dst, src, subCount * rowBytes, peer, qp);
+                                MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
                             }
                         } else {
-                            auto* baseD = (peer == rank)
-                                              ? params.peermemInfo.ptrD
-                                              : reinterpret_cast<GM_ADDR>(
-                                                    aclshmem_ptr(params.peermemInfo.ptrD, static_cast<int>(peer)));
-                            auto* dst = baseD + dstRow * rowBytes;
-                            MegaMoeImpl::CopyContiguous(dst, src, uint64_t(subCount) * rowBytes, 0, 1,
+                            MegaMoeImpl::CopyContiguous(dst, src, uint64_t(count) * rowBytes, 0, 1,
                                                         mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
                         }
                     });
@@ -964,7 +937,8 @@ __aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, Weight
 }
 
 // View row-major expert bands as ColumnMajor transposes without moving GM data.
-__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true>& gmm1Params,
+template <class OutputT>
+__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, OutputT>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx)
@@ -979,16 +953,16 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     const uint32_t k = static_cast<uint32_t>(Get<K_VALUE>(problemShape));  // Me
 
     AscendC::GlobalTensor<bfloat16_t> aGlobal, bGlobal;
-    AscendC::GlobalTensor<bfloat16_t> cGlobal;
+    AscendC::GlobalTensor<OutputT> cGlobal;
     aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-    cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
+    cGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(gmmAddrInfo.cGlobal));
 
     if (gmmAddrInfo.gradientFlags) cGlobal.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     // A is canonical dZ.T or legacy Xpacked.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, n);
+    auto layoutC = tla::MakeLayout<OutputT, Catlass::layout::RowMajor>(m, n);
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
@@ -1031,7 +1005,8 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
 
 // GMM2 dW: canonical dO.T@Hp -> [K,F]; legacy Hp.T@dO -> [F,K].
 // Saved modes run this before per-expert P2 dO reuse; none runs it in P4.
-__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true>& gmm2Params,
+template <class OutputT>
+__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, OutputT>& gmm2Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx, uint32_t firstLocal = 0, uint32_t count = ~0U,
@@ -1048,16 +1023,16 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
 
     AscendC::GlobalTensor<bfloat16_t> aGlobal;
     AscendC::GlobalTensor<bfloat16_t> bGlobal;
-    AscendC::GlobalTensor<bfloat16_t> cGlobal;
+    AscendC::GlobalTensor<OutputT> cGlobal;
     aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-    cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
+    cGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(gmmAddrInfo.cGlobal));
 
     if (gmmAddrInfo.gradientFlags) cGlobal.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     // A is canonical dO.T or legacy Hp.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, n);
+    auto layoutC = tla::MakeLayout<OutputT, Catlass::layout::RowMajor>(m, n);
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});

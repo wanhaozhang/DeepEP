@@ -141,7 +141,8 @@ public:
                             bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
                             bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
                             c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
-                            c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt);
+                            c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt,
+                            bool fp32_weight_grad = false);
 
 private:
     struct WeightLayout {

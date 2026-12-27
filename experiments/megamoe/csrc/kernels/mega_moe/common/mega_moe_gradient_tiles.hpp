@@ -33,11 +33,12 @@ struct GradientTiles {
     static constexpr uint32_t kMaskWorkers = 32U;
     uint32_t sharedHomes = 0;
     bool megatron = false;
+    bool fp32 = false;
 
     __aicore__ inline void Init(GM_ADDR physicalMap, uint64_t baseOffset, uint32_t homeCount,
                                 GM_ADDR const* windows, uint32_t rankId, uint32_t ranks,
                                 uint32_t physical, uint32_t h, uint32_t f, bool zeroCopyWeights = false,
-                                GM_ADDR maskScratch = nullptr, uint32_t lane = 0U, bool rowMajor = false)
+                                GM_ADDR maskScratch = nullptr, uint32_t lane = 0U, bool rowMajor = false, bool fp32Dw = false)
     {
         if (physicalMap == nullptr) return;
         map = reinterpret_cast<__gm__ int32_t*>(physicalMap);
@@ -48,9 +49,10 @@ struct GradientTiles {
         // Both widths are 256-aligned, so transposition preserves flag counts.
         // The owner must still use the producer's actual leading dimension.
         megatron = rowMajor;
+        fp32 = fp32Dw;
         hidden = h;
         ffn = f;
-        const WindowLayout layout(world, h, f, home, slots - home, zeroCopyWeights);
+        const WindowLayout layout(world, h, f, home, slots - home, zeroCopyWeights, fp32);
         if constexpr (g_coreType == AscendC::AIC) {
             // Cube publishes only local partials and flags. AIV restore and
             // owner SUM retain the full table and the original map scan.
@@ -113,7 +115,7 @@ struct GradientTiles {
     __aicore__ inline GM_ADDR Partial(uint32_t peer, uint32_t slot, uint32_t matrix) const
     {
         const uint64_t elements = uint64_t(hidden) * ffn * (matrix ? 1 : 2);
-        return regions[peer] + partialOffset[matrix] + (slot - home) * elements * sizeof(bfloat16_t);
+        return regions[peer] + partialOffset[matrix] + (slot - home) * elements * GradientElementBytes(fp32);
     }
 
     // P0-A's existing rank barrier publishes both the epoch and row-presence
@@ -151,23 +153,31 @@ struct GradientTiles {
         WaitFlag<event>(EVENT_ID0);
     }
 
+    template <uint32_t Rows, typename T>
+    __aicore__ inline void CopyToUb(LocalTensor<T> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
+    {
+        constexpr uint32_t bytes = sizeof(T);
+        GlobalTensor<T> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(plane) + start);
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        DataCopyExtParams cp{Rows, kGradTileN * bytes, (stride - kGradTileN) * bytes, 0, 0};
+        DataCopyPadExtParams<T> pad{false, 0, 0, 0};
+        DataCopyPad(ub, gm, cp, pad);
+    }
     __aicore__ inline void Load(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
-        GlobalTensor<bfloat16_t> gm;
-        gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
-        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopyExtParams cp{stripRows, kGradTileN * 2, (stride - kGradTileN) * 2, 0, 0};
-        DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
         Fence<HardEvent::V_MTE2>();
-        DataCopyPad(ub, gm, cp, pad);
+        CopyToUb<stripRows>(ub, plane, start, stride);
         Fence<HardEvent::MTE2_V>();
     }
-    __aicore__ inline void Store(LocalTensor<bfloat16_t> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
+    template <uint32_t Rows, typename T>
+    __aicore__ inline void Store(LocalTensor<T> ub, GM_ADDR plane, uint64_t start, uint32_t stride) const
     {
-        GlobalTensor<bfloat16_t> gm;
-        gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(plane) + start);
+        constexpr uint32_t bytes = sizeof(T);
+        GlobalTensor<T> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(plane) + start);
         gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopyExtParams cp{stripRows, kGradTileN * 2, 0, (stride - kGradTileN) * 2, 0};
+        DataCopyExtParams cp{Rows, kGradTileN * bytes, 0, (stride - kGradTileN) * bytes, 0};
         Fence<HardEvent::V_MTE3>();
         DataCopyPad(gm, ub, cp);
         Fence<HardEvent::MTE3_V>();
@@ -212,9 +222,62 @@ struct GradientTiles {
         return true;
     }
 
+    __aicore__ inline void SumFp32Tile(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
+                                      GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
+    {
+        // P1 is drained. Keep [192 KiB, 248 KiB) free for stage data.
+        constexpr uint32_t rows = 64, n = rows * kGradTileN, vectorElements = 32 * kGradTileN;
+        static_assert(kGradTileM % rows == 0 && n % vectorElements == 0 && 3 * n * sizeof(float) <= 192U * 1024U);
+        LocalTensor<float> sum(TPosition::VECCALC, 0, n);
+        LocalTensor<float> ping(TPosition::VECCALC, n * sizeof(float), n);
+        LocalTensor<float> pong(TPosition::VECCALC, 2 * n * sizeof(float), n);
+        const uint32_t first = table.offsets[e], end = table.offsets[e + 1];
+        if (local && first == end) return;
+        for (uint32_t j = 0; j < kGradTileM; j += rows) {
+            const uint64_t start = uint64_t(row + j) * cols + col;
+            Fence<HardEvent::V_MTE2>();
+            if (local) {
+                CopyToUb<rows>(sum, output, start, cols);
+            } else {
+                // No local producer, including a shared home with no active contributors.
+                for (uint32_t k = 0; k < n; k += vectorElements) Duplicate(sum[k], 0.0f, vectorElements);
+                PipeBarrier<PIPE_V>();
+            }
+            if (first != end) {
+                const auto fetch = [&](LocalTensor<float> dst, uint32_t i) __aicore__ {
+                    const uint32_t id = table.ids.Get(i);
+                    CopyToUb<rows>(dst, Partial(id / slots, id % slots, matrix), start, cols);
+                };
+                // Local and first remote loads share an MTE2 completion. Prefetch
+                // the next peer while adding the current one in rank/slot order.
+                fetch(ping, first);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                for (uint32_t i = first; i < end; ++i) {
+                    const bool odd = (i - first) & 1U;
+                    WaitFlag<HardEvent::MTE2_V>(odd ? EVENT_ID1 : EVENT_ID0);
+                    if (i + 1 < end) {
+                        if (i != first) Fence<HardEvent::V_MTE2>();
+                        fetch(odd ? ping : pong, i + 1);
+                        SetFlag<HardEvent::MTE2_V>(odd ? EVENT_ID0 : EVENT_ID1);
+                    }
+                    auto value = odd ? pong : ping;
+                    for (uint32_t k = 0; k < n; k += vectorElements)
+                        Add(sum[k], sum[k], value[k], vectorElements);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            Store<rows>(sum, output, start, cols);
+        }
+        Fence<HardEvent::MTE3_S>();
+    }
+
     __aicore__ inline void SumTile(const Contributors& table, uint32_t e, bool local, uint32_t matrix,
                                    GM_ADDR output, uint32_t row, uint32_t col, uint32_t cols) const
     {
+        if (fp32) {
+            SumFp32Tile(table, e, local, matrix, output, row, col, cols);
+            return;
+        }
         constexpr uint32_t n = stripRows * kGradTileN;
         LocalTensor<bfloat16_t> value(TPosition::VECCALC, 0, n);
         LocalTensor<float> tmp(TPosition::VECCALC, n * sizeof(bfloat16_t), n);
@@ -237,7 +300,7 @@ struct GradientTiles {
                 PipeBarrier<PIPE_V>();
             }
             Cast(value, sum, RoundMode::CAST_RINT, n);
-            Store(value, output, start, cols);
+            Store<stripRows>(value, output, start, cols);
         }
         // The output belongs to this worker until the final write retires.
         Fence<HardEvent::MTE3_S>();
@@ -269,7 +332,7 @@ struct GradientTiles {
             for (uint32_t e = 0; e < home; ++e) {
                 const bool local = (table.localRows & (uint32_t(1) << e)) != 0;
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
-                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * sizeof(bfloat16_t);
+                GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * rows * cols * GradientElementBytes(fp32);
                 if (lane < tileCount[m]) {
                     queues[count++] = {e, m, cols, lane, tileCount[m], 0, local, output};
                 }

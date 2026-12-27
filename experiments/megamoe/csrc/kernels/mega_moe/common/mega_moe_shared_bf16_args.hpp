@@ -36,6 +36,7 @@ struct SharedBF16Args {
     float limit;
     uint32_t megatron;
     uint32_t separateOutput;  // Shared Y and dX have independent destinations.
+    uint32_t fp32WeightGrad;  // Shared dW1/dW2 only; activations and dX remain BF16.
 };
 
 }  // namespace MegaMoeImpl

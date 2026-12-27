@@ -36,7 +36,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                                   const std::vector<torch::Tensor>& shared, bool recomputeShared, bool sourceReplay,
                                   const std::vector<torch::Tensor>& homeWeights, bool compactReplicaWeights,
                                   bool restoreReplicasInKernel, c10::optional<torch::Tensor> peerHomeWeights,
-                                  c10::optional<std::vector<torch::Tensor>> weightGradOut)
+                                  c10::optional<std::vector<torch::Tensor>> weightGradOut, bool fp32WeightGrad)
 {
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(weight_before_gmm2_, "BF16 backward requires a need_grad=True Plan");
@@ -75,6 +75,8 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     TORCH_CHECK(expertTokenNums.scalar_type() == torch::kInt32, "expert_token_nums must be int32");
     auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit, save_gmm1_output,
                                       topkWeightType, weightLayout.transW);
+    const auto gradType = fp32WeightGrad ? torch::kFloat32 : torch::kBFloat16;
+    tiling.fp32WeightGrad = fp32WeightGrad;
     if (physicalMap) {
         CheckTensor(*physicalMap, 2, "physical_map");
         TORCH_CHECK(physicalMap->device() == gradY.device() && physicalMap->scalar_type() == torch::kInt32 &&
@@ -83,7 +85,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         TORCH_CHECK(homeExperts > 0 && homeExperts < expertPerRank,
                     "tile gradient return requires replica capacity");
         const auto extra = balance_buffer_size(worldSize, k, n / 2, homeExperts, expertPerRank - homeExperts,
-                                               peerHomeWeights.has_value());
+                                               peerHomeWeights.has_value(), fp32WeightGrad);
         TORCH_CHECK(balanceOffset >= 0 && balanceOffset % 512 == 0 && uint64_t(balanceOffset) >= peer_bytes_ &&
                         uint64_t(balanceOffset) <= SymmetricBufferBytes() &&
                         uint64_t(extra) <= SymmetricBufferBytes() - uint64_t(balanceOffset),
@@ -109,7 +111,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
     }
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
     BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
-    SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared);
+    SharedBF16Launch local(shared, gradY, swigluLimit, true, recomputeShared, 0, false, fp32WeightGrad);
     tiling.shared = local.args;
     const torch::Tensor sourceX = sourceReplay ? dispatchOutput : torch::Tensor();
     if (sourceReplay) {
@@ -197,16 +199,16 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
         CheckTensor(gradWeight1, 3, "weight_grad_out[0]");
         CheckTensor(gradWeight2, 3, "weight_grad_out[1]");
         TORCH_CHECK(gradWeight1.device() == gradY.device() && gradWeight2.device() == gradY.device() &&
-                        gradWeight1.scalar_type() == weight1.scalar_type() &&
-                        gradWeight2.scalar_type() == weight2.scalar_type() &&
+                        gradWeight1.scalar_type() == gradType &&
+                        gradWeight2.scalar_type() == gradType &&
                         gradWeight1.sizes() == torch::IntArrayRef({gradExperts, weight1.size(1), weight1.size(2)}) &&
                         gradWeight2.sizes() == torch::IntArrayRef({gradExperts, weight2.size(1), weight2.size(2)}),
                     "weight_grad_out shapes, dtypes or device do not match BF16 backward gradients");
         c10_npu::NPUCachingAllocator::recordStream(gradWeight1.storage().data_ptr(), stream);
         c10_npu::NPUCachingAllocator::recordStream(gradWeight2.storage().data_ptr(), stream);
     } else {
-        gradWeight1 = torch::empty({gradExperts, weight1.size(1), weight1.size(2)}, weight1.options());
-        gradWeight2 = torch::empty({gradExperts, weight2.size(1), weight2.size(2)}, weight2.options());
+        gradWeight1 = torch::empty({gradExperts, weight1.size(1), weight1.size(2)}, weight1.options().dtype(gradType));
+        gradWeight2 = torch::empty({gradExperts, weight2.size(1), weight2.size(2)}, weight2.options().dtype(gradType));
     }
 
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
