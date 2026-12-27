@@ -491,7 +491,10 @@ class BalancedBF16Buffer:
             options["integrated_admission"] = True
         self._balance.rank_plan(self.topk_idx[:bs], physical, mapping, work, self.max_recv_tokens,
                                 proportional, signature=signature, probabilities=probabilities, **options)
-        return DeviceRankPlan(physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status)
+        return DeviceRankPlan(
+            physical, mapping, work, self.home_experts, self.max_recv_tokens,
+            proportional, defer_status, locality=self.locality_quota,
+        )
 
     def make_plan(self, bs=None):
         """Collect current route counts and build a frozen, deterministic plan.
@@ -849,8 +852,10 @@ def balanced_bf16_mega_moe(
                     prefix = owner.planner == "moonep_rank_prefix_proportional"
                     proportional = prefix or owner.planner == "moonep_rank_proportional"
                     physical, mapping, work = outputs
-                    placement = DeviceRankPlan(physical, mapping, work, owner.home_experts,
-                                               owner.max_recv_tokens, proportional, defer_status=True)
+                    placement = DeviceRankPlan(
+                        physical, mapping, work, owner.home_experts, owner.max_recv_tokens,
+                        proportional, defer_status=True, locality=owner.locality_quota,
+                    )
                     rank_launch = (owner.topk_idx[:bs], mapping, work, signature_id, proportional, prefix)
                 else:
                     placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)

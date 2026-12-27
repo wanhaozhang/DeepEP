@@ -662,6 +662,50 @@ def test_async_dispatch_skips_planner_readback(owner):
     assert online_plan.is_identity is False
 
 
+def test_async_dispatch_consumes_backend_planner_status_when_provided(owner):
+    """An async backend may still provide a non-blocking status result.
+
+    The normal zero-sync NPU path returns ``None`` and keeps a conservative
+    replica decision.  This case verifies that a backend readback, when
+    available, is not silently discarded.
+    """
+    b, events, _, _ = owner
+    b.async_dispatch = True
+    b._native_rank_plan = object()
+    x, p, w1, w2 = inputs(b)
+    sw1, sw2 = w1[:1], w2[:1]
+    status = torch.tensor([1, 0], dtype=torch.int32)
+    rank_launch = (b.topk_idx, status, status, 0, True, False)
+    online_plan = SimpleNamespace(
+        status_words=status,
+        is_identity=True,
+        defer_status=lambda: setattr(online_plan, "is_identity", False),
+        accept_status=lambda minimum, has_replicas: (
+            events.append(("accepted", minimum, has_replicas)),
+            setattr(online_plan, "is_identity", not has_replicas),
+        ),
+    )
+
+    def launch(*args, async_planner=False, **kw):
+        events.append(("launch", async_planner))
+        return SimpleNamespace(
+            counts=torch.zeros(3, dtype=torch.int32),
+            saved_state=torch.empty(0),
+            planner_min_status=0,
+            planner_has_replicas=False,
+        )
+
+    c = balance._BalancedCall(
+        b.max_recv_tokens, 0, "bf16", True, (w1, w2, None, None),
+        direct_home=True, rank_launch=rank_launch, online_plan=online_plan,
+    )
+    autograd.forward_call(
+        b, SimpleNamespace(forward=launch), c, b.topk_idx, None, x, p, w1, w2, torch.empty_like(x), (sw1, sw2)
+    )
+    assert events == [("launch", True), ("accepted", 0, False)]
+    assert online_plan.is_identity is True
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_registered_home_admission_without_shared_experts(owner, asynchronous):
     b, events, _, _ = owner

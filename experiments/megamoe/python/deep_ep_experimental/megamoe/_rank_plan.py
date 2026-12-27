@@ -3,7 +3,9 @@ from functools import cached_property
 import hashlib
 import pickle
 
-from .balancing_plan import _proportional_source_quota, _source_quota, plan_from_quota
+from .balancing_plan import (
+    _locality_source_quota, _proportional_source_quota, _source_quota, plan_from_quota,
+)
 
 
 RANK_PLANNERS = ("moonep_rank", "moonep_rank_proportional", "moonep_rank_prefix_proportional")
@@ -63,9 +65,20 @@ class _RankWorkspace:
 
 
 class DeviceRankPlan(_RankWorkspace):
-    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, defer_status=False):
-        quota_fn = _proportional_source_quota if proportional else _source_quota
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False,
+                 defer_status=False, locality=False):
+        quota_fn = (
+            _locality_source_quota if locality
+            else (_proportional_source_quota if proportional else _source_quota)
+        )
         super().__init__(physical_ids, mapping, work, home, capacity, quota_fn)
+        # A deferred plan is consumed by the device forward on the same stream.
+        # Keep a conservative state until the kernel (or a later explicit
+        # readback) admits it.  Initializing this field here prevents a failed
+        # asynchronous launch from leaving an uninitialized identity decision.
+        self._status_deferred = bool(defer_status)
+        if defer_status:
+            self.is_identity = False
         if not defer_status:
             self.check_status()
 
@@ -81,7 +94,18 @@ class DeviceRankPlan(_RankWorkspace):
         check_admission(minimum)
         if minimum < 0:
             raise ValueError("MoonEP allocation requires more replica slots than available")
+        self._status_deferred = False
         self.is_identity = not has_replicas
+
+    @property
+    def planner_status_deferred(self):
+        """Whether the device forward still owns admission of this plan."""
+        return self._status_deferred
+
+    def defer_status(self):
+        """Record a no-host-sync launch while conservatively using replicas."""
+        self._status_deferred = True
+        self.is_identity = False
 
     @cached_property
     def snapshot(self):

@@ -38,6 +38,7 @@ def workspace():
     (bf16, {}, [[2, 3, 0], [0, 1, 2], [0, 0, 4]]),
     (w8, {}, [[2, 3, 0], [0, 1, 2], [0, 0, 4]]),
     (bf16, dict(proportional=True), [[1, 2, 2], [0, 1, 2], [1, 1, 2]]),
+    (bf16, dict(proportional=True, locality=True), [[2, 1, 2], [0, 3, 0], [0, 0, 4]]),
     (w8, dict(proportional=True), [[1, 2, 2], [0, 1, 2], [1, 1, 2]]),
     (w8, dict(proportional=True, locality=True), [[2, 1, 2], [0, 3, 0], [0, 0, 4]]),
 ])
@@ -68,8 +69,10 @@ def test_deferred_bf16_admission_and_lazy_flexbal_status_are_distinct(workspace)
     with pytest.raises(ValueError, match="rank=1: ranks disagree"):
         bf16.DeviceRankPlan(*workspace)
     deferred = bf16.DeviceRankPlan(*workspace, False, True)
+    assert deferred.planner_status_deferred and not deferred.is_identity
     deferred.accept_status(0, False)
-    assert deferred.is_identity and deferred.status_words.tolist() == [-41, 0, 0]
+    assert not deferred.planner_status_deferred and deferred.is_identity
+    assert deferred.status_words.tolist() == [-41, 0, 0]
     work[-3:] = [0, -2, 0]
     fixed = w8.DeviceRankPlan(*workspace, False, True)
     assert not fixed.is_identity and fixed.uses_physical

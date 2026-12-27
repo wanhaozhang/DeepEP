@@ -100,7 +100,19 @@ def forward_call(owner, native, call, physical_ids, physical_map, x, p, w1, w2, 
     )
     if call.online_plan is not None:
         if async_fast:
-            call.online_plan.is_identity = False
+            # The zero-sync path normally has no host status yet.  Keep the
+            # conservative replica decision, but consume a status readback if
+            # a backend provides one.  This makes async and overlapped status
+            # paths agree without adding a synchronization to the fast path.
+            minimum = getattr(result, "planner_min_status", None)
+            if minimum is None:
+                defer = getattr(call.online_plan, "defer_status", None)
+                if callable(defer):
+                    defer()
+                else:
+                    call.online_plan.is_identity = False
+            else:
+                call.online_plan.accept_status(minimum, result.planner_has_replicas)
         else:
             # Report admission failure before publishing counts or attaching an autograd
             # node to out. The routed launch already has its unanimous device guard.
