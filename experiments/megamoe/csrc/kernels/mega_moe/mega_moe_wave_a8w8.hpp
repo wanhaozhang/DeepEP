@@ -929,6 +929,43 @@ MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::TryCombineSparsePreFilteredTil
         commonConfig_.worldSize, commonConfig_.rankId, combineRpn, cutState);
     PeerTransfer transfer{};
     uint32_t seq = 0U;
+    // Batch all peer metaInfo GM->UB loads in this tile behind a single MTE2_S
+    // barrier instead of stalling once per peer (2-8x fewer stalls on EP32+).
+    constexpr uint32_t kMaxMetaSpans = 32U;
+    struct MetaSpan {
+        uint16_t tileRelStart;
+        uint16_t count;
+        uint16_t ubOffset;
+    };
+    MetaSpan spans[kMaxMetaSpans];
+    uint32_t spanCount = 0U;
+    uint32_t batchRows = 0U;
+    GlobalTensor<int32_t> metaInfoGm;
+    metaInfoGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr));
+    auto flushMetaBatch = [&]() __aicore__ {
+        if (spanCount == 0U) return;
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        for (uint32_t s = 0U; s < spanCount; ++s) {
+            const uint32_t first = spans[s].tileRelStart;
+            const uint32_t n = spans[s].count;
+            const uint32_t ubOff = spans[s].ubOffset;
+            CombineWaveTokenRange<COMBINE_NO_QUANT>(
+                commonConfig_, buffers, waveCombineScratch_, params_, data, first, n, ubOff, seq,
+                useAsyncUrma ? &dirtyUrmaPeers : nullptr, true, &sparseInFlightRows);
+            if (fold) {
+                for (uint32_t k = 0U; k < n; ++k) {
+                    const auto route =
+                        CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, ubOff + k);
+                    if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
+                    const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                    notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                }
+            }
+        }
+        spanCount = 0U;
+        batchRows = 0U;
+    };
     while (peers.Next(transfer)) {
         const uint32_t peer = transfer.sourceRank;
         const uint32_t dstRow = transfer.destinationRow;
@@ -952,24 +989,22 @@ MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::TryCombineSparsePreFilteredTil
         const uint32_t tileRelStart = (dstRow - tileBegin) + sub.start;
         for (uint32_t done = 0U; done < sub.count;) {
             const auto n = Min(sub.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
-            const uint32_t first = tileRelStart + done;
-            PreloadWaveCombineMetaInfo(params_, waveCombineScratch_,
-                                       candidate.globalTokenIndex + first, n, 0U);
-            CombineWaveTokenRange<COMBINE_NO_QUANT>(
-                commonConfig_, buffers, waveCombineScratch_, params_, data, first, n, 0U, seq,
-                useAsyncUrma ? &dirtyUrmaPeers : nullptr, true, &sparseInFlightRows);
-            if (fold) {
-                for (uint32_t k = 0U; k < n; ++k) {
-                    const auto route =
-                        CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, k);
-                    if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
-                    const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
-                    notices[noticeCount++] = (route.dstRankId << 16U) | row;
-                }
+            if (spanCount == kMaxMetaSpans || batchRows + n > uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY)) {
+                flushMetaBatch();
+                SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
             }
+            const uint32_t first = tileRelStart + done;
+            LocalTensor<int32_t> metaInfoUb = waveCombineScratch_.metaInfoTensor[batchRows * META_INFO_SIZE];
+            DataCopy(metaInfoUb, metaInfoGm[(candidate.globalTokenIndex + first) * META_INFO_SIZE],
+                     n * META_INFO_SIZE);
+            spans[spanCount++] = {static_cast<uint16_t>(first), static_cast<uint16_t>(n),
+                                  static_cast<uint16_t>(batchRows)};
+            batchRows += n;
             done += n;
         }
     }
+    flushMetaBatch();
     DrainCombineRowBuffers(seq, buffers.rowBufferCount);
     if (cutState) {
         const auto after = peers.IrregularState();

@@ -318,13 +318,28 @@ __aicore__ inline void FusedTrain::ForEachExpertPeerRange(uint32_t expert, uint3
         const uint32_t qp = BackwardUdmaQueue();
         // Invert the XOR permutation once per full node for remote GETs.
         if (a.ranksPerNode == 8U && a.world % 8U == 0U) {
-            for (uint32_t node = 0; node < a.world; node += 8U) {
-                const auto group = MegaMoeUdmaPlan::SparsePeerQuartet(a.rank, node, a.ranksPerNode);
-                const auto peer = node + (group ^ (qp >> 2U));
-                if (peer == a.rank) continue;
-                const auto range = span(peer);
-                const auto sub = MegaMoeImpl::GetBalancedTokenRange(range.end - range.begin, qp & 3U, sparseLanes);
-                if (sub.count) visit(peer, range.begin + sub.start, range.begin + sub.start + sub.count);
+            if (sparseLanes == MegaMoeUdmaPlan::kSparseLanes8) {
+                const uint32_t qBase = (qp >> 3U) << 1U;
+                const uint32_t lane = qp & 7U;
+                for (uint32_t node = 0; node < a.world; node += 8U) {
+                    const auto group = MegaMoeUdmaPlan::SparsePeerQuartet(a.rank, node, a.ranksPerNode);
+                    for (uint32_t bit = 0U; bit < 2U; ++bit) {
+                        const auto peer = node + (group ^ (qBase | bit));
+                        if (peer == a.rank) continue;
+                        const auto range = span(peer);
+                        const auto sub = MegaMoeImpl::GetBalancedTokenRange(range.end - range.begin, lane, sparseLanes);
+                        if (sub.count) visit(peer, range.begin + sub.start, range.begin + sub.start + sub.count);
+                    }
+                }
+            } else {
+                for (uint32_t node = 0; node < a.world; node += 8U) {
+                    const auto group = MegaMoeUdmaPlan::SparsePeerQuartet(a.rank, node, a.ranksPerNode);
+                    const auto peer = node + (group ^ (qp >> 2U));
+                    if (peer == a.rank) continue;
+                    const auto range = span(peer);
+                    const auto sub = MegaMoeImpl::GetBalancedTokenRange(range.end - range.begin, qp & 3U, sparseLanes);
+                    if (sub.count) visit(peer, range.begin + sub.start, range.begin + sub.start + sub.count);
+                }
             }
             // Self copies use MTE and can overlap a prefetched remote window on every worker.
             const auto self = span(a.rank);

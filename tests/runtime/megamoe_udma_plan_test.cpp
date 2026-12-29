@@ -11,18 +11,20 @@ namespace {
 static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(0U) == 0U);
 static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(1U) == 4U);
 static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(2U) == 4U);
-static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(3U) == 0U);
+static_assert(MegaMoeUdmaPlan::SparseLanesFromMode(3U) == 8U);
 static_assert(MegaMoeUdmaPlan::SparseSpecFromMode(0U) == 0U);
 static_assert(MegaMoeUdmaPlan::SparseSpecFromMode(1U) == 4U);
 static_assert(MegaMoeUdmaPlan::SparseSpecFromMode(2U) == 12U);
-static_assert(MegaMoeUdmaPlan::SparseSpecFromMode(3U) == 0U);
+static_assert(MegaMoeUdmaPlan::SparseSpecFromMode(3U) == 8U);
 static_assert(MegaMoeUdmaPlan::SparseWeightLanes(4U) == 8U);
+static_assert(MegaMoeUdmaPlan::SparseWeightLanes(8U) == 8U);
 static_assert(MegaMoeUdmaPlan::SparseWeightLanes(12U) == 12U);
 static_assert(!MegaMoeUdmaPlan::SparseActive(32U, 1U));
 static_assert(!MegaMoeUdmaPlan::SparseActive(32U, 2U));
-static_assert(!MegaMoeUdmaPlan::SparseActive(32U, 8U));
 static_assert(!MegaMoeUdmaPlan::SparseActive(36U, 4U));
+static_assert(!MegaMoeUdmaPlan::SparseActive(36U, 8U));
 static_assert(MegaMoeUdmaPlan::SparseActive(32U, 4U));
+static_assert(MegaMoeUdmaPlan::SparseActive(32U, 8U));
 static_assert(MegaMoeUdmaPlan::SparseActive(32U, 12U));
 
 uint32_t PopCount(uint64_t x)
@@ -119,7 +121,7 @@ void VerifyWorld(uint32_t world, uint32_t rpn, uint32_t totalQps, uint32_t spec 
 
 int main()
 {
-    for (uint32_t spec : {4U, 12U}) {
+    for (uint32_t spec : {4U, 8U, 12U}) {
         for (uint32_t world : {8U, 16U, 24U, 32U, 48U, 64U, 96U, 128U}) {
             for (uint32_t totalQps : {32U, 56U}) {
                 VerifyWorld(world, 8U, totalQps, spec);

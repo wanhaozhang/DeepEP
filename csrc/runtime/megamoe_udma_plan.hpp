@@ -16,14 +16,17 @@ namespace MegaMoeUdmaPlan {
 //   0 = dense (32 token + 24 weight = 56 QPs/peer)
 //   1 = on_demand / sparse4 (4 token + 8 weight = 12 QPs/peer)
 //   2 = sparse4w12 / 4+12 (4 token + 12 weight = 16 QPs/peer)
+//   3 = sparse8 / 8+8 (8 token + 8 weight = 16 QPs/peer)
 enum SparseMode : uint32_t {
     kDense = 0U,
     kSparse4 = 1U,
     kSparse4W12 = 2U,
+    kSparse8 = 3U,
 };
 
 constexpr uint32_t kTokenWorkers = 32U;
 constexpr uint32_t kSparseLanes = 4U;
+constexpr uint32_t kSparseLanes8 = 8U;
 constexpr uint32_t kSparseSpec4W12 = 12U;
 constexpr uint32_t kSparseWeightLanes = 8U;
 constexpr uint32_t kSparseWeightLanes12 = 12U;
@@ -34,12 +37,16 @@ constexpr uint32_t kMinWeightQps = kWeightQuartets * 4U;  // 24 QPs (32..55)
 
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseTokenLanes(uint32_t spec)
 {
-    return (spec == kSparseLanes || spec == kSparseSpec4W12) ? kSparseLanes : 0U;
+    if (spec == kSparseLanes || spec == kSparseSpec4W12) return kSparseLanes;
+    if (spec == kSparseLanes8) return kSparseLanes8;
+    return 0U;
 }
 
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseWeightLanes(uint32_t spec)
 {
-    return spec == kSparseLanes ? kSparseWeightLanes : (spec == kSparseSpec4W12 ? kSparseWeightLanes12 : 0U);
+    if (spec == kSparseLanes || spec == kSparseLanes8) return kSparseWeightLanes;
+    if (spec == kSparseSpec4W12) return kSparseWeightLanes12;
+    return 0U;
 }
 
 MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseSpecFromMode(uint32_t mode)
@@ -47,6 +54,7 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseSpecFromMode(uint32_t mode)
     switch (mode & 3U) {
         case kSparse4: return kSparseLanes;
         case kSparse4W12: return kSparseSpec4W12;
+        case kSparse8: return kSparseLanes8;
         default: return 0U;
     }
 }
@@ -61,6 +69,7 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparseModeFromSpec(uint32_t spec)
     switch (spec) {
         case kSparseLanes: return kSparse4;
         case kSparseSpec4W12: return kSparse4W12;
+        case kSparseLanes8: return kSparse8;
         default: return kDense;
     }
 }
@@ -94,6 +103,16 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerQuartet(
     const uint32_t d = rank ^ peer;
     const uint32_t h3 = (d >> 3U) & 7U;
     return ((d & 7U) ^ ((h3 << 1U) | (h3 >> 2U))) & 7U;
+}
+
+// Symmetric 8-QP token octet in [0, 4): two adjacent 3:1 quartets per peer.
+// Every 4 consecutive GetDispatchPeer peers hit all 4 octets on EP32/64/128
+// with zero collisions, and every 8-rank node maps 2 ranks per octet with
+// exact inverse peer = node + (group ^ ((oct << 1) | bit)).
+MEGA_MOE_UDMA_PLAN_HD constexpr uint32_t SparsePeerTokenOctet(
+    uint32_t rank, uint32_t peer, uint32_t ranksPerNode)
+{
+    return SparsePeerQuartet(rank, peer, ranksPerNode) >> 1U;
 }
 
 // Symmetric 8-QP octet in [0, 3): two adjacent 3:1 quartets per remote peer.
@@ -138,6 +157,10 @@ MEGA_MOE_UDMA_PLAN_HD constexpr uint64_t TokenPeerMask(
     (void)world;
     if (rank == peer || tokenQps == 0U) return 0ULL;
     if (!SparseActive(tokenQps, spec)) return DenseMask(tokenQps);
+    if (SparseTokenLanes(spec) == kSparseLanes8) {
+        const uint32_t oct = SparsePeerTokenOctet(rank, peer, ranksPerNode);
+        return uint64_t{0xFFULL} << (8U * oct);
+    }
     const uint32_t g = SparsePeerQuartet(rank, peer, ranksPerNode);
     return uint64_t{0xFULL} << (4U * g);
 }

@@ -104,7 +104,7 @@ void run(U offset, U n, U peer, U rotation, U lanes = 4) {
     queuedPerTile.assign(limit / PipelineTileM + 1, 0);
     params.workspaceInfo.flagDispatchToGmm1Ptr = counts.data();
     for (U owner = 0; owner < workers; ++owner) {
-        const U qp = owner, lanePhase = lanes == 4 ? rotation : 0U;
+        const U qp = owner, lanePhase = rotation & 3U;
         publications = flushes = 0;
         batchHasRemote = batchHasLocal = false;
 #include "span.inc"
@@ -114,8 +114,9 @@ void run(U offset, U n, U peer, U rotation, U lanes = 4) {
         bool active = peer == common.rankId || MegaMoeUdmaPlan::TokenPeerLane(
             common.rankId, peer, qp, common.worldSize, rpn, workers, sparseLanes, lane);
         if (active) {
+            const U shifted = (lane & ~3U) | ((lane + lanePhase) & 3U);
             const auto part = peer == common.rankId ? GetBalancedTokenRange(n, owner, workers)
-                                                    : GetBalancedTokenRange(n, (lane + lanePhase) % lanes, lanes);
+                                                    : GetBalancedTokenRange(n, shifted, lanes);
             const U start = offset + part.start;
             assert(publications == (part.count ? (start + part.count - 1) / PipelineTileM - start / PipelineTileM + 1 : 0));
         } else assert(!publications && !flushes);
@@ -132,8 +133,6 @@ void test_cross_tile_multipeer_batching() {
     common.rankId = 0;
     common.worldSize = 32;
     sparseLanes = 4;
-    // Two remote peers in the same quartet across Tile 0 (row 0..47) and Tile 1 (row 256..303),
-    // 48 rows each => 12 rows/lane => 24 rows total <= receiveRows (24) => MUST merge into 1 flush!
     U peerA = 0, peerB = 0;
     for (U p = 1; p < 32; ++p) {
         if (MegaMoeUdmaPlan::SparsePeerQuartet(0, p, 8) == 1) {
@@ -142,6 +141,8 @@ void test_cross_tile_multipeer_batching() {
         }
     }
     assert(peerA && peerB && peerA != peerB);
+    // Case 1: Large spans across Tile 0 (16 rows/lane) and Tile 2 (16 rows/lane) MUST flush
+    // Tile 0 immediately so AIC GMM1 starts without waiting on Tile 2's RTT.
     counts.assign(4 * INT_CACHELINE, 0);
     copied.assign(1024, 0);
     queuedPerTile.assign(4, 0);
@@ -151,17 +152,62 @@ void test_cross_tile_multipeer_batching() {
         publications = flushes = 0;
         batchHasRemote = batchHasLocal = false;
 #include "span.inc"
-        handleSpan(peerA, 0, 17, 48);
-        handleSpan(peerB, 256, 256 + 17, 48);
+        handleSpan(peerA, 0, 17, 64);
+        handleSpan(peerB, 512, 512 + 17, 64);
         flushAndPublish();
         if (owner / 4 == 1) {
-            assert(flushes == 1);        // Merged across Tile 0 & Tile 1 into 1 multiPeerDirect flush!
-            assert(publications == 2);   // Published both Tile 0 and Tile 1 in that single flush.
+            assert(flushes == 2);
+            assert(publications == 2);
         } else {
             assert(flushes == 0 && publications == 0);
         }
     }
-    assert(counts[0 * INT_CACHELINE] == 48 && counts[1 * INT_CACHELINE] == 48);
+    assert(counts[0 * INT_CACHELINE] == 64 && counts[2 * INT_CACHELINE] == 64);
+
+    // Case 2: Short RTT-bound spans (4 rows/lane each) across non-zero Tile 1 & Tile 2
+    // MUST still merge into 1 multiPeerDirect flush!
+    counts.assign(4 * INT_CACHELINE, 0);
+    copied.assign(1024, 0);
+    queuedPerTile.assign(4, 0);
+    params.workspaceInfo.flagDispatchToGmm1Ptr = counts.data();
+    for (U owner = 0; owner < workers; ++owner) {
+        const U qp = owner, lanePhase = 0;
+        publications = flushes = 0;
+        batchHasRemote = batchHasLocal = false;
+#include "span.inc"
+        handleSpan(peerA, 256, 256 + 17, 16);
+        handleSpan(peerB, 512, 512 + 17, 16);
+        flushAndPublish();
+        if (owner / 4 == 1) {
+            assert(flushes == 1);
+            assert(publications == 2);
+        } else {
+            assert(flushes == 0 && publications == 0);
+        }
+    }
+    assert(counts[1 * INT_CACHELINE] == 16 && counts[2 * INT_CACHELINE] == 16);
+
+    // Case 3: Short spans within Tile 0 (4 rows/lane each) MUST merge into 1 flush!
+    counts.assign(4 * INT_CACHELINE, 0);
+    copied.assign(1024, 0);
+    queuedPerTile.assign(4, 0);
+    params.workspaceInfo.flagDispatchToGmm1Ptr = counts.data();
+    for (U owner = 0; owner < workers; ++owner) {
+        const U qp = owner, lanePhase = 0;
+        publications = flushes = 0;
+        batchHasRemote = batchHasLocal = false;
+#include "span.inc"
+        handleSpan(peerA, 0, 17, 16);
+        handleSpan(peerB, 64, 64 + 17, 16);
+        flushAndPublish();
+        if (owner / 4 == 1) {
+            assert(flushes == 1);
+            assert(publications == 1);
+        } else {
+            assert(flushes == 0 && publications == 0);
+        }
+    }
+    assert(counts[0 * INT_CACHELINE] == 32);
 }
 
 void test_quartet_hash_balance_and_inverse() {
@@ -182,7 +228,8 @@ void test_quartet_hash_balance_and_inverse() {
                 }
                 assert(seen == 0xFFU);
             }
-            // 2. EP32, EP64 & EP128: every block of 8 consecutive GetDispatchPeer peers hits all 8 quartets!
+            // 2. EP32, EP64 & EP128: every block of 8 consecutive GetDispatchPeer peers hits all 8 quartets,
+            //    and every block of 4 consecutive GetDispatchPeer peers hits all 4 token octets (8+8)!
             if (world == 32U || world == 64U || world == 128U) {
                 for (U base = 0; base < world; base += 8U) {
                     U seen = 0;
@@ -191,6 +238,14 @@ void test_quartet_hash_balance_and_inverse() {
                         seen |= 1U << MegaMoeUdmaPlan::SparsePeerQuartet(rank, peer, 8U);
                     }
                     assert(seen == 0xFFU);
+                }
+                for (U base = 0; base < world; base += 4U) {
+                    U seenOct = 0;
+                    for (U j = 0; j < 4U; ++j) {
+                        const U peer = GetDispatchPeer(base + j, rank, world, 8U);
+                        seenOct |= 1U << MegaMoeUdmaPlan::SparsePeerTokenOctet(rank, peer, 8U);
+                    }
+                    assert(seenOct == 0xFU);
                 }
             }
             // 3. EP16: every block of 4 consecutive GetDispatchPeer peers hits 4 distinct quartets!
@@ -332,11 +387,13 @@ int main() {
     test_sparse_3octet_replica_window();
     common.rankId = 0;
     common.worldSize = 16;
-    for (U offset : {0U, 1U, 255U, 256U, 511U})
-        for (U n : {0U, 1U, 31U, 255U, 256U, 257U, 32768U, 32769U, 131073U})
-            for (U rotation = 0; rotation < 4; ++rotation)
-                run(offset, n, 8U, rotation, 4U);
+    for (U lanes : {4U, 8U})
+        for (U offset : {0U, 1U, 255U, 256U, 511U})
+            for (U n : {0U, 1U, 31U, 255U, 256U, 257U, 32768U, 32769U, 131073U})
+                for (U rotation = 0; rotation < 4; ++rotation)
+                    run(offset, n, 8U, rotation, lanes);
     run(255U, 32 * 33 * PipelineTileM + 7, 0U, 0U, 4U);
+    run(255U, 32 * 33 * PipelineTileM + 7, 0U, 0U, 8U);
 }
 """
     compiler = shutil.which("g++") or shutil.which("clang++")

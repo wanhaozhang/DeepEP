@@ -806,7 +806,8 @@ __attribute__((noinline)) __aicore__ inline void DispatchSparseExpertSlice(const
                                                 sparseLanes, lane)) {
                 return;
             }
-            sub = GetBalancedTokenRange(rowCount, (lane + lanePhase) & 3U, sparseLanes);
+            const uint32_t shiftedLane = (lane & ~3U) | ((lane + lanePhase) & 3U);
+            sub = GetBalancedTokenRange(rowCount, shiftedLane, sparseLanes);
         }
         if (!sub.count) return;
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -817,17 +818,9 @@ __attribute__((noinline)) __aicore__ inline void DispatchSparseExpertSlice(const
         for (uint32_t done = 0U; done < sub.count;) {
             const uint32_t row = dstRow + sub.start + done;
             const uint32_t remaining = sub.count - done;
-            // Keep remote UDMA batches pure (not mixed with local MTE self copies)
-            // and bounded to maxBatchRows so FlushDispatchRouteBatch's multiPeerDirect
-            // overlaps multiple peer GET RTTs before a single quiet/publish barrier.
-            if (pendingTileCount > 0U &&
-                (isRemote != pendingBatchRemote ||
-                 (pendingBatchRows + remaining > maxBatchRows && pendingBatchRows > 0U))) {
-                flushAndPublish();
-            }
             // Bound any single huge span (> maxBatchRows, where multiPeerDirect cannot fire
             // anyway) to one GMM1 tile so early tiles publish immediately to AIC without
-            // waiting for later tiles; keep short spans (<= maxBatchRows) merged across tiles.
+            // waiting for later tiles; keep short spans (<= maxBatchRows) eligible to merge.
             const uint32_t room = PipelineTileM - (row % PipelineTileM);
             const uint32_t maxSpanRows =
                 remaining > maxBatchRows ? room : (kMaxPendingTiles * PipelineTileM - (row % PipelineTileM));
@@ -835,7 +828,18 @@ __attribute__((noinline)) __aicore__ inline void DispatchSparseExpertSlice(const
             const uint32_t firstTile = row / PipelineTileM;
             const uint32_t lastTile = (row + take - 1U) / PipelineTileM;
             const uint32_t tilesNeeded = lastTile - firstTile + 1U;
-            if (pendingTileCount > 0U && pendingTileCount + tilesNeeded > kMaxPendingTiles) {
+            // Keep remote UDMA batches pure (not mixed with local MTE self copies), bounded
+            // to maxBatchRows, and never delay Tile 0 or bandwidth-saturated (>= 8 rows)
+            // spans behind a later tile's RTT so AIC starts GMM1 immediately.
+            constexpr uint32_t kCrossTileMaxRows = 8U;
+            const bool crossesTile = pendingTileCount > 0U && pendingTiles[pendingTileCount - 1U] != firstTile;
+            const bool holdsTile0 = pendingTileCount > 0U && pendingTiles[0] == 0U;
+            if (pendingTileCount > 0U &&
+                (isRemote != pendingBatchRemote ||
+                 (pendingBatchRows + remaining > maxBatchRows && pendingBatchRows > 0U) ||
+                 (crossesTile &&
+                  (holdsTile0 || pendingBatchRows >= kCrossTileMaxRows || remaining >= kCrossTileMaxRows)) ||
+                 pendingTileCount + tilesNeeded > kMaxPendingTiles)) {
                 flushAndPublish();
             }
             const uint32_t ordinal = ordinalBegin + sub.start + done;
@@ -862,12 +866,27 @@ __attribute__((noinline)) __aicore__ inline void DispatchSparseExpertSlice(const
 #else
         const PeerRowLimits limits = GetPeerRowLimits(counts, common.worldSize);
 #endif
+        const PeerTransferState* cutState = nullptr;
+#if defined(DEEPEP_MEGAMOE_UDMA) && MEGAMOE_PREFILL_PEER_FAST_PATH
+        if (!CanUseRegularPeerSlice(limits, common.worldSize, waveSliceBegin, waveSliceEnd)) {
+            cutState = scratch.peerCuts.PrepareN(counts, limits, common.worldSize, expertIdx, waveSliceBegin,
+                                                 waveSliceEnd, turnSliceBegin);
+        }
+#endif
         PeerTransferCursor<DispatchPeerCounts> peers(counts, limits, waveSliceBegin, waveSliceEnd, turnSliceBegin,
-                                                     turnSliceEnd, common.worldSize, common.rankId, rpn);
+                                                     turnSliceEnd, common.worldSize, common.rankId, rpn, cutState);
         PeerTransfer transfer{};
         while (peers.Next(transfer)) {
             handleSpan(transfer.sourceRank, transfer.destinationRow, transfer.sourceOrdinalBegin, transfer.rowCount);
         }
+#if defined(DEEPEP_MEGAMOE_UDMA) && MEGAMOE_PREFILL_PEER_FAST_PATH
+        if (cutState) {
+            const auto after = peers.IrregularState();
+            if (after.destination == turnSliceEnd) {
+                scratch.peerCuts.resume = after;
+            }
+        }
+#endif
     } else {
         const uint32_t sliceGlobalBegin = expertGlobalRowBegin + turnSliceBegin;
         const uint32_t sliceGlobalEnd = expertGlobalRowBegin + turnSliceEnd;

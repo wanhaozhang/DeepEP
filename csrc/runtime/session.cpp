@@ -169,8 +169,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     if (megamoe_udma_sparse_lanes && (!megamoe_train || !megamoe_udma_qps))
         throw std::invalid_argument("Sparse MegaMoE QPs require a MegaMoE training Session with UDMA");
     if (megamoe_udma_sparse_lanes != 0U && megamoe_udma_sparse_lanes != 4U &&
-        megamoe_udma_sparse_lanes != 12U)
-        throw std::invalid_argument("megamoe_udma_sparse_lanes must be 0, 4, or 12");
+        megamoe_udma_sparse_lanes != 8U && megamoe_udma_sparse_lanes != 12U)
+        throw std::invalid_argument("megamoe_udma_sparse_lanes must be 0, 4, 8, or 12");
 #ifndef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
     if (udma_port_weighted_qps)
         throw std::runtime_error("W8A8 UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
