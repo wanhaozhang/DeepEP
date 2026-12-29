@@ -5,10 +5,8 @@
 #define DEEPEP_MEGAMOE_W8A8_TRAINING 1
 // Keep Wave FIX batching and shared activation completion specific to forward.
 #define DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD 1
-#if defined(DEEPEP_MEGAMOE_TRAIN_ONLY) && DEEPEP_MEGAMOE_TRAIN_ONLY
-// MakeTiling selects the canonical routed layout. Fusion uses SharedBF16Args.
+// W8A8 training always uses canonical ND routed weights and SharedBF16Args.
 #define DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS 1
-#endif
 
 #if __has_include("version/asc_devkit_version.h")
 #include "version/asc_devkit_version.h"

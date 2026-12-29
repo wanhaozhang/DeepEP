@@ -720,9 +720,10 @@ __aicore__ inline WorkRange FirstPeerBand(const Counts& counts, uint32_t worker,
 // Keep the original lane split and destination rows. Batch multiple peer spans
 // across adjacent GMM1 tiles (up to context.receiveRows) so multiPeerDirect can
 // overlap cross-node GET RTTs, then flush and publish all touched tiles once.
+// Keep out-of-line so dense Dispatch does not pay sparse I-cache or stack cost.
 template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
           bool PeerBalanced>
-__aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+__attribute__((noinline)) __aicore__ inline void DispatchSparseExpertSlice(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
                                                  const BlockJobContext& blockJob,
                                                  const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
                                                  GM_ADDR* winRankAddr, TokenDispatchScratch<ActivationType>& scratch,
