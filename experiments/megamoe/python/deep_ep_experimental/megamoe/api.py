@@ -84,7 +84,7 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
     if token_qps != 32 or dense == "1":
         return 0
     raw = os.environ.get("DEEPEP_MEGAMOE_UDMA_QP_MODE")
-    mode = (raw or "").strip().lower() or "on_demand"
+    mode = (raw or "").strip().lower() or "dense"
     if mode in ("dense", "0", "off", "legacy"):
         return 0
     if mode in ("on_demand", "sparse", "sparse4", "sparse_4", "4", "4+8"):
@@ -94,7 +94,7 @@ def _resolve_megamoe_udma_sparse_lanes(udma_qps: int, token_qps: int) -> int:
     if mode in ("sparse4w12", "sparse_4_12", "4+12", "12"):
         return 12
     raise ValueError(
-        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of on_demand (default), sparse8 (8+8), sparse4w12 (4+12), or dense; "
+        "DEEPEP_MEGAMOE_UDMA_QP_MODE must be one of dense (default), on_demand (4+8), sparse8 (8+8), or sparse4w12 (4+12); "
         f"got {raw!r}"
     )
 
@@ -238,21 +238,21 @@ class SymmBuffer:
         gmm1_save_type: str | None = None,
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
-        save_dispatched_x: bool = True,
+        save_dispatched_x: bool = False,
         save_shared_gate_up: bool = True,
         shared_gmm1_save_type: str | None = None,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
-        shared_weight_quant: Literal["1d", "2d"] = "1d",
+        shared_weight_quant: Literal["1d", "2d"] | None = None,
         flexbal: bool = False,
-        flexbal_proportional: bool = False,
+        flexbal_proportional: bool | None = None,
         flexbal_fixed_owner: bool = False,
         flexbal_cost_ns: tuple[int, ...] | None = None,
         flexbal_owner_push: bool = False,
         flexbal_planner: Literal["device", "device_v4", "v4", "greedy", "owner_cost"] = "device",
         flexbal_locality_quota: bool = False,
         symmetric_weight_layers: int | None = None,
-        fuse_shared_and_redispatch: bool = False,
+        fuse_shared_and_redispatch: bool | None = None,
         forward_dispatch: str | None = None,
         forward_combine: str | None = None,
         backward_redispatch: str | None = None,
@@ -302,9 +302,12 @@ class SymmBuffer:
                 raise ValueError("save_shared_gate_up=False conflicts with saving shared GMM1")
             stage_transport = bf16 or mma_type == "fp8xfp8"
             udma_available = stage_transport and hasattr(_extension(), "training_udma_qps")
-            if need_grad and udma_available:
+            if udma_available:
                 ext = _extension()
-                udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
+                if need_grad:
+                    udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
+                else:
+                    udma_stages = 3
             for i, engine in enumerate(stages):
                 if engine not in (None, "mte", "udma"):
                     raise ValueError("Stage transport must be mte or udma")
@@ -334,6 +337,14 @@ class SymmBuffer:
                 raise ValueError("BF16 supports one local shared expert")
             if mma_type == "fp8xfp8" and num_shared_experts > 1:
                 raise ValueError("W8A8 accepts one local BF16 shared MLP")
+            if type(flexbal) is not bool:
+                raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
+            if flexbal_proportional is None:
+                flexbal_proportional = flexbal
+            if fuse_shared_and_redispatch is None:
+                fuse_shared_and_redispatch = bool(
+                    w8a8_training and flexbal and num_shared_experts == 1 and not save_dispatched_x
+                )
             if type(flexbal_owner_push) is not bool or (flexbal_owner_push and not flexbal):
                 raise ValueError("flexbal_owner_push requires FlexBal")
             if type(flexbal_fixed_owner) is not bool or (flexbal_fixed_owner and not flexbal):
@@ -356,7 +367,7 @@ class SymmBuffer:
                 raise ValueError("flexbal_planner requires FlexBal")
             if flexbal_cost_ns is not None and flexbal_planner != "device":
                 raise ValueError("flexbal_cost_ns and flexbal_planner are mutually exclusive")
-            if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
+            if type(fuse_shared_and_redispatch) is not bool:
                 raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
             self._flexbal_dev = build_mode() == "flexbal_dev"
             wide_layout = self._flexbal_dev and size in (2, 4) and num_experts == 256
@@ -384,6 +395,8 @@ class SymmBuffer:
                 if not flexbal or num_shared_experts != 1:
                     raise ValueError("FlexBal fused shared and redispatch requires one W8A8 training shared expert")
                 save_dispatched_x = False
+            if shared_weight_quant is None:
+                shared_weight_quant = "2d" if (fuse_shared_and_redispatch and shared_precision == "mxfp8") else "1d"
             if shared_weight_quant not in ("1d", "2d") or (
                 shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
             ):
@@ -444,7 +457,7 @@ class SymmBuffer:
                         # Match InferenceMaxRecvTokens on both sides of autograd.
                         slots = 2 * num_experts // size
                         max_recv_tokens = min(max_recv_tokens, num_max_tokens_per_rank * size * min(num_topk, slots))
-            elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
+            elif save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")

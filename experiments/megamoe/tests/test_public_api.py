@@ -70,13 +70,18 @@ def test_inference_combine_transport(backend, mma_type):
     if mma_type == "bf16xbf16":
         kwargs["max_recv_tokens"] = 34
     args = (backend.buffer.group, 4, 17, 2, 1024, 256)
-    for engine, mask in ((None, 0), ("mte", 0), ("udma", 2)):
+    for engine, mask in ((None, 3), ("mte", 1), ("udma", 3)):
         buf = api.SymmBuffer(*args, forward_combine=engine, **kwargs)
         try:
             assert buf._udma_stages == mask
             assert buf.ranks_per_node == 0
         finally:
             buf.destroy()
+    buf = api.SymmBuffer(*args, forward_dispatch="mte", forward_combine="mte", **kwargs)
+    try:
+        assert buf._udma_stages == 0
+    finally:
+        buf.destroy()
     with pytest.raises(ValueError, match="backward stages require training"):
         api.SymmBuffer(*args, backward_combine="udma", **kwargs)
 
