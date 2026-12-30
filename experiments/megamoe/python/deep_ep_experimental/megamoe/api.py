@@ -923,7 +923,8 @@ def mega_moe(
             y = fast_bf16_mega_moe(
                 x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer,
                 shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
-                activation_clamp=activation_clamp, out=out, weight_grad_out=weight_grad_out,
+                activation_clamp=activation_clamp, out=out,
+                weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
                 shared_x=shared_x, shared_out=shared_out,
             )
             return y if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
@@ -932,7 +933,9 @@ def mega_moe(
         y = torch.empty_like(x) if out is None else out
         counts = run(
             y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
-            None, "swiglu", activation_clamp, True, weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out, inputs=(x, topk_idx, topk_weights),
+            None, "swiglu", activation_clamp, True,
+            weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
+            shared_x=shared_x, shared_out=shared_out, inputs=(x, topk_idx, topk_weights),
         )
         return counts if shared_x is not None or shared_out is not None else (y, counts)
     training = getattr(sym_buffer, "_training_api", None)
@@ -1235,6 +1238,7 @@ def bf16_mega_moe(
     activation_clamp=None,
     fast_math=True,
     *,
+    weight_grad_dtype=None,
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
@@ -1254,7 +1258,8 @@ def bf16_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
             plan=plan, activation_clamp=activation_clamp,
             shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
-            peer_home_weights=peer_home_weights, weight_grad_out=weight_grad_out,
+            peer_home_weights=peer_home_weights,
+            weight_grad_dtype=weight_grad_dtype, weight_grad_out=weight_grad_out,
             shared_x=shared_x, shared_out=shared_out,
             backward_weights_provider=backward_weights_provider,
             weight_version=weight_version, weight_layout=weight_layout,
@@ -1277,6 +1282,7 @@ def bf16_mega_moe(
         activation,
         activation_clamp,
         fast_math,
+        weight_grad_dtype=weight_grad_dtype,
         weight_grad_out=weight_grad_out, shared_x=shared_x, shared_out=shared_out,
     )
     if shared_x is not None or shared_out is not None:

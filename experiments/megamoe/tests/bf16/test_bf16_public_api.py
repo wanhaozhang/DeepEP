@@ -49,7 +49,7 @@ def buffer(monkeypatch):
             )
 
         def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer,
-                     shared=(), source_replay=False, weight_grad_out=()):
+                     shared=(), source_replay=False, weight_grad_out=(), fp32_weight_grad=True):
             if shared:
                 assert self.shared == tuple(t.data_ptr() for t in shared[:4])
                 assert (dispatch is shared[0]) == source_replay
@@ -143,9 +143,15 @@ def test_public_signature_and_export():
         "activation",
         "activation_clamp",
         "fast_math",
+        "weight_grad_dtype",
         "weight_grad_out",
         "shared_x",
         "shared_out",
+        "plan",
+        "peer_home_weights",
+        "backward_weights_provider",
+        "weight_version",
+        "weight_layout",
     ]
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe
