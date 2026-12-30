@@ -254,7 +254,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
     if (a.backwardTransportFlags & MegaMoeTrainW8A8::kOwnerGetMask) {
-        reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetLanes} * 2 *
+        reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetScratchLanes} *
+                                         MegaMoeTrainW8A8::kOwnerGetScratchTiles *
                                          MegaMoeTrainW8A8::kOwnerGetTileBytes);
     }
     // Only FlexBal serializes access on the caller stream across contexts.

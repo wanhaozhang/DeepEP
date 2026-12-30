@@ -170,6 +170,10 @@ public:
             if (n_ == 5120 && k_ == 2304) { RunFixed<5120, 2304>(a,b,sa,sb,c,shape); return; }
             if (n_ == 2304 && k_ == 5120) { RunFixed<2304, 5120>(a,b,sa,sb,c,shape); return; }
             if (n_ == 5120 && k_ == 4608) { RunFixed<5120, 4608>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 4096 && k_ == 6144) { RunFixed<4096, 6144>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 6144 && k_ == 2048) { RunFixed<6144, 2048>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 2048 && k_ == 6144) { RunFixed<2048, 6144>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 6144 && k_ == 4096) { RunFixed<6144, 4096>(a,b,sa,sb,c,shape); return; }
         }
 #endif
         RunFixed<0, 0>(a,b,sa,sb,c,shape);

@@ -74,9 +74,13 @@ enum BackwardTransportBit : uint32_t {
     kReuseOwnerList = 1U << 21
 };
 
-// One spare weight QP and two packed FP32 tiles per owner lane.
+// One spare weight QP per AIV0 owner lane (24) plus one idle token QP per
+// assisting AIV1 lane (32) in dense mode, with 2 ping-pong sets x 4 sources.
 constexpr uint32_t kOwnerGetMask = kOwnerDwGet | kOwnerAllPeerGet;
 constexpr uint32_t kOwnerGetLanes = 24U;
+constexpr uint32_t kOwnerGetScratchLanes = 56U;
+constexpr uint32_t kOwnerGetMaxStagedSources = 4U;
+constexpr uint32_t kOwnerGetScratchTiles = 2U * kOwnerGetMaxStagedSources;
 constexpr uint32_t kOwnerGetTileBytes = MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float);
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

@@ -3173,6 +3173,13 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint32_t ownerSparseSpec = MegaMoeTransport::SparseQpSpec(a.udmaStages);
         gradientTiles_.ownerNodeRanks =
             (ownerSparseSpec == 0U && (a.backwardTransportFlags & kOwnerAllPeerGet)) ? 0U : a.ranksPerNode;
+        gradientTiles_.weightedOwnerDrain =
+            (ownerSparseSpec == 0U && (a.backwardTransportFlags & kOwnerGetMask) &&
+             gradientTiles_.fp32 && gradientTiles_.packedPartials && gradientTiles_.prefetchRemote &&
+             gradientTiles_.tileCount[0] + gradientTiles_.tileCount[1] >=
+                 MegaMoeBalance::GradientTiles::kWeightedOwnerMinTiles &&
+             GetBlockNum() == 32U && kOwnerGetLanes < 32U &&
+             aclshmemi_udma_qp_info_fetch()->qp_num >= 32U + kOwnerGetLanes);
 #endif
         ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, helpOwner ? &drain : nullptr, ownerDp);
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
@@ -3448,6 +3455,16 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             if (status == MegaMoeBalance::AssistSum) {
                 DataSyncBarrier<MemDsbT::ALL>();
                 drain.assisting = flexOwner;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+                // FenceReturnedDxDp() / RankFence(1) has already quieted every AIV1
+                // token QP across all 32 workers; reuse each AIV1 core's own
+                // BackwardUdmaQueue() in dense mode so L1-cached queue state stays
+                // core-local and assisting AIV1 cores run pipelined UDMA GET.
+                if (a.backwardTransportFlags & kOwnerGetMask) {
+                    gradientTiles_.BindAssistUdma(Addr(a.ownerDwScratch), VCore() / 2U, GetBlockNum(),
+                                                  kOwnerGetLanes, BackwardUdmaQueue(), ownerSparseSpec);
+                }
+#endif
                 gradientTiles_.StartAdaptiveAssistDrain(drain, VCore() / 2, GetBlockNum(), Addr(a.dw1), Addr(a.dw2),
                                                         true, handoff.midBase, handoff.midStrideInts);
                 gradientTiles_.DrainReady(drain, GetBlockNum(), true, timer_);
@@ -3540,7 +3557,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                              GetBlockNum() == kFlexWorkers && UsesWholeDxRows() && (readyGrad_ || !UsesUdmaDxHalves());
         rotateCubeJobs_ = ownerCubeSchedule_ && DEEPEP_MEGAMOE_W8A8_ROTATE_200B &&
                           FitsWeightRotation(GetBlockNum(), a.hidden, a.ffn);
-        guestPipe_ = rotateCubeJobs_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
+        guestPipe_ = ownerCubeSchedule_ && readyGrad_ && (a.backwardTransportFlags & kGuestPipe);
         if (guestPipe_) {
             uint32_t groups = 0, largestGuest = 0;
             for (uint32_t e = 0; e < a.experts; ++e) {
@@ -3572,7 +3589,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             // Split each donor between two receivers. Bound the extra work on
             // each receiver to two half-stripes and never move a shared home.
             constexpr uint32_t tail = 2U;
-            if (rotateCubeJobs_ && gradientTiles_.prefetchRemote && gradientTiles_.fp32 &&
+            if (ownerCubeSchedule_ && gradientTiles_.prefetchRemote && gradientTiles_.fp32 &&
                 gradientTiles_.packedPartials && (a.backwardTransportFlags & kOwnerAllPeerGet)) {
                 const uint32_t home = a.experts / 2U;
                 for (uint32_t i = 0; i < home && i < tail; ++i) {
