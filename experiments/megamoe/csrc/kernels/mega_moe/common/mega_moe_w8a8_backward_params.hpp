@@ -27,15 +27,25 @@ constexpr bool HasExternalSharedBackwardOperands(const MegaMoeImpl::SharedBF16Ar
            a.mxDyToken.data && a.mxDyToken.scale;
 }
 
-// The handoff cursor advances in complete batches of eight rows. Smaller
-// batches still use the ordinary dP drain, without publishing a prefix.
+// The handoff cursor advances in complete batches of 8 (F <= 3072, 96 KiB bank)
+// or 4 (3072 < F <= 6144) rows while keeping the 1024-row FlexDpPages granularity.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint32_t DpBatchRows(uint32_t ffn)
+{
+    if (!ffn || ffn % 256U != 0U) return 0U;
+    if (uint64_t(ffn) * 8U * sizeof(float) <= (100U - 4U) * 1024U) return 8U;
+    if (uint64_t(ffn) * 4U * sizeof(float) <= (100U - 4U) * 1024U) return 4U;
+    return 0U;
+}
+
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
 #endif
 constexpr bool FitsDpPage(uint32_t ffn, uint32_t mapStride)
 {
-    return ffn && ffn % 256U == 0U && uint64_t(ffn) * 8U * sizeof(float) <= (96U - 4U) * 1024U &&
-           mapStride && mapStride <= 8U;
+    return DpBatchRows(ffn) != 0U && mapStride && mapStride <= 8U;
 }
 
 // Private TrainParams::backwardTransportFlags, never part of udmaStages.

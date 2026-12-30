@@ -380,8 +380,8 @@ struct GradientTiles {
         // Expanding the mapping cache must not switch the BF16 instruction path.
         // Preserve the old one- and two-guest register SUM eligibility, even on
         // list overflow where Collect must fall back to a full scan.
-        bf16RegisterSum = !fp32 && indexedGuests != UINT32_MAX && world == 32U && home == 8U &&
-                          slots == 16U && hidden == 3584U && ffn == 1792U;
+        bf16RegisterSum = !fp32 && indexedGuests != UINT32_MAX &&
+                          hidden % 256U == 0U && ffn % 256U == 0U;
     }
 
     __aicore__ inline uint64_t Epoch() const

@@ -131,7 +131,7 @@ def test_bf16_preflight_compact_routes(buffer, monkeypatch, dtype):
 
 
 def test_public_signature_and_export():
-    assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is True
+    assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is False
     assert list(inspect.signature(api.bf16_mega_moe).parameters) == [
         "y",
         "l1_weights",

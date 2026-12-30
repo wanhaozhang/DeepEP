@@ -273,7 +273,7 @@ class SymmBuffer:
         gmm1_save_type: str = "bf16",
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
-        save_dispatched_x: bool = True,
+        save_dispatched_x: bool = False,
         redispatch_x: bool = False,
         shared_gmm1_save_type: str = "bf16",
         forward_dispatch: str | None = None,
@@ -333,7 +333,7 @@ class SymmBuffer:
                         num_max_tokens_per_rank, size, num_topk, num_experts // size
                     )
                 integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
-            elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
+            elif save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require bf16xbf16")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")

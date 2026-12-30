@@ -160,6 +160,16 @@ public:
             AscendC::Std::get<2>(shape) == k_) {
             if (n_ == 7168 && k_ == 2560) { RunFixed<7168, 2560>(a,b,sa,sb,c,shape); return; }
             if (n_ == 5120 && k_ == 7168) { RunFixed<5120, 7168>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 2560 && k_ == 7168) { RunFixed<2560, 7168>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 7168 && k_ == 5120) { RunFixed<7168, 5120>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 6144 && k_ == 7168) { RunFixed<6144, 7168>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 7168 && k_ == 3072) { RunFixed<7168, 3072>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 3072 && k_ == 7168) { RunFixed<3072, 7168>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 7168 && k_ == 6144) { RunFixed<7168, 6144>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 4608 && k_ == 5120) { RunFixed<4608, 5120>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 5120 && k_ == 2304) { RunFixed<5120, 2304>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 2304 && k_ == 5120) { RunFixed<2304, 5120>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 5120 && k_ == 4608) { RunFixed<5120, 4608>(a,b,sa,sb,c,shape); return; }
         }
 #endif
         RunFixed<0, 0>(a,b,sa,sb,c,shape);
