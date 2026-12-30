@@ -1,6 +1,6 @@
 # DS Pro W8A8 FlexBal Training（EP32 `dense`）验证复现指南
 
-> 本文档面向同事复现当前 **DS Pro（及 DS Flash / P1 / P2small）W8A8 FlexBal 训练**在 4 节点 EP32（`dense` UDMA 建链）上的**逐 bit 精度校验 + 纯 Kernel / Event 性能基准**。所有环境路径、IP 与网口均已脱敏为占位符，按实际集群替换即可运行。
+> 本文档面向同事复现当前 **DS Pro（及 DS Flash / P1 / H=6144 F=2048 / P2small）W8A8 FlexBal 训练**在 4 节点 EP32（`dense` UDMA 建链）上的**逐 bit 精度校验 + 纯 Kernel / Event 性能基准**。所有环境路径、IP 与网口均已脱敏为占位符，按实际集群替换即可运行。
 
 ---
 
@@ -9,7 +9,8 @@
 ### 1.1 代码分支与配置基线
 - **代码仓库/分支**：`feature/megamoe-flexbal`
   - **基线（Base）**：`4d1663ec`
-  - **优化版（Opt）**：`bb7945f8`（同步最优默认参数对齐 `8abc6be5` + 大模型/大 EP/无共享专家泛化优化）
+  - **优化版 v1**：`bb7945f8`（同步最优默认参数对齐 `8abc6be5` + 大模型/EP64+/无共享专家泛化优化）
+  - **优化版 v2（最新推荐）**：`edda8251`（在 `bb7945f8` 基础上新增：多副本 FP32 Owner `dW` 跨 Tile 4 路双缓冲 UDMA GET 流水 `SumUdmaMultiRun` + 帮扶 AIV1 复用本核空闲 Token QP 将归约并发从 24 扩至 56 QP + 56 路 UDMA 加权瓦片切分 `WeightedOwnerTile` + 解禁 `guestPipe_`/`ShouldShareDw1` 的 `mod 32 == 2` 门槛 + `H=6144 F=2048` 反向 `RunFixed` 静态特化；对单专家瓦片总数 `< 1024` 的小权重模型如 P2small 自动保留 32 路切分避免小包额外开销）
 - **关键默认行为**：
   - UDMA 建链默认 `DEEPEP_MEGAMOE_UDMA_QP_MODE=dense`（本次验证全部为 `dense` 场景）；
   - 数值保存红线：**严格保持 BF16 保存基准**（`gmm1_save_type="bf16"`、`shared_gmm1_save_type="bf16"`、`weight_grad_dtype=torch.float32`、`save_dispatched_x=False`）；
@@ -22,7 +23,10 @@ DS Pro / DS Flash / P1 实际目标部署为 EP64，本次在 EP32（4 机 × 8 
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `pro_sh1_balanced` | DS Pro（含共享，均衡） | 4096 | 7168 | 3072 | 6 | 6 (192) | 1 | `balanced` |
 | `pro_sh1_corr` | DS Pro（含共享，多卡偏斜） | 4096 | 7168 | 3072 | 6 | 6 (192) | 1 | `corr` |
+| `pro_sh1_hot` | DS Pro（含共享，极端双卡热点） | 4096 | 7168 | 3072 | 6 | 6 (192) | 1 | `hot` |
 | `pro_sh0_corr` | DS Pro（纯路由无共享） | 4096 | 7168 | 3072 | 6 | 6 (192) | 0 | `corr` |
+| `m6144_sh1_corr` | 6144×2048 E256（含共享，偏斜） | 4096 | 6144 | 2048 | 8 | 8 (256) | 1 | `corr` |
+| `m6144_sh1_balanced` | 6144×2048 E256（含共享，均衡） | 4096 | 6144 | 2048 | 8 | 8 (256) | 1 | `balanced` |
 | `flash_sh1_corr` | DS Flash（含共享） | 4096 | 5120 | 2304 | 6 | 6 (192) | 1 | `corr` |
 | `p1_sh1_corr` | P1（含共享） | 4096 | 7168 | 2560 | 6 | 6 (192) | 1 | `corr` |
 | `p2small_sh1_corr` | P2small 原生 EP32 | 4096 | 3584 | 1792 | 8 | 8 (256) | 1 | `corr` |
@@ -32,6 +36,7 @@ DS Pro / DS Flash / P1 实际目标部署为 EP64，本次在 EP32（4 机 × 8 
   - 全卡均值 `24,576 tok/rank`；
   - 偶数卡均值 `~35,617 tok`（2 个热专家各 `~13,318 tok`，4 个冷专家各 `~2,252 tok`）；
   - 奇数卡均值 `~13,535 tok`（最大/最小卡偏斜比约 **2.63×**）。
+- **`hot` 路由**（极端 2 卡集中热点压测）：70% 流量集中打向 Rank 0 / Rank 1 共 `2 × home` 个专家，用于极限压测多副本 FP32 Owner 梯度归约。
 
 ### 1.3 精度与性能统计口径
 - **逐 bit 精度校验**：
@@ -138,6 +143,18 @@ def make_routes(world: int, home: int, seq: int, topk: int, route_kind: str, ran
         ids = torch.empty((seq, topk), dtype=torch.int32)
         for row in range(seq):
             if (row * 17 + rank) % 20 < 9:
+                perm = torch.randperm(len(hot_experts), generator=gen)[:topk]
+                ids[row] = torch.tensor([hot_experts[int(i)] for i in perm], dtype=torch.int32)
+            else:
+                ids[row] = torch.randperm(num_experts, generator=gen)[:topk].to(torch.int32)
+        return ids.to(device=device)
+    if route_kind == "hot":
+        # Extreme 2-rank hotspot stress test for multi-replica owner FP32 dW reduction
+        hot_count = max(topk, min(num_experts, home * 2))
+        hot_experts = list(range(hot_count))
+        ids = torch.empty((seq, topk), dtype=torch.int32)
+        for row in range(seq):
+            if row % 10 < 7:
                 perm = torch.randperm(len(hot_experts), generator=gen)[:topk]
                 ids[row] = torch.tensor([hot_experts[int(i)] for i in perm], dtype=torch.int32)
             else:
@@ -475,9 +492,29 @@ timeout -k 15s 600s "<PYTHON_BIN>" -m torch.distributed.run \
 
 ## 5. 参考实测结果（4 节点 EP32 `dense`，864 TFLOPS 峰值口径）
 
-下表为 `feature/megamoe-flexbal` 基线（`4d1663ec`）与泛化优化版（`bb7945f8`）在 4 节点 EP32 `dense` 下的实测参考值（其中优化版 `pro_sh0` / `flash_sh1` / `p1_sh1` / `p2small_sh1` 均使用 `--use-defaults` 零手动参数跑通，6/6 全量 32 卡逐 bit 一致）：
+### 5.1 最新优化版 v2（`edda8251`）vs 基线（`4d1663ec`）
 
-| 用例 (EP32 `dense`) | 32 卡逐 bit 校验 | 纯 Kernel 前向 (`base → opt`) | 纯 Kernel 反向 (`base → opt`) | 纯 Kernel 合计 (`base → opt`) | 纯 Kernel 合计 MFU (`864T`) | 完整 Event 合计 (`base → opt`) |
+下表为 `feature/megamoe-flexbal` 基线（`4d1663ec`）与 v2 优化版（`edda8251`，全部用例使用 `--use-defaults` 零手动参数跑通）在 4 节点 EP32 `dense` 下的实测参考值，**全量 32 卡 SHA256 逐 bit 一致**：
+
+| 用例 (EP32 `dense`) | 32 卡逐 bit 校验 | 纯 Kernel 前向 (`base → v2`) | 纯 Kernel 反向 (`base → v2`) | 纯 Kernel 合计 (`base → v2`) | 纯 Kernel 合计 MFU (`864T`) | 完整 Event 合计 (`base → v2`) |
+| :--- | :---: | :--- | :--- | :--- | :---: | :--- |
+| **`pro_sh1_balanced`** | **EXACT** | `4.797 → 4.763 ms` (+0.7%) | `9.313 → 9.285 ms` (+0.3%) | `14.110 → 14.048 ms` (+0.4%) | `93.2% → 93.6%` | `14.932 → 14.870 ms` (+0.4%) |
+| **`pro_sh1_corr`** | **EXACT** | `4.897 → 4.855 ms` (+0.9%) | `12.388 → 11.789 ms` (**+4.8%**) | `17.285 → 16.644 ms` (**+3.7%**) | `76.1% → 79.0%` | `18.121 → 17.488 ms` (**+3.5%**) |
+| **`pro_sh0_corr`** | **EXACT** | `4.930 → 4.937 ms` (-0.1%) | `15.642 → 10.927 ms` (**+30.1%**) | `20.572 → 15.864 ms` (**+22.9%**) | `54.8% → 71.1%` | `21.500 → 16.754 ms` (**+22.1%**) |
+| **`m6144_sh1_corr`** | **EXACT** | `3.674 → 3.759 ms` (-2.3%) | `8.748 → 8.175 ms` (**+6.6%**) | `12.422 → 11.934 ms` (**+3.9%**) | `77.8% → 81.0%` | `12.958 → 12.645 ms` (**+2.4%**) |
+| **`m6144_sh1_balanced`** | **EXACT** | `3.628 → 3.702 ms` (-2.0%) | `7.024 → 7.057 ms` (-0.5%) | `10.652 → 10.759 ms` (-1.0%) | `90.7% → 89.8%` | `11.402 → 11.565 ms` (-1.4%) |
+| **`flash_sh1_corr`** | **EXACT** | `2.728 → 2.672 ms` (**+2.1%**) | `6.531 → 6.342 ms` (**+2.9%**) | `9.259 → 9.014 ms` (**+2.6%**) | `76.1% → 78.2%` | `10.082 → 9.878 ms` (**+2.0%**) |
+| **`p1_sh1_corr`** | **EXACT** | `4.082 → 4.039 ms` (**+1.1%**) | `10.234 → 9.879 ms` (**+3.5%**) | `14.316 → 13.918 ms` (**+2.8%**) | `76.6% → 78.8%` | `15.124 → 14.736 ms` (**+2.6%**) |
+| **`pro_sh1_hot`** *(56-way 加权 vs 32-way)* | **EXACT** | `6.018 → 5.999 ms` (+0.3%) | `19.083 → 16.728 ms` (**+12.3%**) | `25.101 → 22.727 ms` (**+9.5%**) | `52.4% → 57.9%` | `26.395 → 23.987 ms` (**+9.1%**) |
+
+> **说明**：
+> - `pro_sh1_corr` 反向纯 Kernel MFU 从基线/v1 的 **`70.8% / 70.4%`**（`611.6T / 608.5T`）提升至 **`74.4%`**（`642.7T`，**+3.6 ~ +4.0 pp**），总计纯 Kernel MFU 达 **`79.0%`**（`682.8T`）；
+> - `p2small_sh1_corr`（`3584×1792`，单专家仅 `588` 瓦片）在 `edda8251` 中通过 `kWeightedOwnerMinTiles = 1024` 门控自动关闭 56 路加权切分、保持原生 32 路切分以避免小权重额外开销（v1 参考值：`kFwd 1.905 ms`、`kBwd 4.440 ms`、`kTot 6.345 ms` / `77.7%` MFU，**32 卡 EXACT**）；
+> - 以上全部优化门控均支持 **EP32 / EP64 / EP128**（含 `kFlexRouteSplit`、`kFlexPeerCut`、`ForwardReplicaShortNode`、反向 `dP` 双缓冲预取、`SumUdmaMultiRun` 与 56-QP 加权归约）。
+
+### 5.2 历史里程碑：v1（`bb7945f8`）vs 基线（`4d1663ec`）
+
+| 用例 (EP32 `dense`) | 32 卡逐 bit 校验 | 纯 Kernel 前向 (`base → v1`) | 纯 Kernel 反向 (`base → v1`) | 纯 Kernel 合计 (`base → v1`) | 纯 Kernel 合计 MFU (`864T`) | 完整 Event 合计 (`base → v1`) |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
 | **`pro_sh1_balanced`** | **EXACT** | `4.797 → 4.772 ms` (+0.5%) | `9.313 → 9.296 ms` (+0.2%) | `14.110 → 14.068 ms` (+0.3%) | `93.2% → 93.5%` | `14.932 → 15.052 ms` |
 | **`pro_sh1_corr`** | **EXACT** | `4.897 → 4.861 ms` (+0.7%) | `12.388 → 12.450 ms` (-0.5%) | `17.285 → 17.311 ms` (-0.2%) | `76.1% → 76.0%` | `18.121 → 18.005 ms` |
@@ -492,7 +529,10 @@ timeout -k 15s 600s "<PYTHON_BIN>" -m torch.distributed.run \
 ```bash
 python3 - <<'PY'
 import json, os
-labels = ["pro_sh1_balanced", "pro_sh1_corr", "pro_sh0_corr", "flash_sh1_corr", "p1_sh1_corr", "p2small_sh1_corr"]
+labels = [
+    "pro_sh1_balanced", "pro_sh1_corr", "pro_sh1_hot", "pro_sh0_corr",
+    "m6144_sh1_corr", "m6144_sh1_balanced", "flash_sh1_corr", "p1_sh1_corr", "p2small_sh1_corr",
+]
 for lab in labels:
     pa, pb = f"res-base/{lab}.json", f"res-opt/{lab}.json"
     if not (os.path.exists(pa) and os.path.exists(pb)):
@@ -500,7 +540,7 @@ for lab in labels:
     a, b = json.load(open(pa)), json.load(open(pb))
     exact = (a["hashes"] == b["hashes"])
     pct = lambda x, y: (x - y) / x * 100.0 if x > 0 else 0.0
-    print(f"{lab:17s} | {'EXACT' if exact else 'DIFF':5s} | "
+    print(f"{lab:18s} | {'EXACT' if exact else 'DIFF':5s} | "
           f"kFwd {a['k_fwd_ms']:.3f}->{b['k_fwd_ms']:.3f} ({pct(a['k_fwd_ms'], b['k_fwd_ms']):+.1f}%) | "
           f"kBwd {a['k_bwd_ms']:.3f}->{b['k_bwd_ms']:.3f} ({pct(a['k_bwd_ms'], b['k_bwd_ms']):+.1f}%) | "
           f"kTot {a['k_tot_ms']:.3f}->{b['k_tot_ms']:.3f} ({pct(a['k_tot_ms'], b['k_tot_ms']):+.1f}%) | "
